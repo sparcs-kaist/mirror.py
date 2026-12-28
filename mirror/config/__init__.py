@@ -208,6 +208,8 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
             with plugins:
                 candidate_packages = mirror.structure.Packages(final_stat_packages)
+                if mirror.plugin._status_stat_hooks or mirror.plugin._stat_transform_owner:
+                    full_stat_to_save = _build_stat_payload(candidate_conf.name, candidate_packages)
                 _atomic_write_json(stat_path, full_stat_to_save, mode=0o600)
         except Exception:
             if previous_path is None:
@@ -568,6 +570,41 @@ def generate_and_save_web_status():
         except Exception as e:
             mirror.log.error(f"Failed to save web status to {STATUS_PATH}: {e}")
 
+def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
+    """Apply active status extensions to the supplied package snapshot."""
+    packages_dict = {}
+    for pkg_id in packages.keys():
+        package = packages.get(pkg_id)
+        pkg_dict = package.to_dict()
+        if mirror.plugin._status_stat_hooks:
+            plugin_extras = {}
+            for plugin_name, hook in mirror.plugin._status_stat_hooks:
+                try:
+                    contributed = hook(package)
+                    if contributed:
+                        plugin_extras[plugin_name] = contributed
+                except Exception as e:
+                    mirror.log.warning(f"Status plug-in {plugin_name} extend_stat_fields failed: {e}")
+            if plugin_extras:
+                pkg_dict["status"]["statusinfo"]["plugins"] = plugin_extras
+        packages_dict[pkg_id] = _to_stat_package_dict(pkg_dict)
+
+    full_stat = {
+        "mirrorname": name,
+        "packages": packages_dict,
+    }
+
+    import mirror.plugin as _plugin
+    if _plugin._stat_transform_owner is not None:
+        plugin_name, transform_fn = _plugin._stat_transform_owner
+        try:
+            full_stat = transform_fn(full_stat)
+        except Exception as e:
+            mirror.log.warning(f"Stat transform from plug-in '{plugin_name}' failed: {e}")
+
+    return full_stat
+
+
 def save_stat_data():
     """Saves the current package states to the persistent stat file."""
     if not STAT_DATA_PATH:
@@ -575,36 +612,7 @@ def save_stat_data():
         return
 
     with _reload_state_lock:
-        packages_dict = {}
-        for pkg_id in mirror.packages.keys():
-            package = mirror.packages.get(pkg_id)
-            pkg_dict = package.to_dict()
-            if mirror.plugin._status_stat_hooks:
-                plugin_extras = {}
-                for plugin_name, hook in mirror.plugin._status_stat_hooks:
-                    try:
-                        contributed = hook(package)
-                        if contributed:
-                            plugin_extras[plugin_name] = contributed
-                    except Exception as e:
-                        mirror.log.warning(f"Status plug-in {plugin_name} extend_stat_fields failed: {e}")
-                if plugin_extras:
-                    pkg_dict["status"]["statusinfo"]["plugins"] = plugin_extras
-            packages_dict[pkg_id] = _to_stat_package_dict(pkg_dict)
-
-        full_stat = {
-            "mirrorname": mirror.conf.name,
-            "packages": packages_dict,
-        }
-
-        import mirror.plugin as _plugin
-        if _plugin._stat_transform_owner is not None:
-            plugin_name, transform_fn = _plugin._stat_transform_owner
-            try:
-                full_stat = transform_fn(full_stat)
-            except Exception as e:
-                mirror.log.warning(f"Stat transform from plug-in '{plugin_name}' failed: {e}")
-
+        full_stat = _build_stat_payload(mirror.conf.name, mirror.packages)
         try:
             _atomic_write_json(STAT_DATA_PATH, full_stat, mode=0o600)
         except Exception as e:

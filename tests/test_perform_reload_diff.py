@@ -422,3 +422,24 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
 
     assert "pkg-one" in stop_calls
     assert "pkg-one" in result.get("killed_timeout", [])
+
+
+def test_load_and_reload_apply_stat_extensions(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    def extend(package: mirror.structure.Package) -> dict:
+        return {"source": package.settings.src}
+
+    def transform(payload: dict) -> dict:
+        payload["count"] = len(payload["packages"])
+        return payload
+
+    monkeypatch.setattr(mirror.plugin, "_status_stat_hooks", [("sample", extend)])
+    monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", ("sample", transform))
+    mirror.config.load(reload_env["config_path"])
+    for src in ("rsync://src/a", "rsync://src/b"):
+        if src.endswith("/b"):
+            _write_config(reload_env, {"pkg-one": _make_pkg_entry("pkg-one", src=src)})
+            assert mirror.config.reload()["status"] == "ok"
+        saved = json.loads(reload_env["stat_path"].read_text())
+        assert saved["count"] == 1
+        info = saved["packages"]["pkg-one"]["status"]["statusinfo"]
+        assert info["plugins"]["sample"] == {"source": src}
