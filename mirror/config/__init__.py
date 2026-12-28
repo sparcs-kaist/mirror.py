@@ -116,6 +116,15 @@ def load(conf_path: Path):
     _load_from_dict(config_dict, source_path=conf_path, load_plugins=True)
 
 
+def _validate_state_paths(config_path: Path | None, stat_path: Path, status_path: Path) -> None:
+    """Reject aliases between configuration and runtime output files."""
+    paths = [stat_path, status_path]
+    if config_path is not None:
+        paths.append(config_path)
+    if len({path.resolve() for path in paths}) != len(paths):
+        raise ValueError("Configuration, statfile and statusfile must use distinct paths.")
+
+
 def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True, is_reload: bool = False) -> None:
     """Load application state from an already-parsed config dictionary.
 
@@ -150,6 +159,8 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             raise ValueError("Config file must contain 'statfile' and 'statusfile' settings.")
 
         stat_path = Path(stat_path_str)
+        status_path = Path(status_path_str)
+        _validate_state_paths(source_path or globals().get("CONFIG_PATH"), stat_path, status_path)
 
         # Ensure STATE_PATH exists with restrictive permissions for ftpsync tempdirs.
         if not mirror.STATE_PATH.exists():
@@ -186,7 +197,6 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             },
         }
         candidate_conf = mirror.structure.Config.load_from_dict(config_dict)
-        status_path = Path(status_path_str)
         previous_conf = getattr(mirror, "conf", None)
         previous_path = globals().get("CONFIG_PATH")
         try:
@@ -376,6 +386,7 @@ def _perform_reload() -> dict:
 
     # Step e: Validate candidate config — catch any error without touching state.
     try:
+        _validate_state_paths(config_path, STAT_DATA_PATH, STATUS_PATH)
         mirror.structure.Config.load_from_dict(sanitized_dict)
     except Exception as exc:
         return {

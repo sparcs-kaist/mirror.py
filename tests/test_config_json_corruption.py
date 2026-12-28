@@ -232,3 +232,20 @@ def test_missing_packages_preserves_stat(corruption_env: dict) -> None:
     with pytest.raises(ValueError, match="packages"):
         mirror.config.load(path)
     assert stat.read_text() == previous
+
+
+@pytest.mark.parametrize(("setting", "target"), [
+    ("statfile", "config_path"), ("statusfile", "config_path"), ("statusfile", "stat_path"),
+])
+def test_reject_state_path_aliases(corruption_env: dict, setting: str, target: str) -> None:
+    config = corruption_env["valid_config"]()
+    path = corruption_env["config_path"]
+    alias = path.with_name("alias")
+    alias.symlink_to(corruption_env[target])
+    config["settings"][setting] = str(alias)
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="distinct paths"):
+        mirror.config.load(path)
+    assert json.loads(path.read_text()) == config
+    assert not corruption_env["stat_path"].exists()
+    assert alias.is_symlink()
