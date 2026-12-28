@@ -219,3 +219,16 @@ def test_invalid_startup_preserves_previous_state(corruption_env: dict, invalid_
     assert mirror.config.SOCKET_PATH == original_socket
     assert mirror.sync.methods == original_methods
     assert mirror.plugin.get_record("local") is original_plugin
+
+
+def test_missing_packages_preserves_stat(corruption_env: dict) -> None:
+    config = corruption_env["valid_config"]()
+    del config["packages"]
+    path = corruption_env["config_path"]
+    path.write_text(json.dumps(config))
+    stat = corruption_env["stat_path"]
+    previous = '{"packages":{"existing":{"lastsync":123}}}'
+    stat.write_text(previous)
+    with pytest.raises(ValueError, match="packages"):
+        mirror.config.load(path)
+    assert stat.read_text() == previous

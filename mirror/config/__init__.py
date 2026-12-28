@@ -137,6 +137,10 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
     global CONFIG_PATH, STAT_DATA_PATH, STATUS_PATH, SOCKET_PATH
 
     with _reload_state_lock:
+        config_packages = config_dict.get("packages")
+        if not isinstance(config_packages, dict):
+            raise ValueError("Config file must contain a 'packages' object.")
+
         # 1. Derive paths from settings block
         config = config_dict.get("settings", {})
         stat_path_str = config.get("statfile")
@@ -163,7 +167,6 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
                 ) from exc
         else:
             stat_dict = {"packages": {}}
-        config_packages = config_dict.get("packages", {})
         stat_packages = stat_dict.get("packages", {})
         final_stat_packages = {}
 

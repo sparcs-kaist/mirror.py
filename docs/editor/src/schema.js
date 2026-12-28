@@ -370,7 +370,7 @@ export const configSchema = {
   $id: "https://mirror-py.example/schema/config.json",
   title: "mirror.py configuration",
   type: "object",
-  required: ["settings"],
+  required: ["settings", "packages"],
   additionalProperties: true,
   properties: {
     mirrorname: { type: "string", "x-label": "Mirror name", "x-group": "Identity" },

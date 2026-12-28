@@ -44,3 +44,10 @@ test('local packages require a destination directory', () => {
     issue.severity === 'error' && issue.path.join('.') === 'packages.sample.settings.dst'
   )));
 });
+
+test('an empty package map is valid but a missing one is not', () => {
+  const config = createDefaultConfig();
+  assert.deepEqual(validateConfig(config), []);
+  delete config.packages;
+  assert.ok(validateConfig(config).some((issue) => issue.path[0] === 'packages' && issue.severity === 'error'));
+});
