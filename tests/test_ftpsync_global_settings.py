@@ -166,3 +166,13 @@ def test_hub_uses_provided_value(ftpsync_package_factory):
     pkg = ftpsync_package_factory(opts)
     conf = _config(pkg)
     assert _kv("HUB", "true") in conf
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, "true"), (False, "false")])
+def test_hub_formats_boolean_for_archvsync(value, expected, ftpsync_package_factory):
+    """Boolean HUB values use the lowercase shell values archvsync compares."""
+    pkg = ftpsync_package_factory({"hub": value, "path": "/debian"})
+
+    conf = _config(pkg)
+
+    assert _kv("HUB", expected) in conf

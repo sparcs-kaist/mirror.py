@@ -345,11 +345,14 @@ def _config(
         return shlex.quote(s)
 
     rsync_host, rsync_path = _split_rsync_src(package.settings.src, opts)
+    hub = opts.get("hub", "false")
+    if isinstance(hub, bool):
+        hub = str(hub).lower()
 
     lines = [
         f"MIRRORNAME={_q('mirrorname', mirror.conf.hostname)}",
         f"TO={_q('dst', package.settings.dst)}",
-        f"HUB={_q('hub', opts.get('hub', 'false'))}",
+        f"HUB={_q('hub', hub)}",
         f"RSYNC_HOST={_q('src', rsync_host)}",
         f"RSYNC_PATH={_q('path', rsync_path)}",
     ]
