@@ -7,13 +7,21 @@ result logged to mirror.log). Both paths are exercised here.
 """
 
 import concurrent.futures
+from contextlib import contextmanager
+from copy import deepcopy
 import json
 import subprocess
 import time
 
 import pytest
 
-from .helpers import MirrorStack, write_container_config
+from .helpers import (
+    MirrorStack,
+    clear_slow_rsync_gate,
+    release_slow_rsync_gate,
+    wait_for_slow_rsync_gate,
+    write_container_config,
+)
 
 
 def _read_package_metadata(mirror_stack: MirrorStack) -> dict:
@@ -145,6 +153,30 @@ _RSYNC_SLOW_PKG = {
     },
 }
 
+_FTPSYNC_SLOW_PKG = {
+    "name": "ftpsync-lifecycle",
+    "id": "ftpsync-lifecycle",
+    "href": "/ftpsync-lifecycle",
+    "synctype": "ftpsync",
+    "syncrate": "PT0S",
+    "link": [],
+    "settings": {
+        "hidden": False,
+        "src": "rsync-fixture",
+        "dst": "/srv/publish/ftpsync-lifecycle",
+        "options": {
+            "email": "test@example.com",
+            "hub": False,
+            "path": "slow",
+        },
+    },
+}
+
+_GIT_WRAPPER = "/usr/local/bin/git"
+_GIT_BACKUP = "/tmp/mirror-lifecycle-git.original"
+_GIT_GATE_READY = "/tmp/mirror-lifecycle-git.ready"
+_GIT_GATE_RELEASE = "/tmp/mirror-lifecycle-git.release"
+
 
 def _write_config(config: dict) -> None:
     """Write a config dict to /etc/mirror/config.json inside the container via docker exec tee.
@@ -238,64 +270,75 @@ def _read_master_log(mirror_stack) -> str:
     return result.stdout if result.returncode == 0 else ""
 
 
-def _fixture_exec(*args: str, check: bool = False) -> subprocess.CompletedProcess:
-    """Run a command inside the rsync fixture container."""
-    return subprocess.run(
-        ["docker", "exec", "rsync-fixture", *args],
-        capture_output=True,
-        text=True,
-        check=check,
+def _install_failing_git_wrapper(mirror_stack, *, gated: bool) -> None:
+    """Replace git with a deterministic clone failure, optionally behind a gate."""
+    if mirror_stack.docker_exec("test", "-e", _GIT_BACKUP, check=False).returncode == 0:
+        mirror_stack.docker_exec("rm", "-f", _GIT_WRAPPER)
+        mirror_stack.docker_exec("mv", _GIT_BACKUP, _GIT_WRAPPER)
+    mirror_stack.docker_exec(
+        "rm", "-f", _GIT_GATE_READY, _GIT_GATE_RELEASE
     )
+    if mirror_stack.docker_exec("test", "-e", _GIT_WRAPPER, check=False).returncode == 0:
+        mirror_stack.docker_exec("mv", _GIT_WRAPPER, _GIT_BACKUP)
+    gate = ""
+    if gated:
+        gate = f"""
+trap 'rm -f {_GIT_GATE_READY}' EXIT
+touch {_GIT_GATE_READY}
+remaining=300
+while [ "$remaining" -gt 0 ] && [ ! -e {_GIT_GATE_RELEASE} ]; do
+    sleep 0.1
+    remaining=$((remaining - 1))
+done
+[ -e {_GIT_GATE_RELEASE} ] || exit 124
+"""
+    wrapper = f'#!/bin/sh\n[ "$1" = "clone" ] || exec /usr/bin/git "$@"\n{gate}\nexit 42\n'
+    mirror_stack.write_file_in_fixture("mirror", _GIT_WRAPPER, wrapper.encode())
+    mirror_stack.docker_exec("chmod", "0755", _GIT_WRAPPER)
 
 
-def _wait_for_slow_gate(timeout: float = 10) -> None:
-    """Wait until the slow rsync module reaches its bounded pre-transfer gate."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = _fixture_exec("test", "-e", "/tmp/mirror-slow-rsync.ready")
-        if result.returncode == 0:
-            return
-        time.sleep(0.1)
-    raise TimeoutError("slow rsync did not reach the pre-transfer gate")
-
-
-def _release_slow_gate() -> None:
-    """Release the gate and wait for its hook process to clean up readiness."""
-    ready_path = "/tmp/mirror-slow-rsync.ready"
-    release_path = "/tmp/mirror-slow-rsync.release"
-    _fixture_exec("touch", release_path)
+def _restore_git_wrapper(mirror_stack) -> None:
+    """Restore git after a lifecycle test and release a blocked clone first."""
+    mirror_stack.docker_exec("touch", _GIT_GATE_RELEASE, check=False)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        if _fixture_exec("test", "-e", ready_path).returncode != 0:
+        if mirror_stack.docker_exec(
+            "test", "-e", _GIT_GATE_READY, check=False
+        ).returncode != 0:
             break
         time.sleep(0.1)
-    else:
-        result = _fixture_exec("cat", ready_path)
-        pid = result.stdout.strip()
-        if pid.isdigit():
-            _fixture_exec("kill", "-TERM", pid)
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                if _fixture_exec("test", "-e", ready_path).returncode != 0:
-                    break
-                time.sleep(0.1)
-            else:
-                _fixture_exec("kill", "-KILL", pid)
-    _fixture_exec("rm", "-f", ready_path, release_path)
+    mirror_stack.docker_exec("rm", "-f", _GIT_WRAPPER)
+    if mirror_stack.docker_exec("test", "-e", _GIT_BACKUP, check=False).returncode == 0:
+        mirror_stack.docker_exec("mv", _GIT_BACKUP, _GIT_WRAPPER)
+    mirror_stack.docker_exec(
+        "rm", "-f", _GIT_GATE_READY, _GIT_GATE_RELEASE
+    )
 
 
-def _worker_progress(mirror_stack, pkgid: str) -> dict:
-    """Read one job's live progress from the real worker socket."""
-    script = (
-        "import json\n"
-        "from mirror.socket.worker import get_progress\n"
-        f"print(json.dumps(get_progress({pkgid!r})))\n"
+def _wait_for_path(mirror_stack, path: str, timeout: float = 10) -> None:
+    """Wait until a path exists inside the mirror container."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if mirror_stack.docker_exec("test", "-e", path, check=False).returncode == 0:
+            return
+        time.sleep(0.1)
+    raise TimeoutError(f"container path did not appear: {path}")
+
+
+def _ftpsync_workdirs(mirror_stack, pkgid: str) -> list[str]:
+    """List persistent ftpsync work directories for one package."""
+    result = mirror_stack.docker_exec(
+        "find",
+        "/var/lib/mirror",
+        "-maxdepth",
+        "1",
+        "-type",
+        "d",
+        "-name",
+        f"mirror_ftpsync_{pkgid}-*",
+        "-print",
     )
-    result = mirror_stack.docker_exec("python3", "-c", script, check=False)
-    assert result.returncode == 0, (
-        f"worker progress RPC failed: stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    return json.loads(result.stdout.strip().splitlines()[-1])
+    return [line for line in result.stdout.splitlines() if line]
 
 
 def _reload_result(mirror_stack) -> dict:
@@ -566,15 +609,16 @@ def test_malformed_config_no_state_change(mirror_stack):
 
 @pytest.mark.integration
 def test_concurrent_cli_reloads(mirror_stack):
-    """Three concurrent ``mirror config reload`` calls all succeed.
+    """Concurrent reloads apply one real package addition consistently.
 
-    Spawns 3 subprocesses in parallel via concurrent.futures. Asserts all
-    exit 0 and produce ``[OK] Reloaded`` output. Checks that the master log
-    shows at most 3 ``Reload done`` lines (concurrent requests may merge into
-    fewer main-loop passes).
+    Writes a new package before spawning three reload clients. All requests
+    must succeed, at least one must report the addition, and the final runtime
+    metadata must contain the complete requested package definition.
     """
-    log_before = _read_master_log(mirror_stack)
-    done_before = log_before.count("Reload done")
+    original_config = _read_config(mirror_stack)
+    changed_config = deepcopy(original_config)
+    changed_config["packages"]["rsync-extra"] = _RSYNC_EXTRA_PKG.copy()
+    _write_config(changed_config)
 
     def _run_reload() -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -583,25 +627,43 @@ def test_concurrent_cli_reloads(mirror_stack):
             text=True,
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-        futures = [executor.submit(_run_reload) for _ in range(3)]
-        results = [f.result() for f in concurrent.futures.as_completed(futures)]
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(_run_reload) for _ in range(3)]
+            results = [f.result() for f in concurrent.futures.as_completed(futures)]
 
-    for i, res in enumerate(results):
-        assert res.returncode == 0, (
-            f"Concurrent reload #{i} exited {res.returncode}; stderr={res.stderr!r}"
-        )
-        assert "[OK] Reloaded" in res.stdout, (
-            f"Concurrent reload #{i} stdout missing '[OK] Reloaded': {res.stdout!r}"
-        )
+        for i, res in enumerate(results):
+            assert res.returncode == 0, (
+                f"Concurrent reload #{i} exited {res.returncode}; stderr={res.stderr!r}"
+            )
+            assert "[OK] Reloaded" in res.stdout, (
+                f"Concurrent reload #{i} stdout missing '[OK] Reloaded': {res.stdout!r}"
+            )
 
-    log_after = _read_master_log(mirror_stack)
-    done_after = log_after.count("Reload done")
-    new_done_lines = done_after - done_before
-    assert 1 <= new_done_lines <= 3, (
-        f"Expected 1-3 new 'Reload done' log lines from 3 concurrent reloads; "
-        f"got {new_done_lines} (before={done_before}, after={done_after})"
-    )
+        assert any("rsync-extra" in result.stdout for result in results), (
+            "No concurrent reload reported the package addition"
+        )
+        expected = _RSYNC_EXTRA_PKG
+        metadata = _read_package_metadata(mirror_stack)["rsync-extra"]
+        assert metadata == {
+            "id": expected["id"],
+            "name": expected["name"],
+            "href": expected["href"],
+            "synctype": expected["synctype"],
+            "syncrate": expected["syncrate"],
+            "link": expected["link"],
+            "disabled": False,
+        }
+        assert _poll_stat_for_pkg(
+            mirror_stack, "rsync-extra", present=True, timeout=5
+        )
+    finally:
+        _write_config(original_config)
+        recovery = _cli_reload(mirror_stack)
+        assert recovery.returncode == 0, (
+            "Failed to restore config after concurrent reload test: "
+            f"stderr={recovery.stderr!r}"
+        )
 
 
 @pytest.mark.integration
@@ -614,12 +676,7 @@ def test_in_flight_package_killed_on_remove(mirror_stack):
     """
     pkgid = "rsync-slow"
     original_config = _read_config(mirror_stack)
-    _fixture_exec(
-        "rm",
-        "-f",
-        "/tmp/mirror-slow-rsync.ready",
-        "/tmp/mirror-slow-rsync.release",
-    )
+    clear_slow_rsync_gate()
 
     try:
         config = _read_config(mirror_stack)
@@ -630,9 +687,9 @@ def test_in_flight_package_killed_on_remove(mirror_stack):
         assert pkgid in add_result["added"]
 
         mirror_stack.trigger_sync(pkgid)
-        _wait_for_slow_gate()
+        wait_for_slow_rsync_gate()
 
-        progress = _worker_progress(mirror_stack, pkgid)
+        progress = mirror_stack.worker_progress(pkgid)
         assert progress["syncing"] is True
         worker_pid = progress["info"]["pid"]
         assert isinstance(worker_pid, int) and worker_pid > 0
@@ -667,7 +724,7 @@ def test_in_flight_package_killed_on_remove(mirror_stack):
             f"stderr={responsive.stderr!r}"
         )
     finally:
-        _release_slow_gate()
+        release_slow_rsync_gate()
         mirror_stack.docker_exec(
             "python3",
             "-c",
@@ -677,3 +734,134 @@ def test_in_flight_package_killed_on_remove(mirror_stack):
         )
         _write_config(original_config)
         _cli_reload(mirror_stack)
+
+
+@contextmanager
+def _running_ftpsync(mirror_stack, pkgid: str, *, pause_clone: bool):
+    """Start a manual ftpsync and keep its rsync transfer blocked until released."""
+    original_config = _read_config(mirror_stack)
+    package = deepcopy(_FTPSYNC_SLOW_PKG)
+    package.update({"id": pkgid, "name": pkgid, "href": f"/{pkgid}"})
+    package["settings"]["dst"] = f"/srv/publish/{pkgid}"
+    clear_slow_rsync_gate()
+    try:
+        _install_failing_git_wrapper(mirror_stack, gated=pause_clone)
+        config = deepcopy(original_config)
+        config["packages"][pkgid] = package
+        _write_config(config)
+        add_result = _reload_result(mirror_stack)
+        assert add_result["status"] == "ok"
+        assert pkgid in add_result["added"]
+
+        mirror_stack.trigger_sync(pkgid)
+        yield
+    finally:
+        mirror_stack.docker_exec("touch", _GIT_GATE_RELEASE, check=False)
+        mirror_stack.docker_exec(
+            "python3",
+            "-c",
+            "from mirror.socket.worker import stop_command; "
+            f"stop_command(job_id={pkgid!r})",
+            check=False,
+        )
+        release_slow_rsync_gate()
+        _restore_git_wrapper(mirror_stack)
+        _write_config(original_config)
+        restored = _cli_reload(mirror_stack)
+        assert restored.returncode == 0, restored.stderr
+
+
+@pytest.mark.integration
+def test_preparing_removal_survives_delegation_and_master_restart(mirror_stack):
+    """A removal during preparation stays tracked through worker completion.
+
+    The git wrapper holds ftpsync before worker delegation. Reload removes the
+    package while preparation is active, then the rsync fixture gate holds the
+    delegated subprocess while the master restarts. Completion must remove the
+    deferred package and its persistent ftpsync work directory.
+    """
+    pkgid = "ftpsync-preparing-remove"
+    with _running_ftpsync(mirror_stack, pkgid, pause_clone=True):
+        _wait_for_path(mirror_stack, _GIT_GATE_READY)
+        assert mirror_stack.package_status(pkgid) == "SYNC"
+        assert mirror_stack.worker_progress(pkgid)["syncing"] is False
+        assert _ftpsync_workdirs(mirror_stack, pkgid)
+
+        config = _read_config(mirror_stack)
+        config["packages"].pop(pkgid)
+        _write_config(config)
+        remove_result = _reload_result(mirror_stack)
+
+        assert remove_result["status"] == "ok"
+        assert pkgid in remove_result["removed"]
+        assert pkgid not in remove_result["killed_inflight"]
+        assert any(
+            pkgid in warning and "deferred" in warning
+            for warning in remove_result["warnings"]
+        )
+        assert mirror_stack.package_status(pkgid) == "SYNC"
+
+        mirror_stack.docker_exec("touch", _GIT_GATE_RELEASE)
+        wait_for_slow_rsync_gate(timeout=30)
+        progress_before = mirror_stack.worker_progress(pkgid)
+        assert progress_before["syncing"] is True
+        worker_pid = progress_before["info"]["pid"]
+
+        mirror_stack.restart_process("master")
+        mirror_stack.wait_for_master_ready(timeout=30)
+
+        progress_after = mirror_stack.worker_progress(pkgid)
+        assert isinstance(worker_pid, int) and worker_pid > 0
+        assert progress_after["syncing"] is True
+        assert progress_after["info"]["pid"] == worker_pid
+        assert mirror_stack.package_status(pkgid) == "SYNC"
+
+        # Keep the release marker present for every rsync phase run by ftpsync.
+        mirror_stack.write_file_in_fixture("rsync-fixture", "/tmp/mirror-slow-rsync.release", b"")
+        assert _poll_stat_for_pkg(mirror_stack, pkgid, present=False, timeout=30)
+        assert not mirror_stack.worker_progress(pkgid)["syncing"]
+        assert not _ftpsync_workdirs(mirror_stack, pkgid)
+
+
+@pytest.mark.integration
+def test_ftpsync_completion_uses_original_hook_after_rsync_reload(mirror_stack):
+    """Changing ftpsync to rsync mid-run still cleans the ftpsync workdir."""
+    pkgid = "ftpsync-switch"
+    with _running_ftpsync(mirror_stack, pkgid, pause_clone=False):
+        wait_for_slow_rsync_gate(timeout=30)
+        assert mirror_stack.worker_progress(pkgid)["syncing"] is True
+        workdirs = _ftpsync_workdirs(mirror_stack, pkgid)
+        assert workdirs
+
+        replacement = deepcopy(_RSYNC_EXTRA_PKG)
+        replacement.update({"id": pkgid, "name": pkgid, "href": f"/{pkgid}"})
+        replacement["syncrate"] = "PT0S"
+        replacement["settings"]["dst"] = f"/srv/publish/{pkgid}"
+        config = _read_config(mirror_stack)
+        config["packages"][pkgid] = replacement
+        _write_config(config)
+        change_result = _reload_result(mirror_stack)
+
+        assert change_result["status"] == "ok"
+        assert pkgid in change_result["modified"]
+        assert any(
+            pkgid in warning and "synctype change" in warning
+            for warning in change_result["warnings"]
+        )
+        assert mirror_stack.runtime_package(pkgid)["synctype"] == "ftpsync"
+
+        mirror_stack.write_file_in_fixture("rsync-fixture", "/tmp/mirror-slow-rsync.release", b"")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            runtime = mirror_stack.runtime_package(pkgid)
+            if runtime["synctype"] == "rsync" and runtime["status"]["status"] != "SYNC":
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail("deferred rsync configuration was not applied after completion")
+
+        assert runtime["status"]["status"] == "ACTIVE", runtime
+        assert not _ftpsync_workdirs(mirror_stack, pkgid), (
+            "The original ftpsync completion hook did not remove workdirs: "
+            f"{workdirs}"
+        )
