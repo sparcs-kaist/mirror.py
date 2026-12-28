@@ -15,8 +15,16 @@ import mirror.config
 import mirror.structure
 import mirror.logger
 
-# Setup temporary directory for tests
-@pytest.fixture(scope="module")
+@pytest.fixture(autouse=True)
+def isolate_config_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore loader paths and runtime snapshots after every test."""
+    for key in ("CONFIG_PATH", "STAT_DATA_PATH", "STATUS_PATH", "SOCKET_PATH"):
+        monkeypatch.setattr(mirror.config, key, None, raising=False)
+    for key in ("conf", "packages", "status"):
+        monkeypatch.setattr(mirror, key, None, raising=False)
+
+
+@pytest.fixture
 def temp_config_env(tmp_path_factory):
     # Create a temporary root directory for testing
     temp_dir = tmp_path_factory.mktemp("mirror_config_test")
@@ -96,15 +104,7 @@ def temp_config_env(tmp_path_factory):
     test_status_path.write_text(json.dumps({"some_old_status": "data"}, indent=4))
 
 
-    # Set global variables in mirror.config to point to the test file paths
-    # This is similar to how CONFIG_PATH etc. are set in the actual app.
-    mirror.config.CONFIG_PATH = test_config_path
-    mirror.config.STAT_DATA_PATH = test_stat_path
-    mirror.config.STATUS_PATH = test_status_path
-    mirror.config.SOCKET_PATH = str(temp_dir / "socket.sock") # dummy socket path
-
-    # Return fixture
-    yield {
+    return {
         "config_path": test_config_path,
         "stat_path": test_stat_path,
         "status_path": test_status_path,
@@ -112,8 +112,6 @@ def temp_config_env(tmp_path_factory):
         "temp_dir": temp_dir
     }
 
-    # Cleanup after fixture ends
-    # shutil.rmtree(temp_dir) # tmp_path_factory handles this automatically
 
 def test_mirror_config_loading(temp_config_env):
     config_path = temp_config_env["config_path"]
@@ -124,9 +122,6 @@ def test_mirror_config_loading(temp_config_env):
     # --- Call config loading function ---
     mirror.config.load(config_path)
     
-    # Initialize logger for tests as mirror.config uses it
-    mirror.logger.setup_logger()
-
     # --- Verify mirror.conf ---
     assert mirror.conf.name == dummy_config_content["mirrorname"]
     assert mirror.conf.uid == dummy_config_content["settings"]["uid"]
@@ -220,24 +215,13 @@ def test_socket_path_from_config_overrides_default(tmp_path, monkeypatch):
     (tmp_path / "stat.json").write_text(json.dumps({"packages": {}}))
     (tmp_path / "status.json").write_text(json.dumps({}))
 
-    import mirror.config
-    try:
-        mirror.config.load(cfg_path)
-        assert mirror.config.SOCKET_PATH == str(custom_dir)
+    from mirror.socket.master import _default_master_socket_path
+    from mirror.socket.worker import _default_worker_socket_path
 
-        from mirror.socket.master import _default_master_socket_path
-        from mirror.socket.worker import _default_worker_socket_path
-        assert str(_default_master_socket_path()) == str(custom_dir / "master.sock")
-        assert str(_default_worker_socket_path()) == str(custom_dir / "worker.sock")
-    finally:
-        import mirror.config
-        # Restore SOCKET_PATH to an unset state so subsequent tests use
-        # WorkerServer/MasterServer defaults (mirror.RUN_PATH/...sock).
-        if hasattr(mirror.config, "SOCKET_PATH"):
-            try:
-                del mirror.config.SOCKET_PATH
-            except AttributeError:
-                pass
+    mirror.config.load(cfg_path)
+    assert mirror.config.SOCKET_PATH == str(custom_dir)
+    assert str(_default_master_socket_path()) == str(custom_dir / "master.sock")
+    assert str(_default_worker_socket_path()) == str(custom_dir / "worker.sock")
 
 
 def test_load_preserves_runtime_stat_fields(tmp_path, monkeypatch):

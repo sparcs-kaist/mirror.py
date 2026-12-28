@@ -4,7 +4,18 @@ import logging
 import json
 from unittest.mock import MagicMock, patch
 from pathlib import Path
+import mirror.socket.worker
 from mirror.command.worker import worker
+
+
+@pytest.fixture(autouse=True)
+def isolate_worker_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep simulated shutdown and server registration local to this test."""
+    monkeypatch.setattr(mirror, "exit", False)
+    monkeypatch.setattr(mirror, "log", mirror.log)
+    monkeypatch.setattr(mirror.socket.worker, "_instance", None)
+    monkeypatch.setattr(signal, "signal", MagicMock())
+
 
 @pytest.fixture
 def mock_server():
@@ -55,39 +66,25 @@ def test_worker_signal_handling(mock_server):
             signal_handler = handler
             
     with patch("signal.signal", side_effect=capture_signal):
-        with patch("time.sleep", side_effect=Exception("BreakLoop")):
-            try:
-                worker("config.json")
-            except:
-                pass
+        with patch("mirror.worker.manage", return_value=None):
+            worker("config.json")
 
     assert signal_handler is not None
     
     # Trigger signal handler
     with patch("sys.exit") as mock_exit:
         signal_handler(signal.SIGINT, None)
+        assert mirror.exit is True
         server_instance.stop.assert_called()
         mock_exit.assert_called_with(0)
 
-def test_worker_config_usage(mock_server, mock_logging):
+def test_worker_config_usage(mock_server, mock_logging, tmp_path: Path) -> None:
     mock_basic_config, _ = mock_logging
-    
-    # Create a mock config content
-    mock_config = '{"settings": {"logger": {"level": "DEBUG"}}}'
-    
-    with patch("builtins.open", new_callable=MagicMock):
-        mock_file = MagicMock()
-        mock_file.__enter__.return_value.read.return_value = mock_config
-        
-        # Mock json.load to return the dict
-        with patch("json.load", return_value={"settings": {"logger": {"level": "DEBUG"}}}):
-            with patch("pathlib.Path.exists", return_value=True):
-                 with patch("time.sleep", side_effect=Exception("BreakLoop")):
-                    try:
-                        worker("config.json")
-                    except:
-                        pass
-    
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"settings": {"logger": {"level": "DEBUG"}}}))
+    with patch("mirror.worker.manage", return_value=None):
+        worker(str(config))
+
     # Verify basicConfig was called with DEBUG level
     mock_basic_config.assert_called_with(
         level=logging.DEBUG,

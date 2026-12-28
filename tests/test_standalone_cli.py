@@ -7,8 +7,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+import mirror.sync
 from mirror.__main__ import main
 from mirror.command.standalone import _parse_options, _resolve_state_dir, _build_minimal_config
+
+
+@pytest.fixture(autouse=True)
+def isolate_standalone_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore process globals changed by CliRunner after each invocation."""
+    monkeypatch.setattr(mirror.sync, "_standalone_mode", False)
+    monkeypatch.setattr(mirror.sync, "_standalone_result", {})
+    monkeypatch.setattr(mirror, "STATE_PATH", mirror.STATE_PATH)
+    monkeypatch.setattr(mirror, "conf", None, raising=False)
+    monkeypatch.setattr(mirror, "packages", None, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +474,6 @@ class TestStandaloneIntegration:
 
         import mirror
         import mirror.config
-        import mirror.sync
 
         standalone_module = importlib.import_module("mirror.command.standalone")
 
@@ -498,16 +508,6 @@ class TestStandaloneIntegration:
         monkeypatch.setattr(
             mirror.config, "STAT_DATA_PATH", global_stat_path, raising=False
         )
-        monkeypatch.setattr(mirror, "conf", object(), raising=False)
-        monkeypatch.setattr(mirror, "packages", object(), raising=False)
-        monkeypatch.setattr(mirror, "STATE_PATH", state)
-        monkeypatch.setattr(mirror.sync, "_standalone_mode", False)
-        monkeypatch.setattr(
-            mirror.sync,
-            "_standalone_result",
-            dict(mirror.sync._standalone_result),
-        )
-
         runner = CliRunner()
         result = runner.invoke(main, [
             "standalone", "local",

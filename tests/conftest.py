@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import shutil
+from tempfile import TemporaryDirectory
 import types
 from unittest.mock import MagicMock, patch
 
@@ -9,42 +9,16 @@ import pytest
 
 import mirror
 
+
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_environment():
-    """
-    This autouse fixture runs once per session to set up the test environment.
-    It modifies the default RUN_PATH and STATE_PATH to use a temporary
-    test-specific directory, preventing tests from interfering with the
-    actual production environment or each other.
-    """
-    # Define temporary paths within the project's test environment directory
-    test_run_path = Path("test_env/run")
-    test_state_path = Path("test_env/state")
-
-    # Clean up old test directories if they exist
-    if test_run_path.exists():
-        shutil.rmtree(test_run_path)
-    if test_state_path.exists():
-        shutil.rmtree(test_state_path)
-
-    # Create the temporary directories
-    test_run_path.mkdir(parents=True, exist_ok=True)
-    test_state_path.mkdir(parents=True, exist_ok=True)
-
-    # Monkeypatch the paths in the mirror module
-    mirror.RUN_PATH = test_run_path
-    mirror.STATE_PATH = test_state_path
-
-    print(f"Redirected mirror.RUN_PATH to {test_run_path}")
-    print(f"Redirected mirror.STATE_PATH to {test_state_path}")
-
-    # Yield control to the test session
-    yield
-
-    # Teardown: Clean up the temporary directories after the test session
-    print("Cleaning up test environment...")
-    shutil.rmtree(test_run_path)
-    shutil.rmtree(test_state_path)
+    """Give each test session its own short-lived runtime and state directories."""
+    with TemporaryDirectory(prefix="mirror-tests-") as root, pytest.MonkeyPatch.context() as patcher:
+        for name in ("run", "state"):
+            path = Path(root) / name
+            path.mkdir()
+            patcher.setattr(mirror, f"{name.upper()}_PATH", path)
+        yield
 
 
 @pytest.fixture
@@ -88,10 +62,12 @@ def clean_sync_state():
     import mirror.sync
 
     with mirror.sync._start_lock:
+        mirror.sync._preparing.clear()
         mirror.sync._extra_args.clear()
         mirror.sync._watchdog_fired.clear()
     yield
     with mirror.sync._start_lock:
+        mirror.sync._preparing.clear()
         mirror.sync._extra_args.clear()
         mirror.sync._watchdog_fired.clear()
 
