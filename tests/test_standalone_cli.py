@@ -4,6 +4,7 @@ import json
 import os
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -164,9 +165,11 @@ class TestResolveStateDir:
         locked.chmod(0o555)
         monkeypatch.setattr(mirror, "STATE_PATH", locked)
         try:
-            result = _resolve_state_dir(None)
-            assert result.exists()
-            assert "mirror_standalone_" in result.name
+            with click.Context(main):
+                result = _resolve_state_dir(None)
+                assert result.exists()
+                assert "mirror_standalone_" in result.name
+            assert not result.exists()
         finally:
             locked.chmod(0o755)
 
@@ -185,44 +188,20 @@ class TestResolveStateDir:
 # ---------------------------------------------------------------------------
 
 
-class TestBuildMinimalConfig:
-    def test_returns_config_instance(self):
-        """_build_minimal_config returns a Config instance."""
-        import mirror.structure
+def test_minimal_config_uses_current_user_and_temporary_log_directory():
+    import mirror.structure
+
+    with click.Context(main):
         conf = _build_minimal_config()
         assert isinstance(conf, mirror.structure.Config)
-
-    def test_uid_equals_current(self):
-        """Config uid matches os.getuid()."""
-        conf = _build_minimal_config()
-        assert conf.uid == os.getuid()
-
-    def test_gid_equals_current(self):
-        """Config gid matches os.getgid()."""
-        conf = _build_minimal_config()
-        assert conf.gid == os.getgid()
-
-    def test_logfolder_is_writable_dir(self):
-        """logfolder exists and is a writable directory."""
-        conf = _build_minimal_config()
-        assert conf.logfolder.exists()
-        assert os.access(conf.logfolder, os.W_OK)
-
-    def test_statusfile_path(self):
-        """statusfile is under the same directory as logfolder."""
-        conf = _build_minimal_config()
-        assert conf.statusfile.parent == conf.logfolder
-
-    def test_name_is_standalone(self):
-        """Config name is 'standalone'."""
-        conf = _build_minimal_config()
         assert conf.name == "standalone"
-
-    def test_ftpsync_instance(self):
-        """Config.ftpsync is a Config.FTPSync instance."""
-        import mirror.structure
-        conf = _build_minimal_config()
+        assert conf.uid == os.getuid()
+        assert conf.gid == os.getgid()
+        assert conf.logfolder.is_dir()
+        assert os.access(conf.logfolder, os.W_OK)
+        assert conf.statusfile.parent == conf.logfolder
         assert isinstance(conf.ftpsync, mirror.structure.Config.FTPSync)
+    assert not conf.logfolder.exists()
 
 
 # ---------------------------------------------------------------------------
