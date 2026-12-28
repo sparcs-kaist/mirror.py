@@ -24,6 +24,13 @@ _ALLOWED_EXTRA_ENV_KEYS = frozenset({"SSH_ORIGINAL_COMMAND", "SSH_CONNECTION"})
 _start_lock = threading.Lock()
 _extra_args: dict[str, dict[str, str]] = {}
 _watchdog_fired: set[str] = set()
+_preparing: dict[str, object] = {}
+
+
+def is_preparing(pkgid: str) -> bool:
+    """Return whether a launch can still submit a job to the worker."""
+    with _start_lock:
+        return pkgid in _preparing
 
 # Standalone mode: when True, on_sync_done short-circuits to avoid any
 # stat/web/status persistence, and execute_command runs in-process instead
@@ -248,6 +255,8 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
                 else:
                     package.set_status("ERROR")
                 raise
+            launch = object()
+            _preparing[pkgid] = launch
             if clean:
                 _extra_args[pkgid] = clean
                 registered_extra_args = True
@@ -281,8 +290,10 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
                 # Belt-and-suspenders: guarantee cleanup even if on_sync_done
                 # itself raised (discard/pop are idempotent).
                 with _start_lock:
-                    _extra_args.pop(pkgid, None)
-                    _watchdog_fired.discard(pkgid)
+                    if _preparing.get(pkgid) is launch:
+                        del _preparing[pkgid]
+                        _extra_args.pop(pkgid, None)
+                        _watchdog_fired.discard(pkgid)
 
         thread = Thread(target=_runner, daemon=True)
         thread.start()
@@ -291,6 +302,7 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
         if not started:
             with mirror.config._reload_state_lock:
                 with _start_lock:
+                    _preparing.pop(pkgid, None)
                     pkg_logger = mirror.logger.get(pkgid)
                     if pkg_logger and pkg_logger.handlers:
                         try:

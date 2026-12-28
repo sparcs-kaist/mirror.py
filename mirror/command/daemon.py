@@ -278,6 +278,10 @@ def daemon(config: str) -> None:
                         _clear_mismatch(package.pkgid)
                         continue
 
+                    # Completion may have published a deferred reload since this snapshot.
+                    with mirror.config._reload_state_lock:
+                        if mirror.packages.get(package.pkgid) is not package:
+                            continue
                     if package.is_disabled():
                         _clear_mismatch(package.pkgid)
                         mirror.log.debug(f"Package {package.pkgid} is disabled. Skipping.")

@@ -119,7 +119,9 @@ mirror config reload [--socket PATH] [--timeout SECONDS]
 Ask the running master to reload its configuration. The result reports added,
 removed, and modified packages plus any warnings. Settings that cannot be
 changed safely at runtime remain at their current values and require a daemon
-restart.
+restart. If a package is removed during sync preparation, the master keeps
+tracking it until the job finishes. Removal of a job already handed to the
+worker still requests a stop. Reload warnings identify deferred removals.
 
 | Option | Default | Description |
 |--------|---------|-------------|

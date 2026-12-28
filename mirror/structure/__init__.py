@@ -58,6 +58,7 @@ class Package:
         errorcount: int = 0
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
+        running_synctype: Optional[str] = None
 
         @classmethod
         def from_dict(cls, data: dict) -> "Package.StatusInfo":
@@ -65,6 +66,7 @@ class Package:
                 "lasterrorlog",
                 "lastsuccesslog",
                 "runninglog",
+                "running_synctype",
                 "errorcount",
                 "lastsuccesstime",
                 "lasterrortime",
@@ -156,6 +158,12 @@ class Package:
             if logfile:
                 self.statusinfo.lasterrorlog = str(logfile)
 
+        self.statusinfo.running_synctype = self.synctype if status == "SYNC" else None
+        if status != "SYNC":
+            packages = getattr(mirror, "packages", None)
+            if isinstance(packages, Packages) and self.pkgid in packages._deferred:
+                packages._finish_deferred(self)
+
         mirror.event.post_event(
             "MASTER.PACKAGE_STATUS_UPDATE.POST",
             self,
@@ -180,6 +188,11 @@ class Package:
             "status": self.status,
             "statusinfo": self.statusinfo.to_dict()
         }
+        info = package_dict["status"]["statusinfo"]
+        if self.is_syncing():
+            info["running_synctype"] = self.synctype
+        else:
+            info.pop("running_synctype", None)
         if "statusinfo" in package_dict:
             del package_dict["statusinfo"]
 
@@ -239,9 +252,32 @@ class Packages(Options):
             self._validate_id(pkgid)
             if pkgs[pkgid]["id"] != pkgid:
                 raise ValueError(f"Package id must match its map key '{pkgid}'")
+        self._deferred: dict[str, Package | None] = {}
         self._keys = list(pkgs.keys())
         for key in pkgs:
             setattr(self, key, Package.from_dict(pkgs[key]))
+
+    def _defer_reload(self, running: Package) -> None:
+        """Keep the running job in the candidate collection until completion."""
+        key = running.pkgid
+        self._validate_id(key)
+        self._keys.append(key)
+        self._deferred[key] = None
+        setattr(self, key, running)
+
+    def _finish_deferred(self, package: Package) -> None:
+        """Publish a deferred reload under the state lock, preserving readers' snapshots."""
+        from copy import copy
+
+        key = package.pkgid
+        if self.get(key) is not package:
+            return
+        updated = copy(self)
+        updated._deferred = self._deferred.copy()
+        updated._deferred.pop(key)
+        updated._keys = [pkgid for pkgid in self._keys if pkgid != key]
+        delattr(updated, key)
+        mirror.packages = updated
 
     @classmethod
     def _validate_id(cls, pkgid: str) -> None:

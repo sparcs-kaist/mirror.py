@@ -467,3 +467,62 @@ def test_reload_does_not_claim_already_finished_job_was_stopped(reload_env: dict
     result = mirror.config.reload()
     assert result["killed_inflight"] == []
     assert "not_found" in " ".join(result["warnings"])
+
+
+@pytest.mark.parametrize("success, restore, restart", [
+    (True, False, False), (False, False, False), (True, True, False), (True, False, True),
+])
+def test_remove_during_preparation_waits_for_completion(reload_env, monkeypatch, success, restore, restart):
+    from threading import Event, Thread
+
+    import mirror.socket.worker
+
+    entered, release = Event(), Event()
+    threads = []
+
+    def execute(*args):
+        entered.set()
+        assert release.wait(5)
+
+    def make_thread(**kwargs):
+        threads.append(Thread(**kwargs))
+        return threads[-1]
+
+    record = MagicMock(execute=execute)
+    stop = MagicMock()
+    monkeypatch.setattr(mirror.socket.worker, "stop_command", stop)
+    monkeypatch.setattr(mirror.sync, "Thread", make_thread)
+    monkeypatch.setattr(mirror.plugin, "get_record", lambda method: record)
+    monkeypatch.setattr(mirror.logger, "create_logger", MagicMock())
+    monkeypatch.setattr(mirror.logger, "get_log_path", lambda logger: None)
+    monkeypatch.setattr(mirror.logger, "get", MagicMock())
+    monkeypatch.setattr(mirror.logger, "close_logger", lambda logger: None)
+    monkeypatch.setattr(mirror.event, "post_event", lambda *args, **kwargs: None)
+    pkg = mirror.packages.get("pkg-one")
+    mirror.sync.start(pkg)
+    try:
+        assert entered.wait(5)
+        _write_config(reload_env, {})
+        result = mirror.config.reload()
+        assert any("removal deferred" in warning for warning in result["warnings"])
+        assert mirror.packages.get(pkg.pkgid) is pkg
+        assert pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]
+    finally:
+        release.set()
+        threads[0].join(5)
+    assert not mirror.sync.is_preparing(pkg.pkgid)
+    if restore:
+        _write_config(reload_env, reload_env["initial_pkgs"])
+    assert mirror.config.reload()["status"] == "ok"
+    stop.assert_not_called()
+    if restart:
+        mirror.config.load(reload_env["config_path"])
+        assert mirror.packages.get(pkg.pkgid).is_disabled()
+        assert pkg.settings.src not in reload_env["stat_path"].read_text()
+    assert mirror.packages.get(pkg.pkgid).is_syncing()
+    mirror.sync.on_sync_done(pkg.pkgid, success, 0 if success else 1)
+    record.on_sync_done.assert_called_once()
+    mirror.config._on_package_status_update()
+    assert (pkg.pkgid in mirror.packages.keys()) == restore
+    assert (pkg.pkgid in mirror.status["lists"]) == restore
+    assert (pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]) == restore

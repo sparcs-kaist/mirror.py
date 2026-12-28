@@ -138,7 +138,10 @@ def _validate_state_paths(config_path: Path | None, stat_path: Path, status_path
         raise ValueError("Configuration, statfile and statusfile must use distinct paths.")
 
 
-def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True, is_reload: bool = False) -> None:
+def _load_from_dict(
+    config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True,
+    is_reload: bool = False, deferred_removals: tuple[str, ...] = (),
+) -> None:
     """Load application state from an already-parsed config dictionary.
 
     Used by load() for initial startup and by the reload path when the config
@@ -155,6 +158,7 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             Set to False in contexts where plugin registration must be skipped
             (e.g. unit tests or partial reloads).
         is_reload(bool): Preserve live runtime state and refresh published outputs.
+        deferred_removals(tuple): Keep these packages until their jobs finish.
     """
     global CONFIG_PATH, STAT_DATA_PATH, STATUS_PATH, SOCKET_PATH
 
@@ -223,7 +227,31 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
             with plugins:
                 candidate_packages = mirror.structure.Packages(final_stat_packages)
-                if mirror.plugin._status_stat_hooks or mirror.plugin._stat_transform_owner:
+                if not is_reload:
+                    for key in stat_packages.keys() - config_packages.keys():
+                        saved = stat_packages[key]
+                        status = saved.get("status") if isinstance(saved, dict) else None
+                        if not isinstance(status, dict) or status.get("status") != "SYNC":
+                            continue
+                        info = status.get("statusinfo", {})
+                        if not isinstance(info, dict) or not info.get("pending_removal"):
+                            continue
+                        if not isinstance(info.get("running_synctype"), str) or not info["running_synctype"]:
+                            continue
+                        # Restore only the identity and runtime state needed by completion.
+                        pending = mirror.structure.Package(
+                            pkgid=key, name=key, href="", link=[], disabled=True,
+                            synctype=info["running_synctype"], syncrate=0, status="SYNC",
+                            settings=mirror.structure.PackageSettings(hidden=True, src="", dst=""),
+                            timestamp=saved.get("timestamp", 0), lastsync=saved.get("lastsync", 0),
+                            statusinfo=mirror.structure.Package.StatusInfo.from_dict(info),
+                        )
+                        candidate_packages._defer_reload(pending)
+                for key in deferred_removals:
+                    current = mirror.packages.get(key)
+                    if current and current.is_syncing():
+                        candidate_packages._defer_reload(current)
+                if candidate_packages._deferred or mirror.plugin._status_stat_hooks or mirror.plugin._stat_transform_owner:
                     full_stat_to_save = _build_stat_payload(candidate_conf.name, candidate_packages)
                 _atomic_write_json(stat_path, full_stat_to_save, mode=0o600)
         except Exception:
@@ -455,8 +483,16 @@ def _apply_reload() -> dict:
     # Step g: Stop in-flight syncs for removed packages.
     killed_inflight: list[str] = []
     removed_with_inflight: set[str] = set()
+    deferred_removals = []
     for pkgid in removed:
-        if (pkg := mirror.packages.get(pkgid)) is not None and pkg.is_syncing():
+        with _reload_state_lock:
+            pkg = mirror.packages.get(pkgid)
+            if pkg is None or not pkg.is_syncing():
+                continue
+            if mirror.sync.is_preparing(pkgid) or pkgid in mirror.packages._deferred:
+                deferred_removals.append(pkgid)
+                continue
+        if pkg.is_syncing():
             removed_with_inflight.add(pkgid)
             try:
                 result = mirror.socket.worker.stop_command(job_id=pkgid)
@@ -501,7 +537,13 @@ def _apply_reload() -> dict:
             )
 
     # Step j: Apply — _load_from_dict holds _reload_state_lock internally.
-    _load_from_dict(sanitized_dict, load_plugins=False, is_reload=True)
+    with _reload_state_lock:
+        _load_from_dict(
+            sanitized_dict, load_plugins=False, is_reload=True,
+            deferred_removals=tuple(deferred_removals),
+        )
+        for pkgid in mirror.packages._deferred:
+            warnings.append(f"package {pkgid}: removal deferred until sync completes")
 
     return {
         "status": "ok",
@@ -593,6 +635,8 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
     for pkg_id in packages.keys():
         package = packages.get(pkg_id)
         pkg_dict = package.to_dict()
+        if isinstance(packages, mirror.structure.Packages) and packages._deferred.get(pkg_id, package) is None:
+            pkg_dict["status"]["statusinfo"]["pending_removal"] = True
         if mirror.plugin._status_stat_hooks:
             plugin_extras = {}
             for plugin_name, hook in mirror.plugin._status_stat_hooks:
