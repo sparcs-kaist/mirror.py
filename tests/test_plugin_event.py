@@ -56,6 +56,28 @@ def test_event_plugin_listener_receives_event():
     assert received[0][0] == ("payload-arg",)
 
 
+def test_event_plugin_setup_failure_rolls_back_registration_and_listeners():
+    """A failed setup must not leave the plug-in or its listeners registered."""
+    received = []
+
+    def listener():
+        received.append(True)
+
+    def failing_setup():
+        mirror.event.on("test-event-setup-failure", listener)
+        raise RuntimeError("setup failed")
+
+    record = event_plugin(name="test-event-setup-failure", setup=failing_setup)
+
+    with pytest.raises(RuntimeError, match="setup failed"):
+        _register_event(record)
+
+    mirror.event.post_event("test-event-setup-failure", wait=True)
+
+    assert mirror.plugin.get_record("test-event-setup-failure") is None
+    assert received == []
+
+
 def test_event_plugin_listener_not_called_after_off():
     """After mirror.event.off, the listener must no longer be invoked."""
     received = []

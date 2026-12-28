@@ -484,8 +484,22 @@ def _register_event(record: PluginRecord) -> None:
             f"Plug-in name '{record.name}' is already registered "
             f"(type={_registry[record.name].type!r})"
         )
+    events = mirror.event._manager
+    with events._lock:
+        listeners = {
+            event_name: entries.copy()
+            for event_name, entries in events._listeners.items()
+        }
+
     _registry[record.name] = record
-    record.setup()
+    try:
+        record.setup()
+    except Exception:
+        if _registry.get(record.name) is record:
+            _registry.pop(record.name)
+        with events._lock:
+            events._listeners = listeners
+        raise
 
 
 def _register_status(record: PluginRecord) -> None:
