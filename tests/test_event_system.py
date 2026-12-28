@@ -137,5 +137,77 @@ def test_once_listener_can_be_removed_with_original_callback():
     assert calls == []
 
 
+def test_waiting_event_runs_listeners_in_priority_order():
+    """wait=True must preserve priority order through listener completion."""
+    manager = event.EventManager(max_workers=2)
+    calls = []
+
+    def first():
+        time.sleep(0.05)
+        calls.append("first")
+
+    def second():
+        calls.append("second")
+
+    manager.on("test.priority.wait", second, priority=20)
+    manager.on("test.priority.wait", first, priority=10)
+    try:
+        manager.post_event("test.priority.wait", wait=True)
+    finally:
+        manager.shutdown()
+
+    assert calls == ["first", "second"]
+
+
+def test_async_event_returns_immediately_and_preserves_priority_order():
+    """Async dispatch must return promptly and run its batch in priority order."""
+    manager = event.EventManager(max_workers=2)
+    release = threading.Event()
+    first_started = threading.Event()
+    calls = []
+
+    def first():
+        first_started.set()
+        release.wait(timeout=1.0)
+        calls.append("first")
+
+    def second():
+        calls.append("second")
+
+    manager.on("test.priority.async", second, priority=20)
+    manager.on("test.priority.async", first, priority=10)
+    try:
+        manager.post_event("test.priority.async")
+        assert first_started.wait(timeout=1.0)
+        assert calls == []
+        release.set()
+    finally:
+        manager.shutdown()
+
+    assert calls == ["first", "second"]
+
+
+def test_nested_waiting_event_does_not_deadlock_single_worker():
+    """A listener may synchronously post another event with one worker thread."""
+    manager = event.EventManager(max_workers=1)
+    calls = []
+
+    def inner():
+        calls.append("inner")
+
+    def outer():
+        manager.post_event("test.nested.inner", wait=True)
+        calls.append("outer")
+
+    manager.on("test.nested.inner", inner)
+    manager.on("test.nested.outer", outer)
+    try:
+        manager.post_event("test.nested.outer", wait=True)
+    finally:
+        manager.shutdown()
+
+    assert calls == ["inner", "outer"]
+
+
 if __name__ == "__main__":
     test_event_system()

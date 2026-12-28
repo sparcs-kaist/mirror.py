@@ -1,6 +1,6 @@
 import threading
 import logging
-from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -16,6 +16,7 @@ class EventManager:
         self._lock = threading.Lock()
         # Thread pool for asynchronous execution
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="EventWorker")
+        self._execution_state = threading.local()
 
     def on(self, event_name: str, listener: Callable, priority: int = 50) -> None:
         """Register a listener for a specific event.
@@ -99,25 +100,38 @@ class EventManager:
 
         logger.debug(f"Event '{event_name}' fired. Triggering {len(listeners)} listeners.")
 
-        futures = []
-        # listeners list is already sorted by priority during 'on' registration
-        for _, listener in listeners:
-            future = self._execute_listener(listener, event_name, *args, **kwargs)
-            if wait:
-                futures.append(future)
-        
-        if wait and futures:
-            wait_futures(futures)
+        callbacks = [listener for _, listener in listeners]
+        if wait and getattr(self._execution_state, "active", False):
+            self._execute_listeners(callbacks, event_name, *args, **kwargs)
+            return
 
-    def _execute_listener(self, listener: Callable, event_name: str, *args, **kwargs) -> Future:
-        """Submit a single listener to the thread pool for safe async execution."""
-        def wrapper():
-            try:
-                listener(*args, **kwargs)
-            except Exception as e:
-                logger.exception(f"Error in event listener '{listener.__name__}' for '{event_name}': {e}")
+        future = self._executor.submit(
+            self._execute_listeners,
+            callbacks,
+            event_name,
+            *args,
+            **kwargs,
+        )
+        if wait:
+            future.result()
 
-        return self._executor.submit(wrapper)
+    def _execute_listeners(self, listeners: list[Callable], event_name: str, *args, **kwargs) -> None:
+        """Execute a priority-sorted listener batch sequentially."""
+        previous_state = getattr(self._execution_state, "active", False)
+        self._execution_state.active = True
+        try:
+            for listener in listeners:
+                self._call_listener(listener, event_name, *args, **kwargs)
+        finally:
+            self._execution_state.active = previous_state
+
+    @staticmethod
+    def _call_listener(listener: Callable, event_name: str, *args, **kwargs) -> None:
+        """Call one listener while isolating its exception from the batch."""
+        try:
+            listener(*args, **kwargs)
+        except Exception as e:
+            logger.exception(f"Error in event listener '{listener.__name__}' for '{event_name}': {e}")
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the event manager and its thread pool.
