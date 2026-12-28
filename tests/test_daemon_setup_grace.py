@@ -51,13 +51,16 @@ def test_grace_period_prevents_error_transition_when_sync_is_recent(
     SETUP_GRACE_SECONDS ago, the daemon loop must skip the ERROR transition.
     """
     pkgid = "grace-pkg-recent"
-    # Timestamp set to now (sync just started).
-    pkg = _make_syncing_pkg(pkgid, timestamp_ms=time.time() * 1000)
+    base_time = time.time()
+    recent_timestamp_ms = (base_time - (SETUP_GRACE_SECONDS - 10)) * 1000
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=recent_timestamp_ms)
     mirror.packages = {pkgid: pkg}
+    _mismatch_first_seen[pkgid] = base_time - MISMATCH_GRACE_SECONDS - 1
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
          patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
+         patch("time.time", return_value=base_time), \
          patch("time.sleep", side_effect=KeyboardInterrupt), \
          patch("sys.exit"):
         try:
@@ -65,6 +68,7 @@ def test_grace_period_prevents_error_transition_when_sync_is_recent(
         except KeyboardInterrupt:
             pass
 
+    _mismatch_first_seen.clear()
     pkg.set_status.assert_not_called()
 
 

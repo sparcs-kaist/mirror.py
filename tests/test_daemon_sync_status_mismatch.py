@@ -186,7 +186,20 @@ def test_first_branch_skip_when_status_flipped_under_lock(
     pkg.status = "SYNC"
     pkg.timestamp = stale_timestamp_ms
     pkg.is_disabled.return_value = False
-    pkg.is_syncing.side_effect = [True, True, False]
+    lock_owned_during_recheck: list[bool] = []
+    syncing_calls = 0
+
+    def is_syncing() -> bool:
+        nonlocal syncing_calls
+        syncing_calls += 1
+        if syncing_calls == 3:
+            lock_owned_during_recheck.append(
+                mirror.config._reload_state_lock._is_owned()
+            )
+            return False
+        return True
+
+    pkg.is_syncing.side_effect = is_syncing
     pkg.set_status = MagicMock()
     mirror.packages = {pkgid: pkg}
 
@@ -222,6 +235,36 @@ def test_first_branch_skip_when_status_flipped_under_lock(
             pass
 
     _mismatch_first_seen.clear()
+    pkg.set_status.assert_not_called()
+    assert lock_owned_during_recheck == [True]
+
+
+def test_preparing_package_is_not_treated_as_worker_orphan(
+    daemon_master_server,
+    daemon_dependencies,
+) -> None:
+    """A launch still preparing may legitimately have no worker job yet."""
+    _mismatch_first_seen.clear()
+    pkgid = "mismatch-preparing"
+    base_time = time.time()
+    stale_timestamp_ms = (base_time - (SETUP_GRACE_SECONDS + 10)) * 1000
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=stale_timestamp_ms)
+    mirror.packages = {pkgid: pkg}
+    _mismatch_first_seen[pkgid] = base_time - MISMATCH_GRACE_SECONDS - 1
+
+    with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
+         patch("mirror.sync.is_preparing", return_value=True) as is_preparing, \
+         patch("time.time", return_value=base_time), \
+         patch("time.sleep", side_effect=KeyboardInterrupt), \
+         patch("sys.exit"):
+        try:
+            daemon("config.json")
+        except KeyboardInterrupt:
+            pass
+
+    assert pkgid not in _mismatch_first_seen
+    is_preparing.assert_called_once_with(pkgid)
     pkg.set_status.assert_not_called()
 
 
