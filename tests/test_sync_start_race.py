@@ -30,14 +30,12 @@ def test_concurrent_start_rejects_second_call():
     pkg = _make_pkg("race1")
     started_event = threading.Event()
     release_event = threading.Event()
-    finished_event = threading.Event()
+    runners = []
 
     def block_execute(*a, **kw):
+        runners.append(threading.current_thread())
         started_event.set()
-        try:
-            assert release_event.wait(timeout=2.0)
-        finally:
-            finished_event.set()
+        release_event.wait(timeout=5.0)
 
     import mirror.plugin
     fake_record = MagicMock()
@@ -57,17 +55,21 @@ def test_concurrent_start_rejects_second_call():
                 start(pkg)
         finally:
             release_event.set()
-
-    assert finished_event.wait(timeout=2.0), "sync runner thread did not finish"
+            for runner in runners:
+                runner.join(timeout=2.0)
+                assert not runner.is_alive(), "sync runner thread did not finish"
+        assert not sync_mod.is_preparing(pkg.pkgid)
 
 
 def test_status_error_when_execute_raises_immediately():
     pkg = _make_pkg("race2")
     error_status = threading.Event()
+    runners = []
 
     def set_status(status, logfile=None) -> None:
         pkg.status = status
         if status == "ERROR":
+            runners.append(threading.current_thread())
             error_status.set()
 
     pkg.set_status.side_effect = set_status
@@ -91,6 +93,10 @@ def test_status_error_when_execute_raises_immediately():
         assert error_status.wait(timeout=2.0), (
             "execute failure did not transition to ERROR"
         )
+        runner, = runners
+        runner.join(timeout=2.0)
+        assert not runner.is_alive()
+        assert not sync_mod.is_preparing(pkg.pkgid)
 
     assert pkg.status == "ERROR", (
         f"expected status ERROR after execute failure, got {pkg.status!r}"
