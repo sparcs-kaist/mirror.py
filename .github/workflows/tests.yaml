@@ -1,0 +1,51 @@
+name: Tests
+
+on: pull_request
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: "3.13"
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install test tools
+        run: sudo apt-get update && sudo apt-get install -y rsync
+      - run: uv sync --locked
+      - name: Run default tests
+        run: uv run --locked pytest
+      - name: Run Docker integration tests
+        run: uv run --locked pytest -m integration -v
+
+  editor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: uv sync --locked --group docs
+      - run: npm --prefix docs/editor ci
+      - run: npm --prefix docs/editor test
+      - run: npm --prefix docs/editor run build
+      - name: Build documentation
+        run: uv run --locked --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
+      - name: Install browser dependencies
+        working-directory: docs/editor
+        run: npx playwright install --with-deps chromium firefox
+      - run: npm --prefix docs/editor run test:browser
