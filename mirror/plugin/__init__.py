@@ -49,9 +49,10 @@ import importlib
 import importlib.metadata
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Literal, Optional
+from typing import Callable, Iterator, Literal, Optional
 
 import mirror
 
@@ -647,6 +648,43 @@ def load_builtin_plugins() -> None:
 # ---------------------------------------------------------------------------
 # Phase B — external plug-ins + config-based disabling
 # ---------------------------------------------------------------------------
+
+@contextmanager
+def startup_plugins(settings: dict) -> Iterator[None]:
+    """Restore registered plugins if startup validation or persistence fails.
+
+    Args:
+        settings: Candidate plugin settings from the main configuration.
+
+    Yields:
+        Control with candidate sync methods and hooks registered.
+    """
+    global _stat_transform_owner, _web_status_transform_owner
+    registry = _registry.copy()
+    methods = mirror.sync.methods.copy()
+    stat_hooks = _status_stat_hooks.copy()
+    web_hooks = _status_web_hooks.copy()
+    outputs = _status_outputs.copy()
+    transforms = _stat_transform_owner, _web_status_transform_owner
+    events = mirror.event._manager
+    with events._lock:
+        listeners = {name: entries.copy() for name, entries in events._listeners.items()}
+    try:
+        load_external_plugins(settings)
+        yield
+    except Exception:
+        _registry.clear()
+        _registry.update(registry)
+        mirror.sync.methods[:] = methods
+        _status_stat_hooks[:] = stat_hooks
+        _status_web_hooks[:] = web_hooks
+        _status_outputs.clear()
+        _status_outputs.update(outputs)
+        _stat_transform_owner, _web_status_transform_owner = transforms
+        with events._lock:
+            events._listeners = listeners
+        raise
+
 
 def load_external_plugins(plugin_settings: dict) -> None:
     """Phase B: disable built-ins per config and load third-party plug-ins.

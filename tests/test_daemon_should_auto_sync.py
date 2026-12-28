@@ -18,6 +18,7 @@ def make_package(syncrate: int, lastsync: float, status: str) -> MagicMock:
     pkg.syncrate = syncrate
     pkg.lastsync = lastsync
     pkg.status = status
+    pkg.statusinfo.lasterrortime = 0.0
     return pkg
 
 
@@ -69,3 +70,18 @@ def test_error_retry_within_syncrate_returns_true():
     # lastsync=now-120 < syncrate=600 but > errorcontinuetime=60
     pkg = make_package(syncrate=600, lastsync=now - 120, status="ERROR")
     assert should_auto_sync(pkg, now, errorcontinuetime=60) is True
+
+
+def test_error_retry_waits_for_errorcontinuetime_after_syncrate_elapsed():
+    """ERROR packages must observe the retry delay even if syncrate elapsed."""
+    now = 1000.0
+    pkg = make_package(syncrate=10, lastsync=now - 11, status="ERROR")
+    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
+
+
+def test_error_retry_uses_error_transition_time_when_lastsync_is_stale():
+    """Pre-delegation failures must wait from their ERROR transition time."""
+    now = 1000.0
+    pkg = make_package(syncrate=10, lastsync=0.0, status="ERROR")
+    pkg.statusinfo.lasterrortime = now - 11
+    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False

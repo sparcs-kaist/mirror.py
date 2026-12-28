@@ -117,11 +117,11 @@ def should_auto_sync(package: mirror.structure.Package, now: float, errorcontinu
     """
     if package.syncrate <= 0:
         return False
-    if now - package.lastsync > package.syncrate:
-        return True
-    if package.status == "ERROR" and now - package.lastsync > errorcontinuetime:
-        return True
-    return False
+    if package.status == "ERROR":
+        last_error_time = package.statusinfo.lasterrortime
+        retry_reference = max(package.lastsync, last_error_time)
+        return now - retry_reference > errorcontinuetime
+    return now - package.lastsync > package.syncrate
 
 
 def daemon(config: str) -> None:

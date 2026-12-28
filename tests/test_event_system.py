@@ -1,3 +1,4 @@
+import threading
 import time
 import mirror.event as event
 
@@ -95,6 +96,27 @@ def test_pre_listener_observes_pre_mutation_status():
         _t.sleep(0.05)
     # POST observes the new status
     assert post_observed and post_observed[0][1] == "ACTIVE"
+
+
+def test_once_listener_is_claimed_before_async_execution():
+    """Concurrent posts must submit a one-shot listener only once."""
+    manager = event.EventManager(max_workers=2)
+    release = threading.Event()
+    calls = []
+
+    def one_shot():
+        release.wait(timeout=1.0)
+        calls.append("called")
+
+    manager.once("test.once", one_shot)
+    try:
+        manager.post_event("test.once")
+        manager.post_event("test.once")
+        release.set()
+    finally:
+        manager.shutdown()
+
+    assert calls == ["called"]
 
 
 if __name__ == "__main__":

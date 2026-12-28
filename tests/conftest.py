@@ -273,7 +273,7 @@ class FinishedFakePopen:
     """Minimal completed process used by worker pruning tests."""
 
     def __init__(self, *args, **kwargs):
-        self.pid = 1
+        self.pid = None  # No live process group for a completed test double.
         self.returncode = 0
         self.stdin = None
         self.stdout = None

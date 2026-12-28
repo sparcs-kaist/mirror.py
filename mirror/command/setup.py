@@ -7,8 +7,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from prompt_toolkit.shortcuts import print_formatted_text
+import click
 from click.shell_completion import BashComplete
+from prompt_toolkit.shortcuts import print_formatted_text
 
 from mirror.config.config import DEFAULT_CONFIG
 from mirror.toolbox import command_exists
@@ -226,12 +227,12 @@ def _print_next_steps(config_written: bool) -> None:
 def setup() -> None:
     """Provision directories, systemd units, and verify daemon prerequisites."""
     if not _ensure_root_and_linux():
-        return
+        raise click.ClickException("Setup aborted because the platform requirements are not met.")
     if not _check_required_binaries():
-        return
+        raise click.ClickException("Setup aborted because required binaries are missing.")
     mirror_executable = _find_mirror_executable()
     if mirror_executable is None:
-        return
+        raise click.ClickException("Setup aborted because the mirror executable is unavailable.")
     try:
         _ensure_directories()
         config_written = _write_default_config_if_absent()
@@ -239,5 +240,6 @@ def setup() -> None:
         _reload_systemd()
         _install_bash_completion()
         _print_next_steps(config_written)
-    except Exception as e:
-        print_formatted_text(f"An error occurred during setup: {e}")
+    except Exception as error:
+        print_formatted_text(f"An error occurred during setup: {error}")
+        raise click.ClickException("Setup failed during provisioning.") from error

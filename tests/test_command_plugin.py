@@ -150,7 +150,19 @@ def test_plugin_config_create_no_args_shows_help():
 # 2. _run_create_config unit tests
 # ---------------------------------------------------------------------------
 
-from mirror.command.plugin import _run_create_config
+from mirror.command.plugin import _bootstrap_config, _run_create_config
+
+
+def test_bootstrap_sets_config_path_for_plugin_config(dummy_plugin: PluginRecord, tmp_path: Path):
+    """Plug-in config reads must resolve beside the selected main config."""
+    cfg_path, statfile, _ = _write_cfg(tmp_path)
+    plugin_config = tmp_path / "dummy_cfg.json"
+    plugin_config.write_text(json.dumps({"value": 42}))
+
+    _bootstrap_config(cfg_path)
+
+    assert mirror.plugin.get_config("dummy_cfg") == {"value": 42}
+    assert not Path(statfile).exists()
 
 
 def test_run_create_config_fresh(dummy_plugin: PluginRecord, tmp_path: Path):

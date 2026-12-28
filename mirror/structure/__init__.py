@@ -238,6 +238,8 @@ class Packages(Options):
         """
         for pkgid in pkgs.keys():
             self._validate_id(pkgid)
+            if pkgs[pkgid]["id"] != pkgid:
+                raise ValueError(f"Package id must match its map key '{pkgid}'")
         self._keys = list(pkgs.keys())
         for key in pkgs:
             setattr(self, key, Package.from_dict(pkgs[key]))

@@ -227,7 +227,7 @@ set -euo pipefail
 rm -f /usr/bin/lftp /usr/local/bin/lftp /usr/sbin/lftp || true
 hash -r
 if mirror setup; then
-    :
+    exit 1
 fi
 test ! -f /etc/mirror/config.json
 """

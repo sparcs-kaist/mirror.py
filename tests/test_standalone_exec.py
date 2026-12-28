@@ -14,6 +14,7 @@ import mirror.config
 import mirror.sync
 import mirror.socket.worker as worker_module
 from mirror.sync import set_standalone_mode, get_standalone_result
+from mirror.sync.local import execute as execute_local
 
 
 # ---------------------------------------------------------------------------
@@ -297,3 +298,23 @@ def test_non_standalone_execute_command_requires_uid_gid():
             uid=None,
             gid=None,
         )
+
+
+@pytest.mark.parametrize("destination_kind", ["missing", "file", "empty"])
+def test_local_sync_rejects_non_directory_destination(tmp_path, destination_kind):
+    """Local sync must fail when dst is absent or is not a directory."""
+    destination = tmp_path / "destination"
+    if destination_kind == "file":
+        destination.write_text("not a directory")
+    dst = "" if destination_kind == "empty" else str(destination)
+    package = MagicMock()
+    package.pkgid = "local-test"
+    package.name = "local-test"
+    package.synctype = "local"
+    package.settings.dst = dst
+    logger = MagicMock()
+    set_standalone_mode(True)
+
+    execute_local(package, logger)
+
+    assert get_standalone_result(package.pkgid) == (False, None)

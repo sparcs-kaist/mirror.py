@@ -1,9 +1,10 @@
 # local
 
 No-op sync method for serving an existing local path. The daemon verifies that
-`dst` exists and marks the package as active without performing any
-remote fetch. Use this when data is already present locally and only needs to be
-registered with the daemon for status tracking and web-status reporting.
+`dst` is an existing directory and marks the package as active without
+performing any remote fetch. Use this when data is already present locally and
+only needs to be registered with the daemon for status tracking and web-status
+reporting.
 
 ## Options
 

@@ -21,9 +21,13 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
         pkg_logger(logging.Logger): Per-sync session logger.
     """
     pkg_logger.info(f"Local mirror for {package.name}; no upstream sync required.")
+    if not package.settings.dst:
+        pkg_logger.error("Local sync dst is required")
+        mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
+        return
     dst = Path(package.settings.dst)
-    if not dst.exists():
-        pkg_logger.error(f"Local sync dst does not exist: {dst}")
+    if not dst.is_dir():
+        pkg_logger.error(f"Local sync dst is not a directory: {dst}")
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
         return
     mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)

@@ -233,21 +233,27 @@ class BaseServer:
                 "data": {"traceback": traceback.format_exc()},
             }
 
-    def broadcast(self, data: dict) -> None:
-        """Send a message to all connected clients
+    def broadcast(self, data: dict) -> int:
+        """Send a message to all connected clients.
 
         Args:
             data(dict): Payload to broadcast
+
+        Returns:
+            delivered(int): Number of clients that received the message.
         """
         with self._connections_lock:
             connections = list(self._connections)
 
+        delivered = 0
         for conn in connections:
             try:
                 self._send_to_connection(conn, data)
+                delivered += 1
             except (ConnectionError, OSError) as exc:
                 logger.debug("broadcast send failed: %s", exc)
                 self._close_connection(conn)
+        return delivered
 
     @property
     def client_count(self) -> int:

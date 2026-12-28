@@ -163,6 +163,8 @@ def test_perform_reload_detects_added_package(reload_env):
 
 def test_perform_reload_detects_removed_package(reload_env):
     """Config without an existing idle pkg → result['removed'] contains it, no kill."""
+    mirror.config.generate_and_save_web_status()
+    assert "pkg-one" in json.loads(reload_env["status_path"].read_text())
     _write_config(reload_env, {})  # remove pkg-one
 
     result = mirror.config._perform_reload()
@@ -172,6 +174,23 @@ def test_perform_reload_detects_removed_package(reload_env):
     assert result["added"] == []
     # Not in-flight → killed_inflight must not contain it.
     assert "pkg-one" not in result.get("killed_inflight", [])
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == []
+    assert "pkg-one" not in published
+
+
+def test_reload_hides_package_only_in_web_status(reload_env: dict) -> None:
+    hidden = _make_pkg_entry("pkg-one")
+    hidden["settings"]["hidden"] = True
+    _write_config(reload_env, {"pkg-one": hidden, "other": _make_pkg_entry("other")})
+
+    assert mirror.config.reload()["status"] == "ok"
+
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == ["other"]
+    assert "pkg-one" not in published
+    assert "pkg-one" in json.loads(reload_env["stat_path"].read_text())["packages"]
+    assert mirror.packages.get("pkg-one") is not None
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +246,7 @@ def test_perform_reload_preserves_lastsync_and_applies_config_changes(reload_env
             }
         }
     }))
+    mirror.config._load_from_dict(reload_env["initial_cfg"], load_plugins=False)
     modified_pkgs = {
         "pkg-one": _make_pkg_entry("pkg-one", src="rsync://new/a", syncrate="PT2H")
     }
@@ -241,6 +261,23 @@ def test_perform_reload_preserves_lastsync_and_applies_config_changes(reload_env
     assert pkg.status == "ACTIVE"
     assert pkg.syncrate == 7200
     assert pkg.settings.src == "rsync://new/a"
+
+
+def test_reload_keeps_completion_before_async_save(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply a reload after completion but before the POST listener can save."""
+    monkeypatch.setattr(mirror.event, "post_event", MagicMock())
+    pkg = mirror.packages["pkg-one"]
+    pkg.set_status("SYNC")
+    mirror.config.save_stat_data()
+    pkg.lastsync = 123456.0
+    pkg.set_status("ACTIVE", logfile=Path("/tmp/done.log"))
+    expected = mirror.config._to_stat_package_dict(pkg.to_dict())
+
+    assert mirror.config.reload()["status"] == "ok"
+
+    assert mirror.config._to_stat_package_dict(mirror.packages["pkg-one"].to_dict()) == expected
+    assert json.loads(reload_env["stat_path"].read_text())["packages"]["pkg-one"] == expected
+    assert json.loads(reload_env["status_path"].read_text())["pkg-one"]["status"] == "ACTIVE"
 
 
 # ---------------------------------------------------------------------------

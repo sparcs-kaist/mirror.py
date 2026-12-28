@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -137,7 +138,8 @@ class Job:
         self._notify_attempts: int = 0
         self._main_finished_at: Optional[float] = None
         self._helper_stop_requested_at: Optional[float] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._process_group_id: Optional[int] = None
 
         if nice < 0 and os.geteuid() != 0:
             raise PermissionError(
@@ -184,7 +186,8 @@ class Job:
                     )
 
                 popen_kwargs = self._popen_kwargs(run_env, stdout_dest, stderr_dest)
-                self.process = subprocess.Popen(self.commandline, **popen_kwargs)
+                self.process = subprocess.Popen(self.commandline, start_new_session=True, **popen_kwargs)
+                self._process_group_id = self.process.pid
 
             # Close our handle to the log file now that subprocess has it
             if log_file_handle:
@@ -263,7 +266,7 @@ class Job:
                 self.log_helper_process is not None
                 and self.log_helper_process.poll() is None
             )
-            return main_running or helper_running
+            return main_running or helper_running or self._group_exists_locked()
 
     @property
     def returncode(self) -> Optional[int]:
@@ -278,23 +281,50 @@ class Job:
             timeout(int, optional): Seconds to wait before sending SIGKILL. Defaults to 5.
         """
         with self._lock:
-            if self.process and self.process.poll() is None:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait()
+            if self._process_group_id is not None:
+                self._stop_process_group_locked(timeout)
 
             self._stop_log_helper_locked(timeout=timeout)
 
             if self.process:
                 self.end_time = time.time()
 
+    def _group_exists_locked(self) -> bool:
+        """Forget a finished group so subsequent stops cannot target a recycled ID."""
+        if self._process_group_id is None:
+            return False
+        try:
+            os.killpg(self._process_group_id, 0)
+        except ProcessLookupError:
+            self._process_group_id = None
+            return False
+        return True
+
+    def _stop_process_group_locked(self, timeout: float) -> None:
+        """Terminate the group even if its leader has already exited."""
+        pgid = self._process_group_id
+        if pgid is None or self.process is None:
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + timeout
+            while self._group_exists_locked():
+                self.process.poll()
+                if time.monotonic() >= deadline:
+                    os.killpg(pgid, signal.SIGKILL)
+                    break
+                time.sleep(0.01)
+        except ProcessLookupError:
+            pass
+        self._process_group_id = None
+        self.process.wait()
+
     def reap(self) -> None:
         """Advance helper lifecycle after the main process exits."""
         with self._lock:
             main_done = self.process is not None and self.process.poll() is not None
+            if main_done and self._group_exists_locked():
+                return
             main_failed_to_start = self.process is None and self.end_time is not None
             main_done = main_done or main_failed_to_start
             if main_done and self._main_finished_at is None:
@@ -356,7 +386,7 @@ class Job:
             "uid": self.uid,
             "gid": self.gid,
             "nice": self.nice,
-            "running": main_running or helper_running,
+            "running": self.is_running,
             "main_running": main_running,
             "helper_pid": helper_pid,
             "helper_running": helper_running,
@@ -463,18 +493,21 @@ def create(
     Raises:
         ValueError: If a job with the given ID already exists
     """
-    with _jobs_lock:
-        if job_id in _jobs:
-            raise ValueError(f"Worker with ID '{job_id}' already exists.")
-        job = Job(job_id, commandline, env, uid, gid, nice, log_path, log_helper_command)
-        _jobs[job_id] = job
-
-    try:
-        job.start()
-    except Exception:
+    job = Job(job_id, commandline, env, uid, gid, nice, log_path, log_helper_command)
+    # Publish the reservation before spawning, but serialize stop with launch.
+    with job._lock:
         with _jobs_lock:
-            _jobs.pop(job_id, None)
-        raise
+            if job_id in _jobs:
+                raise ValueError(f"Worker with ID '{job_id}' already exists.")
+            _jobs[job_id] = job
+
+        try:
+            job.start()
+        except Exception:
+            with _jobs_lock:
+                if _jobs.get(job_id) is job:
+                    _jobs.pop(job_id)
+            raise
 
     return job
 
@@ -513,14 +546,19 @@ def prune_finished():
 
     with _jobs_lock:
         jobs = list(_jobs.items())
-    for _, job in jobs:
+    finished = []
+    for wid, job in jobs:
+        # A reservation without a subprocess is still starting or rolling back.
+        if job.process is None:
+            continue
         job.reap()
+        if not job.is_running:
+            finished.append((wid, job))
 
     with _jobs_lock:
         claimed: list[tuple[str, "Job"]] = []
-        for wid in list(_jobs.keys()):
-            job = _jobs[wid]
-            if not job.is_running:
+        for wid, job in finished:
+            if _jobs.get(wid) is job:
                 _jobs.pop(wid)
                 claimed.append((wid, job))
 

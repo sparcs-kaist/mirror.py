@@ -11,6 +11,7 @@ class _FinishedJob:
     """Minimal finished job used in the isolated concurrency check."""
 
     _notify_attempts = 0
+    process = object()
     returncode = 0
     is_running = False
 

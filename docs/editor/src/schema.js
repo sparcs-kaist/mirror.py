@@ -226,6 +226,7 @@ const methodConditions = BUILTIN_METHODS.map((method) => ({
   then: {
     properties: {
       settings: {
+        required: methodSchemas[method].required.length ? ["options"] : [],
         properties: {
           options: { $ref: `#/definitions/methodOptions/${method}` },
         },
@@ -701,6 +702,9 @@ export function validateConfig(value) {
     }
     if (method === "ftpsync" && typeof packageValue.settings?.src === "string" && !packageValue.settings.src.startsWith("rsync://") && !options?.path) {
       issues.push({ path: [...packagePath, "settings", "options", "path"], message: "path is required when ftpsync src is a bare hostname.", severity: "error" });
+    }
+    if (method === "local" && packageValue.settings?.dst === "") {
+      issues.push({ path: [...packagePath, "settings", "dst"], message: "Destination is required.", severity: "error" });
     }
     if (method === "apt-mirror2") validateAptMirror(packageValue, packagePath, issues);
   }

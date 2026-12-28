@@ -184,3 +184,38 @@ def test_validate_candidate_packages_raises_on_corrupt_stat(corruption_env, monk
 
     assert result["status"] == "error"
     assert str(stat_path) in result.get("error", "")
+
+
+@pytest.mark.parametrize("invalid_field", ["id", "synctype"])
+def test_invalid_startup_preserves_previous_state(corruption_env: dict, invalid_field: str) -> None:
+    config = corruption_env["valid_config"]()
+    path = corruption_env["config_path"]
+    path.write_text(json.dumps(config))
+    mirror.config.load(path)
+    original_conf = mirror.conf
+    original_packages = mirror.packages
+    previous = corruption_env["stat_path"].read_bytes()
+    original_methods = mirror.sync.methods.copy()
+    original_plugin = mirror.plugin.get_record("local")
+    original_socket = mirror.config.SOCKET_PATH
+
+    replacement = corruption_env["make_package"]("replacement")
+    replacement[invalid_field] = "invalid"
+    config["packages"] = {"replacement": replacement}
+    config["settings"]["plugins"] = {"local": {"enabled": False}}
+    config["settings"]["socket_path"] = "/tmp/candidate"
+    config["settings"]["statusfile"] = str(path.with_name("candidate-status.json"))
+    candidate = path.with_name("candidate.json")
+    candidate.write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        mirror.config.load(candidate)
+
+    assert corruption_env["stat_path"].read_bytes() == previous
+    assert mirror.conf is original_conf
+    assert mirror.packages is original_packages
+    assert mirror.config.CONFIG_PATH == path
+    assert mirror.config.STAT_DATA_PATH == corruption_env["stat_path"]
+    assert mirror.config.STATUS_PATH == corruption_env["status_path"]
+    assert mirror.config.SOCKET_PATH == original_socket
+    assert mirror.sync.methods == original_methods
+    assert mirror.plugin.get_record("local") is original_plugin

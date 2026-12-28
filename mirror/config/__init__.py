@@ -7,6 +7,7 @@ import mirror.config.stat
 import mirror.config.status
 import mirror.toolbox
 import time
+from contextlib import nullcontext
 import os
 import tempfile
 import threading
@@ -103,22 +104,19 @@ def load(conf_path: Path):
     Loads the main config file, derives other paths from it, synchronizes
     with the persistent stat file, and loads the state into the application.
     """
-    global CONFIG_PATH
-    CONFIG_PATH = conf_path
-
-    if not CONFIG_PATH.exists():
-        raise FileNotFoundError(f"Configuration file not found: {CONFIG_PATH}")
+    if not conf_path.exists():
+        raise FileNotFoundError(f"Configuration file not found: {conf_path}")
 
     try:
-        config_dict = json.loads(CONFIG_PATH.read_text())
+        config_dict = json.loads(conf_path.read_text())
     except json.JSONDecodeError as exc:
         raise ValueError(
-            f"Configuration file {CONFIG_PATH} is not valid JSON: {exc}"
+            f"Configuration file {conf_path} is not valid JSON: {exc}"
         ) from exc
     _load_from_dict(config_dict, source_path=conf_path, load_plugins=True)
 
 
-def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True) -> None:
+def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True, is_reload: bool = False) -> None:
     """Load application state from an already-parsed config dictionary.
 
     Used by load() for initial startup and by the reload path when the config
@@ -134,37 +132,33 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             mirror.plugin.load_external_plugins() after loading the config.
             Set to False in contexts where plugin registration must be skipped
             (e.g. unit tests or partial reloads).
+        is_reload(bool): Preserve live runtime state and refresh published outputs.
     """
     global CONFIG_PATH, STAT_DATA_PATH, STATUS_PATH, SOCKET_PATH
 
     with _reload_state_lock:
-        if source_path is not None:
-            CONFIG_PATH = source_path
-
         # 1. Derive paths from settings block
         config = config_dict.get("settings", {})
         stat_path_str = config.get("statfile")
         status_path_str = config.get("statusfile")
-        SOCKET_PATH = config.get("socket_path") or None
 
         if not stat_path_str or not status_path_str:
             raise ValueError("Config file must contain 'statfile' and 'statusfile' settings.")
 
-        STAT_DATA_PATH = Path(stat_path_str)
-        STATUS_PATH = Path(status_path_str)
+        stat_path = Path(stat_path_str)
 
         # Ensure STATE_PATH exists with restrictive permissions for ftpsync tempdirs.
         if not mirror.STATE_PATH.exists():
             mirror.STATE_PATH.mkdir(parents=True, mode=0o700, exist_ok=True)
 
         # 2. Load stat file and synchronize with config
-        if STAT_DATA_PATH.exists():
-            raw = STAT_DATA_PATH.read_text()
+        if stat_path.exists():
+            raw = stat_path.read_text()
             try:
                 stat_dict = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(
-                    f"Stat file {STAT_DATA_PATH} is corrupt and cannot be parsed: {exc}. "
+                    f"Stat file {stat_path} is corrupt and cannot be parsed: {exc}. "
                     "Move it aside and restart to bootstrap a clean stat file."
                 ) from exc
         else:
@@ -175,9 +169,12 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
 
         for pkg_id, pkg_config in config_packages.items():
             existing_stat = stat_packages.get(pkg_id)
+            if is_reload and (current := mirror.packages.get(pkg_id)) is not None:
+                # Completion can precede its asynchronous POST save.
+                existing_stat = _to_stat_package_dict(current.to_dict())
             final_stat_packages[pkg_id] = _merge_package_config_with_stat(pkg_config, existing_stat)
 
-        # 3. Construct the full stat dictionary and save it atomically
+        # Validate the complete candidate before replacing persistent state.
         full_stat_to_save = {
             "mirrorname": config_dict.get("mirrorname"),
             "packages": {
@@ -185,25 +182,41 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
                 for pkg_id, pkg_data in final_stat_packages.items()
             },
         }
+        candidate_conf = mirror.structure.Config.load_from_dict(config_dict)
+        status_path = Path(status_path_str)
+        previous_conf = getattr(mirror, "conf", None)
+        previous_path = globals().get("CONFIG_PATH")
         try:
-            _atomic_write_json(STAT_DATA_PATH, full_stat_to_save, mode=0o600)
-        except Exception as e:
-            mirror.log.error(f"Failed to save merged stat data to {STAT_DATA_PATH}: {e}")
+            if source_path is not None:
+                CONFIG_PATH = source_path
+            if load_plugins:
+                # Plugin setup needs the candidate config before package validation.
+                mirror.conf = candidate_conf
+            plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
+            with plugins:
+                candidate_packages = mirror.structure.Packages(final_stat_packages)
+                _atomic_write_json(stat_path, full_stat_to_save, mode=0o600)
+        except Exception:
+            if previous_path is None:
+                globals().pop("CONFIG_PATH", None)
+            else:
+                CONFIG_PATH = previous_path
+            if previous_conf is None:
+                vars(mirror).pop("conf", None)
+            else:
+                mirror.conf = previous_conf
             raise
 
-        # 4. Prepare for in-memory loading
-        loader_packages = {}
-        for pkg_id, pkg_data in final_stat_packages.items():
-            loader_packages[pkg_id] = pkg_data
-
-        # 5. Load into application
-        mirror.conf = mirror.structure.Config.load_from_dict(config_dict)
-        if load_plugins:
-            mirror.plugin.load_external_plugins(mirror.conf.plugins)
-        mirror.packages = mirror.structure.Packages(loader_packages)
-
-        # 6. Load the web status file
-        _load_web_status_data()
+        STAT_DATA_PATH = stat_path
+        STATUS_PATH = status_path
+        SOCKET_PATH = config.get("socket_path") or None
+        mirror.conf = candidate_conf
+        mirror.packages = candidate_packages
+        if is_reload:
+            generate_and_save_web_status()
+            _write_status_outputs()
+        else:
+            _load_web_status_data()
 
 def _load_web_status_data():
     """Loads the data for the web status page."""
@@ -470,7 +483,7 @@ def _perform_reload() -> dict:
             )
 
     # Step j: Apply — _load_from_dict holds _reload_state_lock internally.
-    _load_from_dict(sanitized_dict, source_path=None, load_plugins=False)
+    _load_from_dict(sanitized_dict, load_plugins=False, is_reload=True)
 
     return {
         "status": "ok",
@@ -504,11 +517,14 @@ def generate_and_save_web_status():
         web_status = {
             "mirrorname": mirror.conf.name,
             "lastupdate": time.time() * 1000,
-            "lists": list(mirror.packages.keys()),
+            "lists": [],
         }
 
         for pkg_id in mirror.packages.keys():
             package = getattr(mirror.packages, pkg_id)
+            if package.settings.hidden:
+                continue
+            web_status["lists"].append(pkg_id)
 
             web_status[pkg_id] = {
                 "name": package.name,
@@ -548,6 +564,7 @@ def generate_and_save_web_status():
 
         try:
             _atomic_write_json(STATUS_PATH, web_status, mode=0o644)
+            mirror.status = web_status
             mirror.log.info(f"Web status successfully generated and saved to {STATUS_PATH}")
         except Exception as e:
             mirror.log.error(f"Failed to save web status to {STATUS_PATH}: {e}")

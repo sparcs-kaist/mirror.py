@@ -1,6 +1,10 @@
 """Concurrent _jobs access is thread-safe."""
 import threading
 import os
+import time
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -88,3 +92,84 @@ def test_duplicate_create_rejected():
         finally:
             with process._jobs_lock:
                 process._jobs.pop("dup", None)
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+def test_prune_and_stop_during_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
+    """A reservation cannot be pruned, and a racing stop waits for launch."""
+    preparing = threading.Event()
+    resume = threading.Event()
+    stopping = threading.Event()
+    original = process.Job._missing_directories
+
+    def prepare(job: process.Job, directory: Path) -> list[Path]:
+        preparing.set()
+        assert resume.wait(timeout=5)
+        if fail_start:
+            raise OSError("cannot prepare log")
+        return original(job, directory)
+
+    def stop(job: process.Job) -> None:
+        stopping.set()
+        job.stop(timeout=0.5)
+
+    monkeypatch.setattr(process.Job, "_missing_directories", prepare)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        launch = pool.submit(
+            process.create, "starting", ["sleep", "5"], {}, os.getuid(),
+            os.getgid(), 0, log_path=tmp_path / "job.log",
+        )
+        try:
+            assert preparing.wait(timeout=2)
+            with patch("mirror.socket.worker.send_finished_notification") as notify:
+                process.prune_finished()
+                notify.assert_not_called()
+            job = process.get("starting")
+            assert job is not None
+            stopped = pool.submit(stop, job)
+            assert stopping.wait(timeout=2)
+            assert not stopped.done()
+        finally:
+            resume.set()
+
+        stopped.result(timeout=2)
+        if fail_start:
+            with pytest.raises(OSError, match="cannot prepare log"):
+                launch.result(timeout=2)
+            assert process.get("starting") is None
+        else:
+            assert launch.result(timeout=2) is job
+            assert job.process.poll() is not None
+
+
+@pytest.mark.parametrize("leader_exits_first", [False, True])
+def test_stop_kills_descendants_after_group_leader_exits(tmp_path: Path, leader_exits_first: bool) -> None:
+    """A child ignoring TERM must not keep writing after the parent exits."""
+    ready = tmp_path / "ready"
+    survived = tmp_path / "survived"
+    child = (
+        "import signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"Path({str(ready)!r}).touch(); time.sleep(0.8); Path({str(survived)!r}).touch()"
+    )
+    parent = (
+        "import subprocess, signal; "
+        f"subprocess.Popen([{sys.executable!r}, '-c', {child!r}]); "
+        + ("" if leader_exits_first else "signal.pause()")
+    )
+    job = process.create("group", [sys.executable, "-c", parent], {}, os.getuid(), os.getgid(), 0)
+    try:
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        if leader_exits_first:
+            assert job.process.wait(timeout=2) == 0
+            process.prune_finished()
+            assert process.get("group") is job
+            assert job.is_running
+    finally:
+        job.stop(timeout=0.1)
+    assert not job.is_running
+    time.sleep(0.9)
+    assert not survived.exists()

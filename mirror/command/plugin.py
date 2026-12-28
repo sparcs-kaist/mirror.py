@@ -9,6 +9,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.shortcuts import print_formatted_text
 
 import mirror
+import mirror.config
 import mirror.plugin
 import mirror.structure
 from mirror.plugin import ConfigCreateResult
@@ -27,6 +28,7 @@ def _bootstrap_config(config_path: Path) -> None:
         config_path(pathlib.Path): Path to the main ``config.json`` file.
     """
     config_dict = json.loads(config_path.read_text())
+    mirror.config.CONFIG_PATH = config_path
     mirror.conf = mirror.structure.Config.load_from_dict(config_dict)
     mirror.plugin.load_external_plugins(mirror.conf.plugins)
 

@@ -51,11 +51,10 @@ class EventManager:
                 listener(*args, **kwargs)
             except Exception as e:
                 logger.exception(f"Error in 'once' listener '{listener.__name__}' for '{event_name}': {e}")
-            finally:
-                self.off(event_name, wrapper)
-        
+
         # Preserve original name for debugging purposes
         wrapper.__name__ = getattr(listener, "__name__", "unknown_listener")
+        wrapper._event_once = True
         self.on(event_name, wrapper, priority)
 
     def off(self, event_name: str, listener: Callable) -> None:
@@ -85,6 +84,12 @@ class EventManager:
         with self._lock:
             # Copy list to allow modification during iteration
             listeners = self._listeners.get(event_name, [])[:]
+            if listeners:
+                self._listeners[event_name] = [
+                    (priority, callback)
+                    for priority, callback in self._listeners[event_name]
+                    if getattr(callback, "_event_once", False) is not True
+                ]
 
         if not listeners:
             return
