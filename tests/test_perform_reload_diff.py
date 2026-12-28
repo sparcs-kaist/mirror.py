@@ -394,29 +394,9 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     monkeypatch.setattr("mirror.socket.worker.stop_command", _fake_stop_command, raising=False)
     monkeypatch.setattr("mirror.socket.worker.get_progress", _fake_get_progress, raising=False)
 
-    # Shorten the deadline to 1 second so the test runs fast.
-
-    original_time = time.time
-    _start = original_time()
-
-    # Patch time.time inside mirror.config to advance 11 seconds immediately
-    # after the deadline is set (i.e., the first call in the while-loop body).
-    call_count = [0]
-    real_time_mod = __import__("time")
-
-    def _fast_time():
-        call_count[0] += 1
-        # Let the first few calls be real so the deadline is set normally,
-        # then jump past it.
-        if call_count[0] > 3:
-            return real_time_mod.time() + 20.0
-        return real_time_mod.time()
-
-    monkeypatch.setattr("mirror.config.time", MagicMock(
-        time=_fast_time,
-        sleep=lambda s: None,
-        monotonic=real_time_mod.monotonic,
-    ))
+    clock = MagicMock(time=time.time)
+    clock.monotonic.side_effect = [0.0, 0.0, 9.99, 10.0]
+    monkeypatch.setattr(mirror.config, "time", clock)
 
     _write_config(reload_env, {})
 
@@ -424,6 +404,8 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
 
     assert "pkg-one" in stop_calls
     assert "pkg-one" in result.get("killed_timeout", [])
+    assert clock.sleep.call_count == 2
+    clock.sleep.assert_called_with(0.1)
 
 
 def test_load_and_reload_apply_stat_extensions(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
