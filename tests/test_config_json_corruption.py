@@ -231,3 +231,22 @@ def test_reject_state_path_aliases(corruption_env: dict, setting: str, target: s
     assert json.loads(path.read_text()) == config
     assert not corruption_env["stat_path"].exists()
     assert alias.is_symlink()
+
+
+@pytest.mark.parametrize("duplicate", ['"packages": {},', '"extra": {"uid": 1, "uid": 2},'])
+def test_duplicate_config_keys_leave_runtime_and_stat_intact(corruption_env, duplicate):
+    path = corruption_env["config_path"]
+    original = json.dumps(corruption_env["valid_config"]())
+    path.write_text(original)
+    mirror.config.load(path)
+    packages = mirror.packages
+    state = corruption_env["stat_path"].read_bytes()
+    path.write_text("{" + duplicate + original[1:])
+
+    with pytest.raises(ValueError, match="Duplicate config key"):
+        mirror.config.load(path)
+    result = mirror.config.reload()
+    assert result["status"] == "error"
+    assert "Duplicate config key" in result["error"]
+    assert mirror.packages is packages
+    assert corruption_env["stat_path"].read_bytes() == state
