@@ -653,9 +653,18 @@ def _write_status_outputs() -> None:
     other outputs proceed.
     """
     import mirror.plugin as _plugin
+    claimed = {
+        Path(path).resolve()
+        for key in ("CONFIG_PATH", "STAT_DATA_PATH", "STATUS_PATH")
+        if (path := globals().get(key)) is not None
+    }
     for output_name, (plugin_name, output) in _plugin._status_outputs.items():
         try:
             path = _resolve_output_path(plugin_name, output)
+            target = path.resolve()
+            if target in claimed:
+                raise ValueError(f"output path already in use: {path}")
+            claimed.add(target)
             payload = output.build(list(mirror.packages.values()))
             _atomic_write_json(path, payload, mode=0o644)
         except Exception as e:

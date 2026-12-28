@@ -651,3 +651,29 @@ def test_load_external_plugins_disable_calls_unregister() -> None:
     assert all(n != "disable-me" for n, _ in mirror.plugin._status_stat_hooks)
     assert mirror.plugin._stat_transform_owner is None
     assert "disable-out" not in mirror.plugin._status_outputs
+
+
+def test_status_outputs_protect_reserved_and_duplicate_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(mirror, "packages", _make_packages("pkg1"), raising=False)
+    monkeypatch.setattr(mirror, "log", MagicMock(), raising=False)
+    paths = []
+    for key in ("CONFIG_PATH", "STAT_DATA_PATH", "STATUS_PATH"):
+        path = tmp_path / key
+        path.write_text("original")
+        monkeypatch.setattr(mirror.config, key, path, raising=False)
+        paths.append(path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(paths[0])
+    report = tmp_path / "report"
+    outputs = [
+        StatusOutput(name=f"report-{i}", default_path=str(path), build=lambda packages, i=i: {"i": i})
+        for i, path in enumerate([alias, *paths[1:], report, report])
+    ]
+    _register_status(status_plugin(name="reports", outputs=outputs))
+
+    mirror.config._write_status_outputs()
+
+    assert alias.is_symlink()
+    assert all(path.read_text() == "original" for path in paths)
+    assert json.loads(report.read_text()) == {"i": 3}
+    assert mirror.log.warning.call_count == 4
