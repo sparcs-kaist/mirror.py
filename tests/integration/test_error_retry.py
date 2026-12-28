@@ -19,17 +19,36 @@ def test_error_package_retries_after_errorcontinuetime(mirror_stack):
         "error-test did not reach ERROR status within 30s"
     )
 
-    error_count_before = mirror_stack.package_errorcount("error-test")
-    assert error_count_before >= 1, (
-        f"Expected errorcount >= 1 after first failure, got {error_count_before}"
-    )
+    package_before = mirror_stack.runtime_package("error-test")
+    status_before = package_before["status"]
+    error_count_before = status_before["statusinfo"]["errorcount"]
+    assert error_count_before >= 1
 
-    # errorcontinuetime is 10s; wait long enough for at least one retry cycle.
-    time.sleep(15)
+    # Synchronize the assertion window to a newly observed failure. The fixture
+    # may have entered ERROR long before this test starts.
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        package = mirror_stack.runtime_package("error-test")
+        info = package["status"]["statusinfo"]
+        if info["errorcount"] > error_count_before:
+            baseline_count = info["errorcount"]
+            baseline_error_time = info["lasterrortime"]
+            break
+        time.sleep(0.2)
+    else:
+        raise TimeoutError("error-test did not produce the baseline retry failure")
 
-    error_count_after = mirror_stack.package_errorcount("error-test")
-    assert error_count_after > error_count_before, (
-        f"errorcount did not increase after errorcontinuetime elapsed; "
-        f"before={error_count_before}, after={error_count_after}. "
-        "Retry did not fire."
-    )
+    retry_deadline = baseline_error_time + 15
+    while time.time() < retry_deadline:
+        package = mirror_stack.runtime_package("error-test")
+        info = package["status"]["statusinfo"]
+        if info["errorcount"] > baseline_count:
+            retry_gap = info["lasterrortime"] - baseline_error_time
+            assert retry_gap >= 10.0, (
+                "error-test retry cadence was shorter than errorcontinuetime; "
+                f"observed gap={retry_gap:.3f}s"
+            )
+            return
+        time.sleep(0.2)
+
+    raise TimeoutError("error-test did not retry after errorcontinuetime elapsed")
