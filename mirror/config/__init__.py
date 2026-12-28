@@ -1,5 +1,6 @@
 import mirror
 import mirror.event
+import mirror.logger
 import mirror.plugin
 import mirror.structure
 import mirror.config.config
@@ -209,6 +210,8 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             },
         }
         candidate_conf = mirror.structure.Config.load_from_dict(config_dict)
+        if load_plugins:
+            mirror.logger.validate_logger_settings(candidate_conf.logger)
         previous_conf = getattr(mirror, "conf", None)
         previous_path = globals().get("CONFIG_PATH")
         try:

@@ -4,7 +4,92 @@ from unittest.mock import patch
 
 import mirror
 import mirror.logger
+import pytest
 from mirror.logger.handler import PromptHandler, compress_file, apply_configured_owner
+
+
+def _logger_settings(base):
+    return {
+        "level": "INFO",
+        "format": "[%(asctime)s] %(levelname)s # %(message)s",
+        "fileformat": {
+            "base": str(base),
+            "folder": "{year}/{month}",
+            "filename": "{day}.log",
+            "gzip": False,
+        },
+    }
+
+
+def test_validate_logger_settings_accepts_package_defaults_without_mutation(tmp_path):
+    settings = _logger_settings(tmp_path)
+
+    mirror.logger.validate_logger_settings(settings)
+
+    assert "packagelevel" not in settings
+    assert "packageformat" not in settings
+    assert "packagefileformat" not in settings
+
+
+@pytest.mark.parametrize("key", ["level", "packagelevel"])
+def test_validate_logger_settings_rejects_invalid_levels(tmp_path, key):
+    settings = _logger_settings(tmp_path)
+    settings[key] = "VERBOSE"
+
+    with pytest.raises(ValueError, match=rf"logger\.{key}"):
+        mirror.logger.validate_logger_settings(settings)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("format", "%(missing)s"),
+        ("packageformat", "[{unknown}] %(message)s"),
+    ],
+)
+def test_validate_logger_settings_rejects_invalid_formatters(tmp_path, key, value):
+    settings = _logger_settings(tmp_path)
+    settings[key] = value
+
+    with pytest.raises(ValueError, match=rf"logger\.{key}"):
+        mirror.logger.validate_logger_settings(settings)
+
+
+def test_validate_logger_settings_rejects_missing_fileformat_key(tmp_path):
+    settings = _logger_settings(tmp_path)
+    del settings["fileformat"]["filename"]
+
+    with pytest.raises(ValueError, match=r"logger\.fileformat\.filename is required"):
+        mirror.logger.validate_logger_settings(settings)
+
+
+def test_validate_logger_settings_rejects_invalid_package_file_template(tmp_path):
+    settings = _logger_settings(tmp_path)
+    settings["packagefileformat"] = {
+        "base": str(tmp_path / "packages"),
+        "folder": "{year}",
+        "filename": "{unknown}.log",
+    }
+
+    with pytest.raises(ValueError, match=r"logger\.packagefileformat\.filename"):
+        mirror.logger.validate_logger_settings(settings)
+
+
+def test_setup_logger_validates_before_creating_log_files(tmp_path, monkeypatch):
+    log_base = tmp_path / "logs"
+    settings = _logger_settings(log_base)
+    settings["fileformat"]["folder"] = "{unknown}"
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        SimpleNamespace(logger=settings),
+        raising=False,
+    )
+
+    with pytest.raises(ValueError, match=r"logger\.fileformat\.folder"):
+        mirror.logger.setup_logger()
+
+    assert not log_base.exists()
 
 
 def test_create_logger_replaces_existing_package_handlers(tmp_path, monkeypatch):

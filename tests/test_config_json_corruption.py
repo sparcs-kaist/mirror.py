@@ -250,3 +250,27 @@ def test_duplicate_config_keys_leave_runtime_and_stat_intact(corruption_env, dup
     assert "Duplicate config key" in result["error"]
     assert mirror.packages is packages
     assert corruption_env["stat_path"].read_bytes() == state
+
+
+@pytest.mark.parametrize("override", [
+    {"level": "BADLEVEL"},
+    {"format": "%(unknown_field)s"},
+    {"fileformat": {"base": "/tmp", "folder": ""}},
+])
+def test_invalid_logger_preserves_state_on_startup(corruption_env, override):
+    config = corruption_env["valid_config"]()
+    path = corruption_env["config_path"]
+    path.write_text(json.dumps(config))
+    mirror.config.load(path)
+    original_conf, packages = mirror.conf, mirror.packages
+    state = corruption_env["stat_path"].read_bytes()
+
+    config["packages"].clear()
+    config["settings"]["logger"].update(override)
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="logger"):
+        mirror.config.load(path)
+
+    assert mirror.conf is original_conf
+    assert mirror.packages is packages
+    assert corruption_env["stat_path"].read_bytes() == state

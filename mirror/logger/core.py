@@ -39,6 +39,97 @@ logger.handlers[0].setLevel(logging.INFO)
 logger.handlers[0].setFormatter(logging.Formatter(DEFAULT_FORMAT))
 
 
+def _validate_log_level(value: object, key: str) -> None:
+    if not isinstance(value, str) or not isinstance(logging.getLevelName(value), int):
+        raise ValueError(f"logger.{key} must be a valid logging level name")
+
+
+def _validate_formatter(value: object, key: str, package: bool = False) -> None:
+    if not isinstance(value, str):
+        raise ValueError(f"logger.{key} must be a string")
+
+    try:
+        if package:
+            value = value.format(package="package", packageid="package")
+        formatter = logging.Formatter(value)
+        record = logging.LogRecord(
+            name="mirror",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="message",
+            args=(),
+            exc_info=None,
+        )
+        formatter.format(record)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ValueError(f"logger.{key} is invalid: {exc}") from exc
+
+
+def _validate_file_format(value: object, key: str, package: bool = False) -> None:
+    if not isinstance(value, dict):
+        raise ValueError(f"logger.{key} must be an object")
+
+    for required_key in ("base", "folder", "filename"):
+        if required_key not in value:
+            raise ValueError(f"logger.{key}.{required_key} is required")
+
+    base = value["base"]
+    if not isinstance(base, str) or not base:
+        raise ValueError(f"logger.{key}.base must be a non-empty string")
+
+    validation_time = datetime.datetime(2000, 1, 2, 3, 4, 5, 6000)
+    package_id = "package" if package else None
+    for template_key in ("folder", "filename"):
+        template = value[template_key]
+        if not isinstance(template, str):
+            raise ValueError(f"logger.{key}.{template_key} must be a string")
+        try:
+            formatted = _time_formatting(template, validation_time, package_id)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"logger.{key}.{template_key} is invalid: {exc}"
+            ) from exc
+        if template_key == "filename" and not formatted:
+            raise ValueError(f"logger.{key}.filename must not format to an empty string")
+
+
+def validate_logger_settings(settings: dict) -> None:
+    """Validate logger configuration without changing it or creating files.
+
+    Optional package logger settings are checked using their existing defaults.
+
+    Args:
+        settings(dict): Logger configuration from ``settings.logger``.
+
+    Raises:
+        ValueError: If a required setting is missing or a value is invalid.
+    """
+    if not isinstance(settings, dict):
+        raise ValueError("logger settings must be an object")
+
+    for required_key in ("level", "format", "fileformat"):
+        if required_key not in settings:
+            raise ValueError(f"logger.{required_key} is required")
+
+    _validate_log_level(settings["level"], "level")
+    _validate_log_level(
+        settings.get("packagelevel", DEFAULT_PACKAGE_LEVEL), "packagelevel"
+    )
+    _validate_formatter(settings["format"], "format")
+    _validate_formatter(
+        settings.get("packageformat", DEFAULT_PACKAGE_FORMAT),
+        "packageformat",
+        package=True,
+    )
+    _validate_file_format(settings["fileformat"], "fileformat")
+    _validate_file_format(
+        settings.get("packagefileformat", DEFAULT_PACKAGE_FILE_FORMAT),
+        "packagefileformat",
+        package=True,
+    )
+
+
 def create_logger(name: str, start_time: float) -> logging.Logger:
     """Create a per-package logger for a sync session.
 
@@ -135,6 +226,8 @@ def close_logger(pkg_logger: logging.Logger, compress: bool | None = None) -> Pa
 def setup_logger() -> None:
     """Configure the main application logger with file and console handlers."""
     global basePath
+
+    validate_logger_settings(mirror.conf.logger)
 
     main_logger = logging.getLogger("mirror")
     main_logger.setLevel(logging.getLevelName(mirror.conf.logger["level"]))
