@@ -225,26 +225,11 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
         SOCKET_PATH = config.get("socket_path") or None
         mirror.conf = candidate_conf
         mirror.packages = candidate_packages
-        if is_reload:
-            generate_and_save_web_status()
-            _write_status_outputs()
-        else:
-            _load_web_status_data()
-
-def _load_web_status_data():
-    """Loads the data for the web status page."""
-    if STATUS_PATH and STATUS_PATH.exists():
-        try:
-            mirror.status = json.loads(STATUS_PATH.read_text())
-        except json.JSONDecodeError as exc:
-            mirror.log.warning(
-                f"Web status file {STATUS_PATH} is corrupt ({exc}); "
-                "starting with empty status, will be overwritten on next save."
-            )
+        if not is_reload:
             mirror.status = {}
-    else:
-        mirror.log.warning(f"Web status file not found at {STATUS_PATH}. Web status will be unavailable.")
-        mirror.status = {}
+        generate_and_save_web_status()
+        _write_status_outputs()
+
 
 def _serialize_current_plugin_settings() -> dict:
     """Serialize the live plugin settings back to the dict shape Config.load_from_dict expects.

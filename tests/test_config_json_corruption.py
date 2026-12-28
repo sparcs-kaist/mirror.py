@@ -1,6 +1,5 @@
 """Tests for JSON-corruption guards in mirror/config/__init__.py."""
 import json
-import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -105,38 +104,21 @@ def test_load_empty_stat_treated_as_corrupt(corruption_env):
     assert str(stat_path) in str(exc_info.value)
 
 
-# ---------------------------------------------------------------------------
-# Test 4: corrupt status.json is tolerated; load succeeds, mirror.status == {}
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("previous", ["{not_json", '{"lists":["old"],"old":{}}'])
+def test_startup_rebuilds_web_status(corruption_env: dict, previous: str) -> None:
+    config = corruption_env["valid_config"]()
+    config["packages"]["pkg-alpha"]["settings"]["hidden"] = True
+    path = corruption_env["config_path"]
+    path.write_text(json.dumps(config))
+    status = corruption_env["status_path"]
+    status.write_text(previous)
 
-def test_load_succeeds_with_corrupt_status_json(corruption_env, caplog):
-    """corrupt status.json must not abort load; mirror.status must be set to {}."""
-    config_path: Path = corruption_env["config_path"]
-    stat_path: Path = corruption_env["stat_path"]
-    status_path: Path = corruption_env["status_path"]
+    mirror.config.load(path)
 
-    config_path.write_text(json.dumps(corruption_env["valid_config"]()))
-    stat_path.write_text(json.dumps({"packages": {}}))
-    status_path.write_text("{not_json")
-
-    # Use a real logger so caplog can capture the warning.
-    import logging
-    real_log = logging.getLogger("mirror")
-    monkeypatch_log = MagicMock(wraps=real_log)
-    monkeypatch_log.warning = real_log.warning
-    mirror.log = monkeypatch_log
-
-    with caplog.at_level(logging.WARNING, logger="mirror"):
-        mirror.config.load(config_path)
-
-    assert mirror.status == {}
-
-    corrupt_warnings = [
-        r for r in caplog.records
-        if r.levelno == logging.WARNING and "corrupt" in r.message.lower()
-    ]
-    assert corrupt_warnings, "expected a warning about the corrupt status.json"
-    assert str(status_path) in corrupt_warnings[0].message
+    assert mirror.status == json.loads(status.read_text())
+    assert mirror.status["lists"] == []
+    assert "old" not in mirror.status
+    assert "pkg-alpha" not in mirror.status
 
 
 # ---------------------------------------------------------------------------

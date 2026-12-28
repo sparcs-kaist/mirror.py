@@ -108,7 +108,7 @@ These fields are defined in `Package.StatusInfo` in `mirror/structure/__init__.p
 
 ## status.json — web status
 
-`/var/www/mirror/status.json` is regenerated after a configuration reload
+`/var/www/mirror/status.json` is regenerated at startup, after a configuration reload,
 and when package status changes, including sync start and completion. Packages
 with `settings.hidden` enabled are omitted from the list and package entries.
 A web server can serve this file to users and monitoring tools.
