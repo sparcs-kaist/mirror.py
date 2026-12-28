@@ -1160,36 +1160,28 @@ class TestStateTransitions:
         assert state.dialog.action == "start"
         assert state.dialog.pkgid == "debian"
 
-    def test_confirm_dialog_success_sets_toast(self):
+    @pytest.mark.parametrize("action,status", [("start", "started"), ("stop", "stopped")])
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_confirm_dialog_async(self, action, status, failed):
         state = TUIState()
-        state.open_dialog("start", "debian")
-
+        state.open_dialog(action, "debian")
         client = MagicMock()
-        client.start_sync.return_value = {"status": "started"}
+        app = MagicMock()
+        rpc = getattr(client, f"{action}_sync")
+        if failed:
+            rpc.side_effect = RuntimeError("socket broken")
+        else:
+            rpc.return_value = {"status": status}
 
-        state.confirm_dialog(client)
+        asyncio.run(state.confirm_dialog_async(client, app))
 
-        client.start_sync.assert_called_once_with("debian")
+        assert client.mock_calls == [getattr(call, f"{action}_sync")("debian")]
         assert state.dialog is None
-        assert state.toast is not None
         _, cls, text = state.toast
-        assert cls == "class:success"
-        assert "started" in text
-
-    def test_confirm_dialog_failure_sets_error_toast(self):
-        state = TUIState()
-        state.open_dialog("start", "debian")
-
-        client = MagicMock()
-        client.start_sync.side_effect = RuntimeError("socket broken")
-
-        state.confirm_dialog(client)
-
-        assert state.dialog is None
-        assert state.toast is not None
-        _, cls, text = state.toast
-        assert cls == "class:error"
-        assert "failed" in text or "socket broken" in text
+        assert "debian" in text
+        assert cls == ("class:error" if failed else "class:success")
+        assert ("socket broken" if failed else status) in text
+        app.invalidate.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
