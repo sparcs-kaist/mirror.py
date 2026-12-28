@@ -7,6 +7,8 @@ import subprocess
 
 import pytest
 
+import mirror
+import mirror.config
 import mirror.sync
 from mirror.structure import Config, Package
 
@@ -45,6 +47,37 @@ process.stdout.write(JSON.stringify(result));
 
 def _default_config():
     return _run_schema("schema.createDefaultConfig()")
+
+
+def _prepare_runtime_config(config, tmp_path, monkeypatch):
+    settings = config["settings"]
+    settings.update({
+        "logfolder": str(tmp_path / "logs"),
+        "webroot": str(tmp_path / "web"),
+        "statusfile": str(tmp_path / "status.json"),
+        "statfile": str(tmp_path / "stat.json"),
+        "uid": 1000,
+        "gid": 1000,
+    })
+    settings["logger"]["fileformat"]["base"] = str(tmp_path / "logs")
+    settings["logger"]["packagefileformat"]["base"] = str(tmp_path / "logs" / "packages")
+
+    monkeypatch.setattr(mirror, "STATE_PATH", tmp_path / "state")
+    for name in ("conf", "packages", "status"):
+        monkeypatch.setattr(mirror, name, getattr(mirror, name, None), raising=False)
+    for name in ("CONFIG_PATH", "STAT_DATA_PATH", "STATUS_PATH", "SOCKET_PATH"):
+        monkeypatch.setattr(
+            mirror.config, name, getattr(mirror.config, name, None), raising=False
+        )
+
+    return tmp_path / "config.json"
+
+
+def _set_nested(value, path, replacement):
+    target = value
+    for part in path[:-1]:
+        target = target[part]
+    target[path[-1]] = replacement
 
 
 def _package(package_id: str, method: str, src: str, options: dict) -> dict:
@@ -103,13 +136,78 @@ def method_packages():
     }
 
 
-def test_default_config_matches_python_loader_and_is_valid():
+def test_default_config_matches_python_loader_and_is_valid(tmp_path, monkeypatch):
     config = _default_config()
+    config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
 
     assert _run_schema("schema.validateConfig(payload)", config) == []
     loaded = Config.load_from_dict(config)
     assert loaded.hostname == "mirror.example.org"
     assert loaded.localtimezone == "UTC"
+
+    config_path.write_text(json.dumps(config))
+    mirror.config.load(config_path)
+    assert mirror.conf.hostname == "mirror.example.org"
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("settings", "logger", "level"), "VERBOSE"),
+        (("settings", "logger", "packagelevel"), "VERBOSE"),
+        (("settings", "logger", "format"), "plain text"),
+        (("settings", "logger", "packageformat"), "plain text"),
+        (("settings", "logger", "fileformat", "filename"), ""),
+    ],
+)
+def test_editor_and_runtime_reject_invalid_logger_settings(
+    tmp_path, monkeypatch, path, value
+):
+    config = _default_config()
+    config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
+    _set_nested(config, path, value)
+
+    errors = [
+        issue for issue in _run_schema("schema.validateConfig(payload)", config)
+        if issue["severity"] == "error"
+    ]
+    assert any(issue["path"] == list(path) for issue in errors)
+
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="logger"):
+        mirror.config.load(config_path)
+
+
+def test_editor_and_runtime_accept_python_logger_formats(tmp_path, monkeypatch):
+    config = _default_config()
+    config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
+    logger = config["settings"]["logger"]
+    logger["level"] = "FATAL"
+    logger["packagelevel"] = "WARN"
+    logger["format"] = ""
+    logger["packageformat"] = (
+        "{{literal}} [{package!r:>10}] %(levelname)-8s %(message)r"
+    )
+
+    assert _run_schema("schema.validateConfig(payload)", config) == []
+    config_path.write_text(json.dumps(config))
+    mirror.config.load(config_path)
+
+
+def test_editor_and_runtime_reject_identical_state_paths(tmp_path, monkeypatch):
+    config = _default_config()
+    config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
+    config["settings"]["statusfile"] = config["settings"]["statfile"]
+
+    errors = [
+        issue for issue in _run_schema("schema.validateConfig(payload)", config)
+        if issue["severity"] == "error"
+    ]
+    assert any(issue["path"] == ["settings", "statusfile"] for issue in errors)
+
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="distinct paths"):
+        mirror.config.load(config_path)
 
 
 def test_schema_exposes_all_builtin_method_option_schemas():

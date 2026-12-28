@@ -24,6 +24,36 @@ const RESERVED_PACKAGE_IDS = new Set([
   "_validate_id",
 ]);
 
+const LOG_LEVELS = ["CRITICAL", "FATAL", "ERROR", "WARN", "WARNING", "INFO", "DEBUG", "NOTSET"];
+
+const LOG_RECORD_FIELDS = new Set([
+  "args",
+  "asctime",
+  "created",
+  "exc_info",
+  "exc_text",
+  "filename",
+  "funcName",
+  "levelname",
+  "levelno",
+  "lineno",
+  "message",
+  "module",
+  "msecs",
+  "msg",
+  "name",
+  "pathname",
+  "process",
+  "processName",
+  "relativeCreated",
+  "stack_info",
+  "taskName",
+  "thread",
+  "threadName",
+]);
+
+const LOG_FORMAT_FIELD = /%\((\w+)\)[#0+ -]*(?:\d+)?(?:\.\d+)?[diouxefgcrsa]/g;
+
 const stringList = (description) => ({
   type: "array",
   items: { type: "string" },
@@ -314,8 +344,8 @@ const settingsSchema = {
       additionalProperties: true,
       "x-group": "Logging",
       properties: {
-        level: { type: "string" },
-        packagelevel: { type: "string", default: "ERROR" },
+        level: { type: "string", enum: LOG_LEVELS },
+        packagelevel: { type: "string", enum: LOG_LEVELS, default: "ERROR" },
         format: { type: "string" },
         packageformat: { type: "string" },
         fileformat: fileFormatSchema,
@@ -560,6 +590,45 @@ function validDuration(value) {
   return true;
 }
 
+function validLoggerFormat(value) {
+  if (value === "") return true;
+
+  let matched = false;
+  let cursor = 0;
+  for (const match of value.matchAll(LOG_FORMAT_FIELD)) {
+    if (value.slice(cursor, match.index).replaceAll("%%", "").includes("%")) return false;
+    if (!LOG_RECORD_FIELDS.has(match[1])) return false;
+    matched = true;
+    cursor = match.index + match[0].length;
+  }
+  return matched && !value.slice(cursor).replaceAll("%%", "").includes("%");
+}
+
+function validateLoggerSettings(settings, issues) {
+  const logger = settings?.logger;
+  if (!isObject(logger)) return;
+
+  for (const key of ["format", "packageformat"]) {
+    if (typeof logger[key] === "string" && !validLoggerFormat(logger[key])) {
+      issues.push({
+        path: ["settings", "logger", key],
+        message: "Use a valid Python logging '%' format.",
+        severity: "error",
+      });
+    }
+  }
+
+  for (const key of ["fileformat", "packagefileformat"]) {
+    if (isObject(logger[key]) && logger[key].filename === "") {
+      issues.push({
+        path: ["settings", "logger", key, "filename"],
+        message: "Log filename must not be empty.",
+        severity: "error",
+      });
+    }
+  }
+}
+
 function asList(value) {
   if (typeof value === "string") return value.split(",");
   return Array.isArray(value) ? value : [];
@@ -674,6 +743,20 @@ export function validateConfig(value) {
   }
   if (isObject(value.settings) && Object.hasOwn(value.settings, "max_runtime") && !validDuration(value.settings.max_runtime)) {
     issues.push({ path: ["settings", "max_runtime"], message: "Use an ISO 8601 duration, PUSH, or an empty string.", severity: "error" });
+  }
+  if (isObject(value.settings)) {
+    validateLoggerSettings(value.settings, issues);
+    if (
+      typeof value.settings.statfile === "string"
+      && typeof value.settings.statusfile === "string"
+      && value.settings.statfile === value.settings.statusfile
+    ) {
+      issues.push({
+        path: ["settings", "statusfile"],
+        message: "statfile and statusfile must use distinct paths.",
+        severity: "error",
+      });
+    }
   }
 
   if (!isObject(value.packages)) return issues;

@@ -52,6 +52,50 @@ test('an empty package map is valid but a missing one is not', () => {
   assert.ok(validateConfig(config).some((issue) => issue.path[0] === 'packages' && issue.severity === 'error'));
 });
 
+test('runtime-invalid logger levels, formats, and filenames are rejected', () => {
+  const cases = [
+    [['level'], 'VERBOSE'],
+    [['packagelevel'], 'VERBOSE'],
+    [['format'], 'plain text'],
+    [['packageformat'], 'plain text'],
+    [['fileformat', 'filename'], ''],
+    [['packagefileformat', 'filename'], ''],
+  ];
+
+  for (const [path, value] of cases) {
+    const config = createDefaultConfig();
+    let target = config.settings.logger;
+    for (const part of path.slice(0, -1)) target = target[part];
+    target[path.at(-1)] = value;
+
+    assert.ok(validateConfig(config).some((issue) => (
+      issue.severity === 'error'
+      && issue.path.join('.') === ['settings', 'logger', ...path].join('.')
+    )), path.join('.'));
+  }
+});
+
+test('Python-valid logger aliases and formats remain accepted', () => {
+  const config = createDefaultConfig();
+  config.settings.logger.level = 'FATAL';
+  config.settings.logger.packagelevel = 'WARN';
+  config.settings.logger.format = '';
+  config.settings.logger.packageformat = '{{literal}} [{package!r:>10}] %(levelname)-8s %(message)r';
+
+  assert.deepEqual(validateConfig(config), []);
+});
+
+test('runtime state output paths must be distinct', () => {
+  const config = createDefaultConfig();
+  config.settings.statusfile = config.settings.statfile;
+
+  assert.ok(validateConfig(config).some((issue) => (
+    issue.severity === 'error'
+    && issue.path.join('.') === 'settings.statusfile'
+    && issue.message.includes('distinct')
+  )));
+});
+
 test('blank package IDs cannot select every worker job', () => {
   for (const id of ['', '  ']) {
     const config = createDefaultConfig();
