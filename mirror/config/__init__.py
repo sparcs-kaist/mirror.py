@@ -113,6 +113,14 @@ def _unique_config_keys(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _read_config(path: Path) -> dict:
+    """Read a JSON configuration object without accepting duplicate keys."""
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys)
+    if not isinstance(data, dict):
+        raise ValueError(f"Configuration file {path} must contain a JSON object")
+    return data
+
+
 def load(conf_path: Path):
     """
     Loads the main config file, derives other paths from it, synchronizes
@@ -122,7 +130,7 @@ def load(conf_path: Path):
         raise FileNotFoundError(f"Configuration file not found: {conf_path}")
 
     try:
-        config_dict = json.loads(conf_path.read_text(), object_pairs_hook=_unique_config_keys)
+        config_dict = _read_config(conf_path)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"Configuration file {conf_path} is not valid JSON: {exc}"
@@ -372,9 +380,7 @@ def _apply_reload() -> dict:
 
     # Step b: Read and parse the new config JSON.
     try:
-        new_config_dict = json.loads(
-            Path(config_path).read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys
-        )
+        new_config_dict = _read_config(Path(config_path))
     except Exception as exc:
         return {"status": "error", "error": f"failed to read/parse config: {exc}"}
 

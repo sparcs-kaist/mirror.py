@@ -274,3 +274,22 @@ def test_invalid_logger_preserves_state_on_startup(corruption_env, override):
     assert mirror.conf is original_conf
     assert mirror.packages is packages
     assert corruption_env["stat_path"].read_bytes() == state
+
+
+@pytest.mark.parametrize("root", [None, [], 42, True, "settings"])
+def test_non_object_config_preserves_state_on_load_and_reload(corruption_env, root):
+    path = corruption_env["config_path"]
+    path.write_text(json.dumps(corruption_env["valid_config"]()))
+    mirror.config.load(path)
+    conf, packages = mirror.conf, mirror.packages
+    state = corruption_env["stat_path"].read_bytes()
+    path.write_text(json.dumps(root))
+
+    with pytest.raises(ValueError, match="JSON object"):
+        mirror.config.load(path)
+    result = mirror.config.reload()
+    assert result["status"] == "error"
+    assert "JSON object" in result["error"]
+    assert mirror.conf is conf
+    assert mirror.packages is packages
+    assert corruption_env["stat_path"].read_bytes() == state
