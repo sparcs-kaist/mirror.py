@@ -255,3 +255,11 @@ def test_config_roundtrip(setup_example_env):
              assert link['href'] == expected_pkg['link'][i]['href']
 
     print("\n[Success] Round-trip JSON conversion validated.")
+
+
+@pytest.mark.parametrize("pkgid", ["debian", "rocky-linux"])
+def test_example_uses_supported_account_option(setup_example_env, pkgid: str) -> None:
+    _, config = setup_example_env
+    options = config["packages"][pkgid]["settings"]["options"]
+    assert "user" in options
+    assert "username" not in options
