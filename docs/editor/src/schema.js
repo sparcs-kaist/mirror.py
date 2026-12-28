@@ -16,6 +16,9 @@ const RESERVED_PACKAGE_IDS = new Set([
   "keys",
   "values",
   "to_dict",
+  "lists",
+  "mirrorname",
+  "lastupdate",
   "_keys",
   "_reserved_attrs",
   "_validate_id",
@@ -684,7 +687,7 @@ export function validateConfig(value) {
       issues.push({ path: packagePath, message: "Package ID cannot be empty.", severity: "error" });
     }
     if (key.startsWith("_") || RESERVED_PACKAGE_IDS.has(key)) {
-      issues.push({ path: packagePath, message: "Package ID collides with a reserved Packages attribute.", severity: "error" });
+      issues.push({ path: packagePath, message: "Package ID collides with a reserved name.", severity: "error" });
     }
     if (Object.hasOwn(packageValue, "syncrate") && !validDuration(packageValue.syncrate)) {
       issues.push({ path: [...packagePath, "syncrate"], message: "Use an ISO 8601 day/hour/minute/second duration, PUSH, or an empty string.", severity: "error" });

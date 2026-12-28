@@ -266,6 +266,7 @@ class Packages(Options):
         """Return attribute and method names a pkgid must not collide with."""
         return {
             "get", "items", "keys", "values", "to_dict",
+            "lists", "mirrorname", "lastupdate",
             "_keys", "_reserved_attrs", "_validate_id",
         }
 

@@ -59,3 +59,11 @@ test('blank package IDs cannot select every worker job', () => {
     assert.ok(validateConfig(config).some((issue) => issue.message === 'Package ID cannot be empty.'));
   }
 });
+
+test('package IDs cannot overwrite web status fields', () => {
+  for (const id of ['lists', 'mirrorname', 'lastupdate']) {
+    const config = createDefaultConfig();
+    config.packages[id] = createPackage(id);
+    assert.ok(validateConfig(config).some((issue) => issue.path.join('.') === 'packages.' + id && issue.severity === 'error'));
+  }
+});

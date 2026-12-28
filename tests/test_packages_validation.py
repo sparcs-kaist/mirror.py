@@ -5,7 +5,7 @@ from mirror.structure import Packages
 
 
 def test_reserved_attribute_pkgid_rejected():
-    for bad in ["get", "items", "keys", "values", "to_dict", "_keys"]:
+    for bad in ["get", "items", "keys", "values", "to_dict", "_keys", "lists", "mirrorname", "lastupdate"]:
         with pytest.raises(ValueError, match="Invalid package id"):
             Packages({bad: {}})
 
