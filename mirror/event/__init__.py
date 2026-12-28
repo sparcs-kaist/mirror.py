@@ -55,6 +55,7 @@ class EventManager:
         # Preserve original name for debugging purposes
         wrapper.__name__ = getattr(listener, "__name__", "unknown_listener")
         wrapper._event_once = True
+        wrapper._event_original = listener
         self.on(event_name, wrapper, priority)
 
     def off(self, event_name: str, listener: Callable) -> None:
@@ -68,7 +69,9 @@ class EventManager:
             if event_name in self._listeners:
                 # Rebuild list without the listener
                 self._listeners[event_name] = [
-                    (p, cb) for p, cb in self._listeners[event_name] if cb != listener
+                    (p, cb)
+                    for p, cb in self._listeners[event_name]
+                    if cb != listener and getattr(cb, "_event_original", None) != listener
                 ]
 
     def post_event(self, event_name: str, *args, wait: bool = False, **kwargs) -> None:

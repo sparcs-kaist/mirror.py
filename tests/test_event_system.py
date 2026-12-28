@@ -119,5 +119,23 @@ def test_once_listener_is_claimed_before_async_execution():
     assert calls == ["called"]
 
 
+def test_once_listener_can_be_removed_with_original_callback():
+    """off() must accept the callback originally passed to once()."""
+    manager = event.EventManager()
+    calls = []
+
+    def one_shot():
+        calls.append("called")
+
+    manager.once("test.once.off", one_shot)
+    manager.off("test.once.off", one_shot)
+    try:
+        manager.post_event("test.once.off", wait=True)
+    finally:
+        manager.shutdown()
+
+    assert calls == []
+
+
 if __name__ == "__main__":
     test_event_system()
