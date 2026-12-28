@@ -92,7 +92,7 @@ def test_ffts_changed_triggers_full_sync(mirror_stack):
 
 
 def _wait_for_new_sync(mirror_stack, pkgid: str, prev_lastsync: float, timeout: int = 30) -> float:
-    """Poll package_lastsync until a new sync cycle completes.
+    """Poll until a new successful sync cycle completes.
 
     Args:
         mirror_stack: MirrorStack instance.
@@ -104,14 +104,27 @@ def _wait_for_new_sync(mirror_stack, pkgid: str, prev_lastsync: float, timeout: 
         new_lastsync(float): The updated lastsync timestamp.
 
     Raises:
-        TimeoutError: If lastsync does not advance within timeout.
+        AssertionError: If the new generation completes with ERROR status.
+        TimeoutError: If no successful generation completes within timeout.
     """
     deadline = time.time() + timeout
     while time.time() < deadline:
-        cur = mirror_stack.package_lastsync(pkgid)
+        package = mirror_stack.stat_json().get("packages", {}).get(pkgid, {})
+        cur = package.get("lastsync", 0.0)
+        status = package.get("status", {})
+        status_name = (
+            status.get("status", "UNKNOWN")
+            if isinstance(status, dict)
+            else str(status)
+        )
         if cur > prev_lastsync:
-            return cur
-        time.sleep(1)
+            assert status_name != "ERROR", (
+                f"{pkgid} completed the new generation with ERROR status "
+                f"(before={prev_lastsync}, after={cur})"
+            )
+            if status_name == "ACTIVE":
+                return cur
+        time.sleep(0.2)
     raise TimeoutError(f"{pkgid} did not sync again within {timeout}s")
 
 
