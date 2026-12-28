@@ -319,6 +319,82 @@ class TestStandaloneCliHelp:
         assert result.exit_code == 0, result.output
         assert calls, "execute was never called"
 
+    @pytest.mark.parametrize("raise_during_execute", [False, True])
+    def test_owned_temporary_directories_are_cleaned(
+        self, monkeypatch, tmp_path, raise_during_execute
+    ):
+        """Standalone-owned config and state directories must not outlive the run."""
+        import mirror
+        import mirror.sync
+
+        monkeypatch.setattr(mirror, "STATE_PATH", tmp_path / "missing-default")
+        observed = {}
+
+        def execute(package, logger, trigger):
+            observed["config"] = mirror.conf.logfolder
+            observed["state"] = mirror.STATE_PATH
+            assert observed["config"].is_dir()
+            assert observed["state"].is_dir()
+            if raise_during_execute:
+                raise RuntimeError("failed")
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+
+        monkeypatch.setattr(
+            "mirror.plugin.get_record",
+            lambda name: MagicMock(execute=execute, on_sync_done=None),
+        )
+
+        result = CliRunner().invoke(main, ["standalone", "local"])
+
+        assert result.exit_code == (1 if raise_during_execute else 0)
+        assert not observed["config"].exists()
+        assert not observed["state"].exists()
+
+    def test_owned_config_directory_is_cleaned_when_state_setup_fails(
+        self, monkeypatch, tmp_path
+    ):
+        """An initialization failure after config creation must still clean its tempdir."""
+        import importlib
+
+        import mirror
+
+        standalone_module = importlib.import_module("mirror.command.standalone")
+        monkeypatch.setattr(
+            standalone_module,
+            "_resolve_state_dir",
+            MagicMock(side_effect=RuntimeError("state unavailable")),
+        )
+
+        result = CliRunner().invoke(main, ["standalone", "local"])
+
+        assert result.exit_code == 1
+        assert not mirror.conf.logfolder.exists()
+
+    def test_explicit_state_directory_is_preserved(self, monkeypatch, tmp_path):
+        """Cleanup must leave caller-owned --state-dir contents intact."""
+        import mirror.sync
+
+        state_dir = tmp_path / "explicit-state"
+        state_dir.mkdir()
+        marker = state_dir / "keep"
+        marker.write_text("keep")
+
+        def execute(package, logger, trigger):
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+
+        monkeypatch.setattr(
+            "mirror.plugin.get_record",
+            lambda name: MagicMock(execute=execute, on_sync_done=None),
+        )
+
+        result = CliRunner().invoke(
+            main,
+            ["standalone", "local", "--state-dir", str(state_dir)],
+        )
+
+        assert result.exit_code == 0
+        assert marker.read_text() == "keep"
+
 
 # ---------------------------------------------------------------------------
 # Integration tests (require real binaries)
@@ -408,9 +484,9 @@ class TestStandaloneIntegration:
 
         def build_minimal_config_in_tmp_path():
             with patch.object(
-                standalone_module.tempfile,
-                "mkdtemp",
-                return_value=str(config_dir),
+                standalone_module,
+                "_create_temporary_directory",
+                return_value=config_dir,
             ):
                 return real_build_minimal_config()
 

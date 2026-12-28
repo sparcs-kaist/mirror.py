@@ -102,6 +102,14 @@ def _parse_options(option: tuple, options_json: Optional[str]) -> dict:
     return opts
 
 
+def _create_temporary_directory(prefix: str) -> Path:
+    """Create a temporary directory owned by the active Click command context."""
+    context = click.get_current_context(silent=True)
+    if context is None:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    return Path(context.with_resource(tempfile.TemporaryDirectory(prefix=prefix)))
+
+
 def _resolve_state_dir(state_dir: Optional[str]) -> Path:
     """Resolve the directory to use for ephemeral sync state (e.g. ftpsync temp tree).
 
@@ -128,7 +136,7 @@ def _resolve_state_dir(state_dir: Optional[str]) -> Path:
     if default.exists() and os.access(default, os.W_OK):
         return default
 
-    return Path(tempfile.mkdtemp(prefix="mirror_standalone_"))
+    return _create_temporary_directory(prefix="mirror_standalone_")
 
 
 def _build_minimal_config():
@@ -143,7 +151,7 @@ def _build_minimal_config():
     """
     import mirror.structure
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="mirror_standalone_conf_"))
+    tmpdir = _create_temporary_directory(prefix="mirror_standalone_conf_")
     return mirror.structure.Config(
         name="standalone",
         hostname=socket.getfqdn(),
