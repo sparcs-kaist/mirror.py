@@ -329,6 +329,10 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
                 mirror.log.warning(f"on_sync_done({pkgid}): reattach failed: {exc}")
 
         if package is None:
+            # A removed job may finish after the reload stop deadline.
+            from mirror.sync.ftpsync import cleanup_workdirs
+
+            cleanup_workdirs(pkgid, mirror.log)
             mirror.log.warning(
                 f"on_sync_done({pkgid}): package no longer in config "
                 "(likely removed via reload); cleaning up sync state without status update"
