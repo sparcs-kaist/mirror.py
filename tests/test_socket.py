@@ -576,6 +576,40 @@ class TestMasterPushSync:
         pkg.is_syncing = lambda: syncing
         return pkg
 
+    @pytest.mark.parametrize("handler_name", ["_handle_start_sync", "_handle_push_sync"])
+    def test_sync_start_lookup_and_launch_hold_reload_lock(self, monkeypatch, tmp_path, handler_name):
+        """Manual and push starts must validate and launch under the reload lock."""
+        import mirror.config
+        import mirror.sync
+
+        pkg = self._make_fake_pkg(pkgid="atomic-pkg")
+        lock_owned_during_lookup = []
+        lock_owned_during_start = []
+
+        class TrackingPackages(dict):
+            def get(self, key, default=None):
+                lock_owned_during_lookup.append(mirror.config._reload_state_lock._is_owned())
+                return super().get(key, default)
+
+        monkeypatch.setattr(
+            mirror,
+            "packages",
+            TrackingPackages({"atomic-pkg": pkg}),
+            raising=False,
+        )
+
+        def fake_start(package, trigger, extra_args=None):
+            lock_owned_during_start.append(mirror.config._reload_state_lock._is_owned())
+
+        monkeypatch.setattr(mirror.sync, "start", fake_start)
+        server = MasterServer(tmp_path / "atomic-start.sock")
+
+        result = getattr(server, handler_name)("atomic-pkg")
+
+        assert result["status"] == "started"
+        assert lock_owned_during_lookup == [True]
+        assert lock_owned_during_start == [True]
+
     def test_push_sync_unknown_package(self, monkeypatch):
         """push_sync with unknown pkgid raises an error on the client side"""
         import mirror

@@ -94,17 +94,19 @@ class MasterServer(BaseServer):
     @expose("start_sync")
     def _handle_start_sync(self, package_id: str) -> dict:
         """Start sync for a package"""
+        import mirror.config
         import mirror.sync
 
-        package = mirror.packages.get(package_id)
-        if package is None:
-            raise ValueError(f"Package not found: {package_id}")
-        if package.is_disabled():
-            raise RuntimeError(f"Package {package_id} is disabled")
-        if package.is_syncing():
-            raise RuntimeError(f"Package {package_id} is already syncing")
+        with mirror.config._sync_request_lock, mirror.config._reload_state_lock:
+            package = mirror.packages.get(package_id)
+            if package is None:
+                raise ValueError(f"Package not found: {package_id}")
+            if package.is_disabled():
+                raise RuntimeError(f"Package {package_id} is disabled")
+            if package.is_syncing():
+                raise RuntimeError(f"Package {package_id} is already syncing")
 
-        mirror.sync.start(package, trigger="manual")
+            mirror.sync.start(package, trigger="manual")
         return {"package_id": package_id, "status": "started"}
 
     @expose("push_sync")
@@ -121,13 +123,8 @@ class MasterServer(BaseServer):
             result(dict): {"package_id", "status"} where status is "started" on
                 success, or "already_running" if a sync was in flight.
         """
+        import mirror.config
         import mirror.sync
-
-        package = mirror.packages.get(package_id)
-        if package is None:
-            raise ValueError(f"Package not found: {package_id}")
-        if package.is_disabled():
-            raise RuntimeError(f"Package {package_id} is disabled")
 
         # Validate untrusted metadata before any early return or sync launch.
         if extra_args is not None:
@@ -135,19 +132,24 @@ class MasterServer(BaseServer):
                 raise ValueError("extra_args must be a dict[str, str] or null")
             extra_args = mirror.sync._validate_extra_args(extra_args)
 
-        with mirror.sync._start_lock:
+        with mirror.config._sync_request_lock, mirror.config._reload_state_lock:
+            package = mirror.packages.get(package_id)
+            if package is None:
+                raise ValueError(f"Package not found: {package_id}")
+            if package.is_disabled():
+                raise RuntimeError(f"Package {package_id} is disabled")
             if package.is_syncing():
                 return {"package_id": package_id, "status": "already_running"}
 
-        try:
-            mirror.sync.start(package, trigger="push", extra_args=extra_args)
-        except RuntimeError as exc:
-            # Only the in_progress-race RuntimeError is idempotent. Any other
-            # RuntimeError (e.g. missing execute callable, plugin failure) is a
-            # real configuration problem that must surface to the caller.
-            if "already in progress" in str(exc):
-                return {"package_id": package_id, "status": "already_running"}
-            raise
+            try:
+                mirror.sync.start(package, trigger="push", extra_args=extra_args)
+            except RuntimeError as exc:
+                # Only the in_progress-race RuntimeError is idempotent. Any other
+                # RuntimeError (e.g. missing execute callable, plugin failure) is a
+                # real configuration problem that must surface to the caller.
+                if "already in progress" in str(exc):
+                    return {"package_id": package_id, "status": "already_running"}
+                raise
 
         return {"package_id": package_id, "status": "started"}
 

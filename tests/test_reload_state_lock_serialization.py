@@ -221,3 +221,22 @@ def test_perform_reload_and_on_sync_done_are_serialized(
     assert not thread_errors, f"worker thread failed: {thread_errors!r}"
     assert on_done_done.is_set(), "on_sync_done did not complete after reload released lock"
     assert timeline.index("reload_releasing") < timeline.index("on_sync_done_done")
+
+
+def test_reload_blocks_rpc_launch_but_allows_completion(lock_env, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def can_acquire(lock) -> bool:
+        if not lock.acquire(blocking=False):
+            return False
+        lock.release()
+        return True
+
+    def apply() -> dict:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert not pool.submit(can_acquire, mirror.config._sync_request_lock).result()
+            assert pool.submit(can_acquire, mirror.config._reload_state_lock).result()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(mirror.config, "_apply_reload", apply)
+    assert mirror.config.reload()["status"] == "ok"

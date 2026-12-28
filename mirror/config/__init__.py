@@ -16,6 +16,8 @@ from pathlib import Path
 import json
 
 _reload_state_lock = threading.RLock()
+# Block new RPC starts during removal polling without blocking completion callbacks.
+_sync_request_lock = threading.RLock()
 
 # --- Global Path Variables ---
 CONFIG_PATH: Path
@@ -278,6 +280,12 @@ def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packa
 
 
 def _perform_reload() -> dict:
+    """Keep RPC launches outside the entire reload, including the stop phase."""
+    with _sync_request_lock:
+        return _apply_reload()
+
+
+def _apply_reload() -> dict:
     """Re-read config from disk and apply hot-reloadable changes.
 
     Sanitizes path-class / plugin / logger settings to current runtime values
