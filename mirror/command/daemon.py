@@ -81,6 +81,7 @@ def _watchdog_check(
 
     Args:
         package(Package): Currently-syncing package to inspect.
+        progress(dict, optional): Worker progress already fetched by the daemon loop.
     """
     max_runtime_seconds = getattr(mirror.conf, "max_runtime_seconds", 0)
     if max_runtime_seconds <= 0:
@@ -231,14 +232,9 @@ def daemon(config: str) -> None:
 
             for package in mirror.packages.values():
                 try:
-                    if package.is_disabled():
-                        _clear_mismatch(package.pkgid)
-                        mirror.log.debug(f"Package {package.pkgid} is disabled. Skipping.")
-                        continue
-
                     if package.is_syncing():
                         worker_syncing, progress = _get_worker_progress(package.pkgid)
-                        if worker_syncing is None:
+                        if worker_syncing is None or mirror.sync.is_preparing(package.pkgid):
                             _clear_mismatch(package.pkgid)
                             continue
                         if worker_syncing:
@@ -280,6 +276,11 @@ def daemon(config: str) -> None:
                             package.statusinfo.runninglog = None
                             package.set_status("ERROR")
                         _clear_mismatch(package.pkgid)
+                        continue
+
+                    if package.is_disabled():
+                        _clear_mismatch(package.pkgid)
+                        mirror.log.debug(f"Package {package.pkgid} is disabled. Skipping.")
                         continue
 
                     worker_syncing, _ = _get_worker_progress(package.pkgid)

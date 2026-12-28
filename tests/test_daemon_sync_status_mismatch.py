@@ -5,7 +5,8 @@ immediately escalated to ERROR or SYNC, and that persistent mismatches are
 escalated only after MISMATCH_GRACE_SECONDS, with an under-lock re-check.
 """
 import time
-from unittest.mock import MagicMock, patch, call
+import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -260,6 +261,85 @@ def test_syncing_package_preserves_state_when_worker_state_is_unknown(
 
     assert pkgid not in _mismatch_first_seen
     pkg.set_status.assert_not_called()
+
+
+def test_disabled_syncing_package_still_runs_watchdog(
+    daemon_master_server,
+    daemon_dependencies,
+):
+    """Disabling a running sync must not bypass reconciliation or watchdog."""
+    _mismatch_first_seen.clear()
+    pkgid = "disabled-worker-running"
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=time.time() * 1000)
+    pkg.is_disabled.return_value = True
+    mirror.packages = {pkgid: pkg}
+    progress = {"syncing": True, "info": {"uptime": 10.0}}
+    daemon_module = sys.modules["mirror.command.daemon"]
+
+    with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", return_value=progress), \
+         patch.object(daemon_module, "_watchdog_check") as watchdog_check, \
+         patch("time.sleep", side_effect=KeyboardInterrupt), \
+         patch("sys.exit"):
+        try:
+            daemon("config.json")
+        except KeyboardInterrupt:
+            pass
+
+    watchdog_check.assert_called_once_with(pkg, progress)
+    pkg.set_status.assert_not_called()
+
+
+def test_disabled_syncing_package_reconciles_explicit_absence(
+    daemon_master_server,
+    daemon_dependencies,
+):
+    """A disabled stale SYNC package must still transition when the job is absent."""
+    _mismatch_first_seen.clear()
+    pkgid = "disabled-worker-absent"
+    stale_timestamp_ms = (time.time() - (SETUP_GRACE_SECONDS + 10)) * 1000
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=stale_timestamp_ms)
+    pkg.is_disabled.return_value = True
+    mirror.packages = {pkgid: pkg}
+    _mismatch_first_seen[pkgid] = time.time() - MISMATCH_GRACE_SECONDS - 1
+
+    with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
+         patch("mirror.logger.get", return_value=None), \
+         patch("time.sleep", side_effect=KeyboardInterrupt), \
+         patch("sys.exit"):
+        try:
+            daemon("config.json")
+        except KeyboardInterrupt:
+            pass
+
+    _mismatch_first_seen.clear()
+    pkg.set_status.assert_called_once_with("ERROR")
+
+
+def test_idle_disabled_package_skips_worker_reconciliation_and_scheduling(
+    daemon_master_server,
+    daemon_dependencies,
+):
+    """Disabled packages without an active sync remain excluded from scheduling."""
+    pkgid = "disabled-idle"
+    pkg = _make_active_pkg(pkgid)
+    pkg.is_disabled.return_value = True
+    mirror.packages = {pkgid: pkg}
+
+    with patch("mirror.socket.worker.is_worker_running", return_value=True) as worker_running, \
+         patch("mirror.socket.worker.get_progress") as get_progress, \
+         patch("mirror.sync.start") as sync_start, \
+         patch("time.sleep", side_effect=KeyboardInterrupt), \
+         patch("sys.exit"):
+        try:
+            daemon("config.json")
+        except KeyboardInterrupt:
+            pass
+
+    worker_running.assert_called_once_with()
+    get_progress.assert_not_called()
+    sync_start.assert_not_called()
 
 
 def test_elif_branch_grace_skips_transient(
