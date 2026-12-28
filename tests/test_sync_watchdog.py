@@ -22,24 +22,23 @@ pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
 # should_kill_for_max_runtime
 # ---------------------------------------------------------------------------
 
-def test_should_kill_uptime_none():
-    assert should_kill_for_max_runtime(None, 60) is False
-
-
-def test_should_kill_cap_zero():
-    assert should_kill_for_max_runtime(30.0, 0) is False
-
-
-def test_should_kill_under_cap():
-    assert should_kill_for_max_runtime(30.0, 60) is False
-
-
-def test_should_kill_over_cap():
-    assert should_kill_for_max_runtime(61.0, 60) is True
-
-
-def test_should_kill_negative_cap():
-    assert should_kill_for_max_runtime(120.0, -5) is False
+@pytest.mark.parametrize(
+    ("uptime", "max_runtime_seconds", "expected"),
+    [
+        (None, 60, False),
+        (30.0, 0, False),
+        (30.0, 60, False),
+        (60.0, 60, False),
+        (61.0, 60, True),
+        (120.0, -5, False),
+    ],
+)
+def test_should_kill_for_max_runtime_boundaries(
+    uptime: float | None,
+    max_runtime_seconds: int,
+    expected: bool,
+) -> None:
+    assert should_kill_for_max_runtime(uptime, max_runtime_seconds) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -75,8 +74,10 @@ def _make_pkg(pkgid: str = "testpkg") -> MagicMock:
     pkg.pkgid = pkgid
     pkg.name = f"Pkg {pkgid}"
     pkg.synctype = "rsync"
+    pkg.status = "SYNC"
+    pkg.statusinfo.runninglog = None
     pkg.set_status = MagicMock()
-    pkg.is_syncing.return_value = False
+    pkg.is_syncing.return_value = True
     return pkg
 
 
@@ -102,3 +103,4 @@ def test_on_sync_done_clears_watchdog_fired():
 
     with _start_lock:
         assert pkgid not in _watchdog_fired
+    pkg.set_status.assert_called_once_with("ERROR", logfile="/tmp/fake.log")
