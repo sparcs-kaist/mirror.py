@@ -6,100 +6,58 @@ import signal
 from mirror.command.worker import worker
 from mirror.socket.worker import WorkerClient
 
-def run_worker_process(config_path, socket_path):
-    # Wrapper to run worker in a separate process
-    try:
-        worker(config_path, socket_path=socket_path)
-    except SystemExit:
-        pass
 
 @pytest.fixture
 def worker_process(tmp_path):
-    # Setup
     socket_path = tmp_path / "worker.sock"
     config_path = tmp_path / "config.json"
-    config_path.touch() # Create dummy config file
+    config_path.write_text("{}")
+    process = multiprocessing.Process(
+        target=worker, args=(str(config_path),), kwargs={"socket_path": str(socket_path)}
+    )
+    process.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not socket_path.exists():
+            assert process.is_alive(), process.exitcode
+            assert time.monotonic() < deadline, "Worker socket did not appear"
+            time.sleep(0.01)
+        yield process, socket_path
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
 
-    p = multiprocessing.Process(target=run_worker_process, args=(str(config_path), str(socket_path)))
-    p.start()
-    
-    # Wait for socket to appear
-    timeout = 5
-    start_time = time.time()
-    while not socket_path.exists():
-        if time.time() - start_time > timeout:
-            p.terminate()
-            pytest.fail("Worker socket did not appear in time")
-        time.sleep(0.1)
-
-    yield p, socket_path
-
-    # Teardown
-    if p.is_alive():
-        p.terminate()
-        p.join()
 
 def test_worker_execution_and_tasks(worker_process):
     process, socket_path = worker_process
-    
-    # Connect client
-    client = WorkerClient(socket_path)
-    client.connect()
-    
-    # Verify status
-    status = client.status()
-    assert status["running"] is True
-    assert status["role"] == "worker"
+    with WorkerClient(socket_path) as client:
+        status = client.status()
+        assert status["running"] is True
+        assert status["role"] == "worker"
 
-    # Task 1
-    job_id_1 = "job_1"
-    cmd_1 = ["echo", "task1"]
-    
-    # Use current user/group to avoid permission errors
-    uid = os.getuid()
-    gid = os.getgid()
-    
-    response = client.execute_command(
-        job_id=job_id_1,
-        sync_method="rsync",
-        commandline=cmd_1,
-        env={},
-        uid=uid,
-        gid=gid
-    )
+        for job_id in ("single", "all"):
+            response = client.execute_command(
+                job_id=job_id, sync_method="rsync", commandline=["sleep", "30"],
+                env={}, uid=os.getuid(), gid=os.getgid(),
+            )
+            assert response["job_id"] == job_id
+            assert response["status"] == "started"
+            pid = response["job_pid"]
+            assert pid > 0
+            os.kill(pid, 0)
+            assert client.get_progress(job_id)["syncing"] is True
+            if job_id == "single":
+                assert client.stop_command(job_id) == {"status": "stopped", "job_id": job_id}
+            else:
+                assert client.stop_command() == {"status": "all_stopped", "stopped_jobs": [job_id]}
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+            assert client.get_progress(job_id)["syncing"] is False
 
-    assert response["job_id"] == job_id_1
-    assert response["status"] == "started"
-
-    # Stop sync 1 (no-arg form returns all_stopped aggregate)
-    response = client.stop_command()
-    assert "stopped_jobs" in response
-
-    # Task 2
-    job_id_2 = "job_2"
-    cmd_2 = ["echo", "task2"]
-    
-    response = client.execute_command(
-        job_id=job_id_2,
-        sync_method="rsync",
-        commandline=cmd_2,
-        env={},
-        uid=uid,
-        gid=gid
-    )
-
-    assert response["job_id"] == job_id_2
-    assert response["status"] == "started"
-
-    # Stop sync 2 (no-arg form returns all_stopped aggregate)
-    response = client.stop_command()
-    assert "stopped_jobs" in response
-
-    # Verify SIGINT handling
     os.kill(process.pid, signal.SIGINT)
-    
-    # Wait for process to exit gracefully
     process.join(timeout=5)
-    
-    assert not process.is_alive(), "Worker process should have exited"
-    assert process.exitcode == 0, "Worker process should exit with 0"
+    assert process.exitcode == 0

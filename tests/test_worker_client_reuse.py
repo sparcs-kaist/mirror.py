@@ -62,72 +62,50 @@ def test_worker_server_rejects_missing_uid_gid(tmp_path, monkeypatch):
         server._handle_execute_command(job_id="j", commandline=["echo"], env={})
 
 
-def test_helper_falls_back_when_instance_is_none(monkeypatch):
-    """When _instance is None, a temporary WorkerClient is constructed."""
+@pytest.mark.parametrize("kind", ["absent", "disconnected", "server", "explicit"])
+def test_ping_uses_temporary_client(monkeypatch, tmp_path, kind):
+    instance = None
+    socket_path = None
+    if kind == "server":
+        instance = MagicMock(spec=WorkerServer)
+    elif kind in ("disconnected", "explicit"):
+        instance = _make_connected_client_mock()
+        instance.is_connected = kind == "explicit"
+        if kind == "explicit":
+            socket_path = tmp_path / "other.sock"
+    monkeypatch.setattr(worker_module, "_instance", instance)
+
+    client = _make_cm_mock()
+    client.ping.return_value = {"message": "pong"}
+    with patch.object(worker_module, "WorkerClient", return_value=client) as factory:
+        assert worker_module.ping(socket_path=socket_path) == {"message": "pong"}
+
+    factory.assert_called_once_with(socket_path)
+    client.__enter__.assert_called_once_with()
+    client.ping.assert_called_once_with()
+    client.__exit__.assert_called_once_with(None, None, None)
+
+
+def test_temporary_client_closes_on_ping_failure(monkeypatch):
     monkeypatch.setattr(worker_module, "_instance", None)
-
-    cm_mock = _make_cm_mock()
-    with patch.object(worker_module, "WorkerClient", return_value=cm_mock) as cls_mock:
-        try:
+    client = _make_cm_mock()
+    client.ping.side_effect = TimeoutError("ping timeout")
+    with patch.object(worker_module, "WorkerClient", return_value=client):
+        with pytest.raises(TimeoutError, match="ping timeout"):
             worker_module.ping()
-        except Exception:
-            pass
-
-    assert cls_mock.call_count == 1
-    cm_mock.__enter__.assert_called_once()
-    cm_mock.ping.assert_called_once()
+    client.__exit__.assert_called_once()
 
 
-def test_helper_falls_back_when_instance_disconnected(monkeypatch):
-    """When _instance.is_connected is False, a temporary WorkerClient is constructed."""
-    instance_mock = MagicMock(spec=WorkerClient)
-    instance_mock.is_connected = False
-    monkeypatch.setattr(worker_module, "_instance", instance_mock)
-
-    cm_mock = _make_cm_mock()
-    with patch.object(worker_module, "WorkerClient", return_value=cm_mock) as cls_mock:
-        try:
-            worker_module.ping()
-        except Exception:
-            pass
-
-    assert cls_mock.call_count == 1
-    cm_mock.__enter__.assert_called_once()
-    cm_mock.ping.assert_called_once()
-
-
-def test_helper_falls_back_when_instance_is_workerserver(monkeypatch):
-    """When _instance is a WorkerServer (not WorkerClient), a temporary client is used."""
-    server_mock = MagicMock(spec=WorkerServer)
-    monkeypatch.setattr(worker_module, "_instance", server_mock)
-
-    cm_mock = _make_cm_mock()
-    with patch.object(worker_module, "WorkerClient", return_value=cm_mock) as cls_mock:
-        try:
-            worker_module.ping()
-        except Exception:
-            pass
-
-    assert cls_mock.call_count == 1
-    cm_mock.__enter__.assert_called_once()
-    cm_mock.ping.assert_called_once()
-
-
-def test_helper_falls_back_when_socket_path_is_explicit(monkeypatch):
-    """When socket_path is explicitly given, always opens a temporary client."""
-    instance_mock = _make_connected_client_mock()
-    monkeypatch.setattr(worker_module, "_instance", instance_mock)
-
-    cm_mock = _make_cm_mock()
-    with patch.object(worker_module, "WorkerClient", return_value=cm_mock) as cls_mock:
-        try:
-            worker_module.ping(socket_path="/tmp/x.sock")
-        except Exception:
-            pass
-
-    assert cls_mock.call_count == 1
-    cm_mock.__enter__.assert_called_once()
-    cm_mock.ping.assert_called_once()
+@pytest.mark.parametrize("success,code", [(True, 0), (False, 7)])
+def test_finished_notification_dispatches_once(tmp_path, success, code):
+    client = WorkerClient(tmp_path / "worker.sock")
+    with patch("mirror.sync.on_sync_done") as done:
+        client.handle_notification({"event": "unrelated", "job_id": "other"})
+        done.assert_not_called()
+        client.handle_notification({
+            "event": "job_finished", "job_id": "pkg", "success": success, "returncode": code,
+        })
+        done.assert_called_once_with("pkg", success, code)
 
 
 def test_is_worker_running_uses_reuse_path(monkeypatch):

@@ -23,7 +23,7 @@ def test_prune_force_prunes_after_attempt_budget(
 
     try:
         with patch_worker_notification(_raising):
-            for attempt in range(1, process.NOTIFY_ATTEMPT_BUDGET):
+            for attempt in range(1, 40):
                 process.prune_finished()
                 assert process.get("pr_test") is not None, (
                     f"job was pruned early after attempt {attempt}"
@@ -32,7 +32,7 @@ def test_prune_force_prunes_after_attempt_budget(
             process.prune_finished()
             assert process.get("pr_test") is None
 
-        assert raised_count["n"] >= process.NOTIFY_ATTEMPT_BUDGET
+        assert raised_count["n"] == 40
     finally:
         with process._jobs_lock:
             process._jobs.pop("pr_test", None)
