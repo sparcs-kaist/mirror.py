@@ -10,6 +10,7 @@ import types
 import sys
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import mirror
 from mirror.structure import Config, Package, PackageSettings
@@ -220,6 +221,7 @@ class TestMasterServer:
 
             mock_sync = MagicMock()
             mock_worker = MagicMock()
+            mock_worker.stop_command.return_value = {"status": "stopped"}
 
             original_packages = getattr(mirror, 'packages', None)
             original_sync_in_sysmod = sys.modules.get('mirror.sync')
@@ -276,6 +278,54 @@ class TestMasterServer:
                     mirror.socket.worker = original_worker_attr
                 else:
                     delattr(mirror.socket, 'worker')
+
+    @pytest.mark.parametrize(
+        "worker_result",
+        [
+            {"status": "not_found"},
+            {"status": "unexpected"},
+            {},
+            None,
+        ],
+    )
+    def test_stop_sync_rejects_worker_failure(self, monkeypatch, tmp_path, worker_result):
+        """A Worker response other than stopped must be reported as a failure."""
+        import mirror.socket.worker
+
+        package = MagicMock()
+        package.is_syncing.return_value = True
+        monkeypatch.setattr(
+            mirror,
+            "packages",
+            {"pkg1": package},
+            raising=False,
+        )
+        monkeypatch.setattr(
+            mirror.socket.worker,
+            "stop_command",
+            MagicMock(return_value=worker_result),
+        )
+        server = MasterServer(tmp_path / "stop-failure.sock")
+
+        with pytest.raises(RuntimeError, match="Failed to stop package pkg1"):
+            server._handle_stop_sync("pkg1")
+
+    def test_stop_sync_propagates_worker_rpc_error(self, monkeypatch, tmp_path):
+        """Worker RPC errors must propagate to the stop caller."""
+        import mirror.socket.worker
+
+        package = MagicMock()
+        package.is_syncing.return_value = True
+        monkeypatch.setattr(mirror, "packages", {"pkg1": package}, raising=False)
+        monkeypatch.setattr(
+            mirror.socket.worker,
+            "stop_command",
+            MagicMock(side_effect=ConnectionError("worker unavailable")),
+        )
+        server = MasterServer(tmp_path / "stop-rpc-error.sock")
+
+        with pytest.raises(ConnectionError, match="worker unavailable"):
+            server._handle_stop_sync("pkg1")
 
     def test_master_get_package_omits_settings(self):
         """get_package returns status fields without sync credentials."""

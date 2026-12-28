@@ -164,7 +164,13 @@ class MasterServer(BaseServer):
         if not package.is_syncing():
             raise RuntimeError(f"Package {package_id} is not syncing")
 
-        mirror.socket.worker.stop_command(job_id=package_id)
+        result = mirror.socket.worker.stop_command(job_id=package_id)
+        status = result.get("status") if isinstance(result, dict) else None
+        if status != "stopped":
+            raise RuntimeError(
+                f"Failed to stop package {package_id}: "
+                f"worker returned status {status!r}"
+            )
         return {"package_id": package_id, "status": "stopped"}
 
     @expose("get_package")

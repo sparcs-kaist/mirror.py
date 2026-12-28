@@ -444,9 +444,14 @@ def _apply_reload() -> dict:
         if (pkg := mirror.packages.get(pkgid)) is not None and pkg.is_syncing():
             removed_with_inflight.add(pkgid)
             try:
-                mirror.socket.worker.stop_command(job_id=pkgid)
-                killed_inflight.append(pkgid)
+                result = mirror.socket.worker.stop_command(job_id=pkgid)
+                status = result.get("status") if isinstance(result, dict) else None
+                if status == "stopped":
+                    killed_inflight.append(pkgid)
+                else:
+                    warnings.append(f"package {pkgid}: worker did not confirm stop (status={status!r})")
             except Exception as exc:
+                warnings.append(f"package {pkgid}: stop request failed: {exc}")
                 mirror.log.error(f"_perform_reload: stop_command({pkgid}) failed: {exc}")
 
     # Step h: Active-poll wait — up to 10 seconds, every 100ms.

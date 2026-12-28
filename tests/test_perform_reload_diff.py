@@ -352,6 +352,7 @@ def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
         p = mirror.packages.get(job_id)
         if p is not None:
             p.set_status("ACTIVE")
+        return {"status": "stopped"}
 
     def _fake_get_progress(job_id: str):
         pass
@@ -385,6 +386,7 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     def _fake_stop_command(job_id: str):
         stop_calls.append(job_id)
         # Intentionally do NOT clear status to simulate stuck job.
+        return {"status": "stopped"}
 
     def _fake_get_progress(job_id: str):
         pass  # Never changes package status.
@@ -450,3 +452,18 @@ def test_equivalent_duration_and_omitted_defaults_are_unchanged(reload_env: dict
     del package["settings"]["options"]
     _write_config(reload_env, {"pkg-one": package})
     assert mirror.config.reload()["modified"] == []
+
+
+def test_reload_does_not_claim_already_finished_job_was_stopped(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = mirror.packages.get("pkg-one")
+    package.status = "SYNC"
+
+    def finish_during_stop(job_id: str) -> dict:
+        package.status = "ACTIVE"
+        return {"status": "not_found"}
+
+    monkeypatch.setattr("mirror.socket.worker.stop_command", finish_during_stop)
+    _write_config(reload_env, {})
+    result = mirror.config.reload()
+    assert result["killed_inflight"] == []
+    assert "not_found" in " ".join(result["warnings"])
