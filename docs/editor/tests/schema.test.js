@@ -67,3 +67,15 @@ test('package IDs cannot overwrite web status fields', () => {
     assert.ok(validateConfig(config).some((issue) => issue.path.join('.') === 'packages.' + id && issue.severity === 'error'));
   }
 });
+
+test('rsync-based methods require both paths before export', () => {
+  for (const method of ['rsync', 'ubuntu', 'jigdo']) {
+    const config = createDefaultConfig();
+    config.packages.sample = createPackage('sample', method);
+    config.packages.sample.settings.dst = '   ';
+    const errors = validateConfig(config).filter((issue) => issue.severity === 'error');
+    for (const key of ['src', 'dst']) {
+      assert.ok(errors.some((issue) => issue.path.join('.') === 'packages.sample.settings.' + key));
+    }
+  }
+});

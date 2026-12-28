@@ -435,6 +435,7 @@ def build_template_rsync_command(
     Returns:
         argv(list[str]): rsync argument list suitable for subprocess.
     """
+    src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -485,6 +486,7 @@ def build_final_rsync_command(
     Returns:
         argv(list[str]): rsync argument list suitable for subprocess.
     """
+    src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -779,7 +781,14 @@ def run_standalone(
     from prompt_toolkit.shortcuts import print_formatted_text
     from prompt_toolkit.formatted_text import FormattedText
 
-    dst = Path(dst).absolute()
+    try:
+        src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
+    except ValueError as exc:
+        print_formatted_text(
+            FormattedText([("class:error", f"[ERROR] Invalid jigdo settings: {exc}")])
+        )
+        sys.exit(1)
+    dst = dst.absolute()
 
     eff_host = (
         hostname
@@ -959,8 +968,9 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
     pkg_logger.info(f"Starting sync.jigdo for {package.name}")
 
     try:
-        src = package.settings.src
-        dst = Path(package.settings.dst)
+        src, dst = mirror.sync.validate_sync_paths(
+            "jigdo", package.settings.src, package.settings.dst
+        )
         opts = package.settings.options
 
         # Required options — KeyError if missing

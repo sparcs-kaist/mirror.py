@@ -193,6 +193,10 @@ plug-in, and executes delegated subprocesses in the current process. It returns
 zero on success and the subprocess return code, or `1`, on failure. Standalone
 runs do not write daemon `stat.json` or web status data.
 
+For `rsync`, `ubuntu`, and `jigdo`, supply both `--src` and `--dst`.
+These methods can delete files in the destination that are absent from the
+source. Missing or blank paths are rejected before synchronization.
+
 Built-in values of `SYNCTYPE` are `rsync`, `ftpsync`, `lftp`, `bandersnatch`,
 `local`, `ubuntu`, `jigdo`, `debmirror`, and `apt-mirror2`. The standalone
 command currently validates against the built-in registry before loading

@@ -13,6 +13,19 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.shortcuts import print_formatted_text
 
 
+_PATH_REQUIRED_SYNC_TYPES = {"rsync", "ubuntu", "jigdo"}
+
+
+def _validate_required_sync_paths(synctype: str, src: Optional[str], dst: Optional[str]) -> None:
+    """Reject missing source or destination paths for destructive sync methods."""
+    if synctype not in _PATH_REQUIRED_SYNC_TYPES:
+        return
+    if not isinstance(src, str) or not src.strip():
+        raise click.UsageError(f"{synctype} requires a non-empty --src")
+    if not isinstance(dst, str) or not dst.strip():
+        raise click.UsageError(f"{synctype} requires a non-empty --dst")
+
+
 def _coerce_scalar(value: str):
     """Coerce a string value to bool, int, or str.
 
@@ -218,6 +231,8 @@ def standalone(
             err=True,
         )
         sys.exit(2)
+
+    _validate_required_sync_paths(synctype, src, dst)
 
     # 2. Build or load config.
     if config is not None:

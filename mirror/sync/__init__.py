@@ -32,6 +32,27 @@ _standalone_mode: bool = False
 _standalone_result: dict[str, tuple[bool, Optional[int]]] = {}
 
 
+def validate_sync_paths(method: str, src: str, dst: str | Path) -> tuple[str, Path]:
+    """Validate required source and destination paths for a sync command.
+
+    Args:
+        method(str): Sync method name used in validation errors.
+        src(str): Source URL or filesystem path.
+        dst(str | Path): Destination filesystem path.
+
+    Returns:
+        paths(tuple[str, Path]): Validated source and destination.
+
+    Raises:
+        ValueError: If either path is empty or whitespace-only.
+    """
+    if not isinstance(src, str) or not src.strip():
+        raise ValueError(f"{method} src is required")
+    if isinstance(dst, str) and not dst.strip():
+        raise ValueError(f"{method} dst is required")
+    return src, Path(dst)
+
+
 def set_standalone_mode(enabled: bool) -> None:
     """Enable or disable standalone execution mode.
 

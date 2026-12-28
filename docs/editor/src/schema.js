@@ -709,6 +709,14 @@ export function validateConfig(value) {
     if (method === "ftpsync" && typeof packageValue.settings?.src === "string" && !packageValue.settings.src.startsWith("rsync://") && !options?.path) {
       issues.push({ path: [...packagePath, "settings", "options", "path"], message: "path is required when ftpsync src is a bare hostname.", severity: "error" });
     }
+    if (["rsync", "ubuntu", "jigdo"].includes(method)) {
+      for (const field of ["src", "dst"]) {
+        const path = packageValue.settings?.[field];
+        if (typeof path === "string" && !path.trim()) {
+          issues.push({ path: [...packagePath, "settings", field], message: "A non-empty path is required.", severity: "error" });
+        }
+      }
+    }
     if (method === "local" && packageValue.settings?.dst === "") {
       issues.push({ path: [...packagePath, "settings", "dst"], message: "Destination is required.", severity: "error" });
     }

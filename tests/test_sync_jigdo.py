@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -856,6 +857,25 @@ def test_run_standalone_creates_missing_dst(tmp_path):
     assert new_dst.is_dir()
 
 
+@pytest.mark.parametrize(("src", "dst"), [("", Path("/tmp/dst")), ("source", "")])
+def test_run_standalone_rejects_blank_paths_before_rsync(src, dst):
+    """Invalid paths must exit before either destructive rsync phase starts."""
+    calls = []
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_standalone(
+            src,
+            dst,
+            jigdo_file="jigdo-file",
+            debian_mirror="file:/mirror",
+            trace=False,
+            runner=lambda argv, **kwargs: calls.append(argv) or FakeResult(0),
+        )
+
+    assert exc_info.value.code == 1
+    assert calls == []
+
+
 def test_run_standalone_rejects_invalid_ere_before_rsync(tmp_path):
     calls = []
 
@@ -1048,6 +1068,31 @@ def test_execute_missing_required_option(monkeypatch):
     assert len(worker_calls) == 0
     assert len(sync_done_calls) == 1
     assert sync_done_calls[0] == ("jigdo", False, None)
+
+
+@pytest.mark.parametrize(("src", "dst"), [("", "/srv/mirror/jigdo"), ("source", "")])
+def test_execute_rejects_blank_paths_before_worker(monkeypatch, src, dst):
+    """Daemon execution must fail before delegating a destructive command."""
+    worker = MagicMock()
+    done = MagicMock()
+    monkeypatch.setattr("mirror.socket.worker.execute_command", worker)
+    monkeypatch.setattr("mirror.sync.on_sync_done", done)
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        SimpleNamespace(hostname="h", uid=1000, gid=1000),
+        raising=False,
+    )
+    package = _make_package(
+        src=src,
+        dst=dst,
+        options={"jigdo_file": "jigdo-file", "debian_mirror": "file:/mirror"},
+    )
+
+    execute(package, logging.getLogger("blank-jigdo"))
+
+    worker.assert_not_called()
+    done.assert_called_once_with("jigdo", success=False, returncode=None)
 
 
 # ---------------------------------------------------------------------------

@@ -202,6 +202,18 @@ def test_run_standalone_creates_missing_dst(tmp_path, monkeypatch):
     assert new_dst.is_dir()
 
 
+@pytest.mark.parametrize(("src", "dst"), [("", Path("/tmp/dst")), ("source", "")])
+def test_run_standalone_rejects_blank_paths_before_rsync(src, dst, monkeypatch):
+    """Invalid paths must exit before either destructive rsync stage starts."""
+    calls = _install_fake_subprocess_run(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_standalone(src=src, dst=dst, trace=False)
+
+    assert exc_info.value.code == 1
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------
 # 13. execute — worker called with /bin/dash oneliner
 # ---------------------------------------------------------------------------
@@ -243,6 +255,26 @@ def test_execute_delegates_to_worker_execute_cli(monkeypatch):
     assert "/bin/dash" not in argv
     assert "-c" not in argv  # no `sh -c` style invocation
     assert not any("$(hostname -f)" in str(t) for t in argv)
+
+
+@pytest.mark.parametrize(("src", "dst"), [("", "/srv/mirror/ubuntu"), ("source", "")])
+def test_execute_rejects_blank_paths_before_worker(monkeypatch, src, dst):
+    """Daemon execution must fail before delegating a destructive command."""
+    worker = MagicMock()
+    done = MagicMock()
+    monkeypatch.setattr("mirror.socket.worker.execute_command", worker)
+    monkeypatch.setattr("mirror.sync.on_sync_done", done)
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        SimpleNamespace(hostname="", uid=1000, gid=1000),
+        raising=False,
+    )
+
+    execute(_make_package(src=src, dst=dst), logging.getLogger("blank-ubuntu"))
+
+    worker.assert_not_called()
+    done.assert_called_once_with("ubuntu", success=False, returncode=None)
 
 
 # ---------------------------------------------------------------------------

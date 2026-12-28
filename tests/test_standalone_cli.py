@@ -251,6 +251,43 @@ class TestStandaloneCliHelp:
         result = runner.invoke(main, ["standalone", "nonexistent_type"])
         assert result.exit_code == 2
 
+    @pytest.mark.parametrize("synctype", ["rsync", "ubuntu", "jigdo"])
+    @pytest.mark.parametrize(
+        ("arguments", "missing_option"),
+        [
+            (("--dst", "/tmp/mirror-dst"), "--src"),
+            (("--src", "rsync://example.invalid/archive"), "--dst"),
+        ],
+    )
+    def test_destructive_sync_requires_source_and_destination(
+        self, synctype, arguments, missing_option
+    ):
+        """Destructive standalone syncs must reject missing paths before dispatch."""
+        runner = CliRunner()
+        result = runner.invoke(main, ["standalone", synctype, *arguments])
+
+        assert result.exit_code == 2
+        assert missing_option in result.output
+
+    @pytest.mark.parametrize("synctype", ["rsync", "ubuntu", "jigdo"])
+    @pytest.mark.parametrize("option", ["--src", "--dst"])
+    def test_destructive_sync_rejects_blank_paths(self, synctype, option):
+        """Whitespace-only paths must not be normalized into filesystem roots."""
+        arguments = [
+            "standalone",
+            synctype,
+            "--src",
+            "rsync://example.invalid/archive",
+            "--dst",
+            "/tmp/mirror-dst",
+        ]
+        arguments[arguments.index(option) + 1] = "   "
+
+        result = CliRunner().invoke(main, arguments)
+
+        assert result.exit_code == 2
+        assert option in result.output
+
     def test_known_synctype_dispatches(self, monkeypatch, tmp_path):
         """A known synctype dispatches to the plugin's execute() callable."""
         import mirror

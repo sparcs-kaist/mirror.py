@@ -77,6 +77,7 @@ def build_ubuntu_commands(
     Returns:
         commands(tuple[list[str], list[str]]): (stage1_argv, stage2_argv).
     """
+    src, dst = mirror.sync.validate_sync_paths("ubuntu", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -153,7 +154,11 @@ def run_standalone(
     from prompt_toolkit.shortcuts import print_formatted_text
     from prompt_toolkit.formatted_text import FormattedText
 
-    dst = Path(dst)
+    try:
+        src, dst = mirror.sync.validate_sync_paths("ubuntu", src, dst)
+    except ValueError as exc:
+        print_formatted_text(FormattedText([("class:error", f"[ERROR] Invalid Ubuntu settings: {exc}")]))
+        sys.exit(1)
 
     if not dst.exists():
         print_formatted_text(FormattedText([("class:warning", f"[WARN] Destination {dst} does not exist; creating it.")]))
@@ -214,8 +219,9 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
     pkg_logger.info(f"Starting sync.ubuntu for {package.name}")
 
     try:
-        src = package.settings.src
-        dst = Path(package.settings.dst)
+        src, dst = mirror.sync.validate_sync_paths(
+            "ubuntu", package.settings.src, package.settings.dst
+        )
         opts = package.settings.options
 
         trace = bool(opts.get("trace", True))

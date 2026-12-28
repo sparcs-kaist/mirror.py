@@ -68,6 +68,28 @@ def test_cli_ubuntu_requires_dst():
     assert "--dst" in result.output
 
 
+@pytest.mark.parametrize("subcommand", ["ubuntu", "jigdo"])
+@pytest.mark.parametrize("option", ["--src", "--dst"])
+def test_cli_destructive_sync_rejects_blank_paths(subcommand, option):
+    """Worker-side destructive commands must reject blank path values."""
+    arguments = [
+        "worker-execute",
+        subcommand,
+        "--src",
+        "rsync://example.invalid/archive",
+        "--dst",
+        "/tmp/mirror-dst",
+    ]
+    if subcommand == "jigdo":
+        arguments.extend(["--jigdo-file", "jigdo-file", "--debian-mirror", "file:/debian"])
+    arguments[arguments.index(option) + 1] = "   "
+
+    result = CliRunner().invoke(main, arguments)
+
+    assert result.exit_code == 2
+    assert option in result.output
+
+
 def test_cli_ubuntu_dispatches_to_run_standalone(monkeypatch):
     """CLI must call run_standalone with exactly the provided arguments."""
     captured: dict = {}

@@ -117,6 +117,32 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         self.assertEqual(call_kwargs.get("uid"), mirror.conf.uid)
         self.assertEqual(call_kwargs.get("gid"), mirror.conf.gid)
 
+    @patch("mirror.sync.on_sync_done")
+    @patch("mirror.socket.worker.execute_command")
+    def test_rsync_rejects_blank_paths_before_worker(self, mock_execute_command, on_done):
+        """Blank rsync paths must fail before command delegation."""
+        import mirror.sync.rsync as rsync_module
+
+        for field in ("src", "dst"):
+            original = getattr(self.rsync_pkg.settings, field)
+            setattr(self.rsync_pkg.settings, field, "")
+            rsync_module.execute(self.rsync_pkg, MagicMock(handlers=[]))
+            setattr(self.rsync_pkg.settings, field, original)
+
+        mock_execute_command.assert_not_called()
+        self.assertEqual(on_done.call_count, 2)
+        on_done.assert_called_with("test-rsync", success=False, returncode=None)
+
+    def test_rsync_builder_rejects_blank_paths(self):
+        """The command builder must never emit root or current-directory paths."""
+        import mirror.sync.rsync as rsync_module
+
+        for src, dst in (("", Path("/tmp/dst")), ("source", "")):
+            with self.assertRaises(ValueError):
+                rsync_module.rsync(
+                    MagicMock(), "test-rsync", src, dst, "", ""
+                )
+
     @patch('mirror.socket.worker.execute_command')
     @patch('mirror.sync.ftpsync.setup_ftpsync')
     def test_ftpsync_uses_log_helper_when_file_handler_exists(self, mock_setup_ftpsync, mock_execute_command):

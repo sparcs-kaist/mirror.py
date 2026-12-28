@@ -69,8 +69,9 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
 
     try:
         # 1. Get settings
-        src = package.settings.src
-        dst = Path(package.settings.dst)
+        src, dst = mirror.sync.validate_sync_paths(
+            "rsync", package.settings.src, package.settings.dst
+        )
         ffts_val = package.settings.options.get("ffts", False)
 
         user = str(package.settings.options.get("user", ""))
@@ -151,6 +152,7 @@ def rsync(
     Returns:
         result(tuple[list[str], dict[str, str]]): Command argument list and environment dict.
     """
+    src, dst = mirror.sync.validate_sync_paths("rsync", src, dst)
     option_exclude = _validate_flag_option(option_exclude, "option_exclude")
     option_include = _validate_flag_option(option_include, "option_include", whitelist=_SAFE_RSYNC_FLAGS)
     excludes = _validate_excludes(excludes if excludes is not None else [])
