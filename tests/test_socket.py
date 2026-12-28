@@ -372,6 +372,17 @@ class TestMasterServer:
             assert "get-package-secret" not in json.dumps(response)
 
 
+@pytest.fixture
+def isolated_jobs(monkeypatch):
+    """Stop subprocesses even if a socket assertion fails before the stop RPC."""
+    from mirror.worker import process
+
+    monkeypatch.setattr(process, "_jobs", {})
+    yield
+    for job in process.get_all():
+        job.stop()
+
+
 class TestWorkerServer:
     """Test Worker server"""
 
@@ -408,7 +419,7 @@ class TestWorkerServer:
             finally:
                 server.stop()
 
-    def test_worker_stop_sync(self):
+    def test_worker_stop_sync(self, isolated_jobs):
         """Test stop_command (by job_id)"""
         with tempfile.TemporaryDirectory() as tmpdir:
             socket_path = Path(tmpdir) / "worker.sock"
@@ -435,7 +446,7 @@ class TestWorkerServer:
             finally:
                 server.stop()
 
-    def test_worker_get_progress(self):
+    def test_worker_get_progress(self, isolated_jobs):
         """Test get_progress command"""
         with tempfile.TemporaryDirectory() as tmpdir:
             socket_path = Path(tmpdir) / "worker.sock"
@@ -463,8 +474,7 @@ class TestWorkerServer:
                     # Aggregate progress (no-arg): returns {"syncing", "jobs"}
                     result = client.get_progress()
                     assert result["syncing"] == True
-                    assert "jobs" in result
-                    assert isinstance(result["jobs"], dict)
+                    assert result["jobs"]["test-job-progress"]["running"] is True
             finally:
                 server.stop()
 
@@ -472,7 +482,7 @@ class TestWorkerServer:
 class TestMasterWorkerCommunication:
     """Test Master-Worker communication"""
 
-    def test_master_to_worker(self):
+    def test_master_to_worker(self, isolated_jobs):
         """Test Master sending commands to Worker"""
         with tempfile.TemporaryDirectory() as tmpdir:
             master_path = Path(tmpdir) / "master.sock"

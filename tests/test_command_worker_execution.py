@@ -1,8 +1,10 @@
-import pytest
 import multiprocessing
-import time
 import os
 import signal
+import time
+
+import pytest
+
 from mirror.command.worker import worker
 from mirror.socket.worker import WorkerClient
 
@@ -12,7 +14,7 @@ def worker_process(tmp_path):
     socket_path = tmp_path / "worker.sock"
     config_path = tmp_path / "config.json"
     config_path.write_text("{}")
-    process = multiprocessing.Process(
+    process = multiprocessing.get_context("spawn").Process(
         target=worker, args=(str(config_path),), kwargs={"socket_path": str(socket_path)}
     )
     process.start()

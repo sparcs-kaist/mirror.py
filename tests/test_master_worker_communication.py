@@ -1,99 +1,53 @@
-
-import unittest
-from unittest.mock import MagicMock, patch
 import os
-import time
 import threading
-from pathlib import Path
+from unittest.mock import patch
 
-# Set PYTHONPATH
-import sys
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+import pytest
 
 from mirror.socket.worker import WorkerServer, WorkerClient
 
-class TestMasterWorkerCommunication(unittest.TestCase):
-    def setUp(self):
-        self.socket_path = Path("/tmp/test_worker_comm.sock")
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-        
-        # Initialize worker server
-        self.server = WorkerServer(socket_path=self.socket_path)
-        self.server.set_version("1.0.0-test")
-        
-        # Run server in a separate thread
-        self.server_thread = threading.Thread(target=self.server.start, daemon=True)
-        self.server_running = True
-        
-        # Mock process creation
-        self.mock_job = MagicMock()
-        self.mock_job.pid = 1234
-        
-        # Create a pipe for a valid FD
-        self.r_pipe, self.w_pipe = os.pipe()
-        self.mock_job.get_pipe.side_effect = lambda s: self.w_pipe if s == 'stdout' else None
-        
-    def tearDown(self):
-        self.server.stop()
-        os.close(self.r_pipe)
-        try:
-            os.close(self.w_pipe)
-        except OSError:
-            pass # Already closed
-        if self.socket_path.exists():
-            self.socket_path.unlink()
 
-    @patch('mirror.worker.process.create')
-    @patch('os.close') # Prevent closing fake FD
-    def test_command_reaches_worker(self, mock_close, mock_create):
-        # 1. Start worker server
-        self.server.start()
-        time.sleep(0.2) # Wait for socket preparation
-        
-        # 2. Setup mocking: Make WorkerServer return mock_job when receiving start_sync
-        mock_create.return_value = self.mock_job
-        
-        # 3. Master side sends command (using WorkerClient)
-        client = WorkerClient(socket_path=self.socket_path)
+@pytest.fixture
+def connected_worker(tmp_path):
+    socket_path = tmp_path / "worker.sock"
+    server = WorkerServer(socket_path)
+    server.set_version("1.0.0-test")
+    server.start()
+    try:
+        client = WorkerClient(socket_path)
         client.set_version("1.0.0-test")
-        
-        test_job_id = "test-debian"
-        test_command = ["rsync", "-av", "/src", "/dst"]
-        test_env = {"DEBUG": "1"}
-        
         with client:
-            # Send command
-            response = client.execute_command(
-                job_id=test_job_id,
-                commandline=test_command,
-                env=test_env,
-                uid=os.getuid(),
-                gid=os.getgid(),
-                nice=10
-            )
+            yield server, client
+    finally:
+        server.stop()
 
-            # 4. Verify worker response
-            self.assertEqual(response["job_id"], test_job_id)
-            self.assertEqual(response["status"], "started")
-            self.assertEqual(response["job_pid"], 1234)
 
-            # 5. Verify worker server internal logic call (check if command arrived)
-            mock_create.assert_called_once_with(
-                job_id=test_job_id,
-                commandline=test_command,
-                env=test_env,
-                uid=os.getuid(),
-                gid=os.getgid(),
-                nice=10,
-                log_path=None,
-                log_helper_command=None,
-            )
-            
-            print(f"\n[SUCCESS] Command '{test_job_id}' reached worker successfully.")
+def test_command_reaches_worker(connected_worker):
+    _, client = connected_worker
+    command = ["rsync", "-av", "/src", "/dst"]
+    with patch("mirror.worker.process.create") as create:
+        create.return_value.pid = 1234
+        response = client.execute_command(
+            job_id="test-debian", commandline=command, env={"DEBUG": "1"},
+            uid=os.getuid(), gid=os.getgid(), nice=10,
+        )
+        assert response["job_id"] == "test-debian"
+        assert response["status"] == "started"
+        assert response["job_pid"] == 1234
+        create.assert_called_once_with(
+            job_id="test-debian", commandline=command, env={"DEBUG": "1"},
+            uid=os.getuid(), gid=os.getgid(), nice=10, log_path=None, log_helper_command=None,
+        )
 
-if __name__ == '__main__':
-    unittest.main()
+
+def test_completion_reaches_master_over_socket(connected_worker):
+    server, client = connected_worker
+    delivered = threading.Event()
+    with patch("mirror.sync.on_sync_done", side_effect=lambda *args: delivered.set()) as done:
+        assert client.ping() == {"message": "pong"}
+        server.send_finished_notification("test-debian", False, 7)
+        assert delivered.wait(2)
+        done.assert_called_once_with("test-debian", False, 7)
 
 
 def test_supervisor_reconnects_after_worker_restart(tmp_path):
