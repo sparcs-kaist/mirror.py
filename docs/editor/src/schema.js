@@ -604,27 +604,58 @@ function validLoggerFormat(value) {
   return matched && !value.slice(cursor).replaceAll("%%", "").includes("%");
 }
 
+const LOG_PATH_FIELDS = new Set([
+  "year", "month", "day", "hour", "minute", "second", "microsecond", "packageid",
+]);
+const LOG_PACKAGE_FIELDS = new Set(["package", "packageid"]);
+
+function hasValidLogFields(template, fields) {
+  // Split out escaped braces before checking named Python format fields.
+  const literal = template.replaceAll("{{", "").replaceAll("}}", "");
+  const rest = literal.replace(/\{(\w+)(?:![ars])?(?::[^{}]*)?\}/g,
+    (field, name) => fields.has(name) ? "" : field);
+  return !/[{}]/.test(rest);
+}
+
 function validateLoggerSettings(settings, issues) {
   const logger = settings?.logger;
   if (!isObject(logger)) return;
 
   for (const key of ["format", "packageformat"]) {
-    if (typeof logger[key] === "string" && !validLoggerFormat(logger[key])) {
+    const value = logger[key];
+    if (typeof value !== "string") continue;
+    if (!validLoggerFormat(value)
+        || (key === "packageformat" && !hasValidLogFields(value, LOG_PACKAGE_FIELDS))) {
       issues.push({
         path: ["settings", "logger", key],
-        message: "Use a valid Python logging '%' format.",
+        message: "Use a valid Python logging format and supported placeholders.",
         severity: "error",
+      });
+    } else if (value.includes("%(taskName)")) {
+      issues.push({
+        path: ["settings", "logger", key],
+        message: "The taskName field requires Python 3.12 or later.",
+        severity: "warning",
       });
     }
   }
 
   for (const key of ["fileformat", "packagefileformat"]) {
-    if (isObject(logger[key]) && logger[key].filename === "") {
-      issues.push({
-        path: ["settings", "logger", key, "filename"],
-        message: "Log filename must not be empty.",
-        severity: "error",
-      });
+    const file = logger[key];
+    if (!isObject(file)) continue;
+    for (const field of ["base", "folder", "filename"]) {
+      const value = file[field];
+      if (typeof value !== "string") continue;
+      const emptyName = field === "filename" && key === "fileformat"
+        && /^(?:\{packageid\})+$/.test(value);
+      if ((field !== "folder" && value === "") || emptyName
+          || (field !== "base" && !hasValidLogFields(value, LOG_PATH_FIELDS))) {
+        issues.push({
+          path: ["settings", "logger", key, field],
+          message: "Use a valid log path with supported time or packageid placeholders.",
+          severity: "error",
+        });
+      }
     }
   }
 }

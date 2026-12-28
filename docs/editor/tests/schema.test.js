@@ -60,6 +60,11 @@ test('runtime-invalid logger levels, formats, and filenames are rejected', () =>
     [['packageformat'], 'plain text'],
     [['fileformat', 'filename'], ''],
     [['packagefileformat', 'filename'], ''],
+    [['packageformat'], '{unknown} %(message)s'],
+    [['fileformat', 'base'], ''],
+    [['fileformat', 'filename'], '{packageid}'],
+    [['fileformat', 'folder'], '{unknown}'],
+    [['packagefileformat', 'filename'], '{package}.log'],
   ];
 
   for (const [path, value] of cases) {
@@ -83,6 +88,15 @@ test('Python-valid logger aliases and formats remain accepted', () => {
   config.settings.logger.packageformat = '{{literal}} [{package!r:>10}] %(levelname)-8s %(message)r';
 
   assert.deepEqual(validateConfig(config), []);
+});
+
+test('taskName log field warns about older Python runtimes', () => {
+  const config = createDefaultConfig();
+  config.settings.logger.format = '%(taskName)s %(message)s';
+  const issues = validateConfig(config);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].severity, 'warning');
+  assert.match(issues[0].message, /Python 3.12/);
 });
 
 test('runtime state output paths must be distinct', () => {

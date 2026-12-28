@@ -158,6 +158,11 @@ def test_default_config_matches_python_loader_and_is_valid(tmp_path, monkeypatch
         (("settings", "logger", "format"), "plain text"),
         (("settings", "logger", "packageformat"), "plain text"),
         (("settings", "logger", "fileformat", "filename"), ""),
+        (("settings", "logger", "fileformat", "base"), ""),
+        (("settings", "logger", "fileformat", "folder"), "{unknown}"),
+        (("settings", "logger", "fileformat", "filename"), "{packageid}"),
+        (("settings", "logger", "packagefileformat", "filename"), "{unknown}.log"),
+        (("settings", "logger", "packageformat"), "{unknown} %(message)s"),
     ],
 )
 def test_editor_and_runtime_reject_invalid_logger_settings(
