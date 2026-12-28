@@ -83,8 +83,6 @@ def test_daemon_signal_cleanup_runs_from_main_loop(daemon_master_server, daemon_
 
 def test_loop_calls_watchdog_for_syncing_package(daemon_master_server, daemon_dependencies):
     """The daemon loop must call _watchdog_check for a syncing package."""
-    import mirror.sync
-
     pkgid = "syncing_pkg"
 
     pkg = MagicMock()
@@ -94,12 +92,11 @@ def test_loop_calls_watchdog_for_syncing_package(daemon_master_server, daemon_de
 
     mirror.packages = {pkgid: pkg}
 
-    watchdog_calls = []
-
     # Python 3.10 resolves string patch targets through mirror.command.daemon,
     # where the package attribute shadows the submodule with the daemon function.
     daemon_module = sys.modules["mirror.command.daemon"]
-    with patch.object(daemon_module, "_watchdog_check", side_effect=watchdog_calls.append), \
+    with patch("mirror.socket.worker.get_progress", return_value={"syncing": True}), \
+         patch.object(daemon_module, "_watchdog_check") as watchdog_check, \
          patch("time.sleep", side_effect=KeyboardInterrupt), \
          patch("sys.exit"):
         try:
@@ -107,6 +104,4 @@ def test_loop_calls_watchdog_for_syncing_package(daemon_master_server, daemon_de
         except KeyboardInterrupt:
             pass
 
-    assert any(c is pkg for c in watchdog_calls), (
-        f"_watchdog_check was not called with the syncing package; calls={watchdog_calls}"
-    )
+    watchdog_check.assert_called_once_with(pkg, {"syncing": True})

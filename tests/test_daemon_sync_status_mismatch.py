@@ -105,6 +105,7 @@ def test_first_branch_grace_skips_transient_mismatch(
     mirror.packages = {pkgid: pkg}
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None):
         _run_daemon_n_iterations(1, [])
 
@@ -148,6 +149,7 @@ def test_first_branch_error_after_persistent_mismatch(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.time", side_effect=fake_time), \
          patch("time.sleep", side_effect=fake_sleep), \
@@ -208,6 +210,7 @@ def test_first_branch_skip_when_status_flipped_under_lock(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.time", side_effect=fake_time), \
          patch("time.sleep", side_effect=fake_sleep), \
@@ -218,6 +221,44 @@ def test_first_branch_skip_when_status_flipped_under_lock(
             pass
 
     _mismatch_first_seen.clear()
+    pkg.set_status.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "progress_result",
+    [
+        ConnectionError("worker unavailable"),
+        {"status": "unexpected"},
+    ],
+)
+def test_syncing_package_preserves_state_when_worker_state_is_unknown(
+    daemon_master_server,
+    daemon_dependencies,
+    progress_result,
+):
+    """RPC failures and malformed replies must not be treated as job absence."""
+    _mismatch_first_seen.clear()
+    pkgid = "mismatch-worker-unknown"
+    stale_timestamp_ms = (time.time() - (SETUP_GRACE_SECONDS + 10)) * 1000
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=stale_timestamp_ms)
+    mirror.packages = {pkgid: pkg}
+    _mismatch_first_seen[pkgid] = time.time() - MISMATCH_GRACE_SECONDS - 1
+
+    if isinstance(progress_result, Exception):
+        get_progress = MagicMock(side_effect=progress_result)
+    else:
+        get_progress = MagicMock(return_value=progress_result)
+
+    with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", get_progress), \
+         patch("time.sleep", side_effect=KeyboardInterrupt), \
+         patch("sys.exit"):
+        try:
+            daemon("config.json")
+        except KeyboardInterrupt:
+            pass
+
+    assert pkgid not in _mismatch_first_seen
     pkg.set_status.assert_not_called()
 
 
@@ -236,6 +277,7 @@ def test_elif_branch_grace_skips_transient(
     mirror.packages = {pkgid: pkg}
 
     with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": True}), \
          patch("mirror.logger.get", return_value=None):
         _run_daemon_n_iterations(1, [])
 
@@ -277,6 +319,7 @@ def test_elif_branch_sets_sync_after_persistence(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=True), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": True}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.time", side_effect=fake_time), \
          patch("time.sleep", side_effect=fake_sleep), \

@@ -49,7 +49,31 @@ def _cleanup_daemon(socket_server, pid_file: Path, sock_path_file: Path) -> None
         sock_path_file.unlink()
 
 
-def _watchdog_check(package: mirror.structure.Package) -> None:
+def _get_worker_progress(pkgid: str) -> tuple[bool | None, dict | None]:
+    """Return the worker job state without conflating RPC failure with absence.
+
+    Returns:
+        result(tuple): ``(True, progress)`` when the job is running,
+            ``(False, progress)`` when it is explicitly absent, and
+            ``(None, None)`` when the worker response is unavailable or invalid.
+    """
+    try:
+        progress = mirror.socket.worker.get_progress(pkgid)
+    except Exception as exc:
+        mirror.log.debug(f"get_progress failed for {pkgid}: {exc}")
+        return None, None
+
+    if not isinstance(progress, dict) or not isinstance(progress.get("syncing"), bool):
+        mirror.log.warning(f"Invalid get_progress response for {pkgid}: {progress!r}")
+        return None, None
+
+    return progress["syncing"], progress
+
+
+def _watchdog_check(
+    package: mirror.structure.Package,
+    progress: dict | None = None,
+) -> None:
     """Probe the worker for uptime and kill the sync if max_runtime exceeded.
 
     Reads the global cap from `mirror.conf.max_runtime_seconds`. The cap is
@@ -62,11 +86,12 @@ def _watchdog_check(package: mirror.structure.Package) -> None:
     if max_runtime_seconds <= 0:
         return
 
-    try:
-        progress = mirror.socket.worker.get_progress(package.pkgid)
-    except Exception as exc:
-        mirror.log.debug(f"watchdog: get_progress failed for {package.pkgid}: {exc}")
-        return
+    if progress is None:
+        try:
+            progress = mirror.socket.worker.get_progress(package.pkgid)
+        except Exception as exc:
+            mirror.log.debug(f"watchdog: get_progress failed for {package.pkgid}: {exc}")
+            return
 
     if not progress.get("syncing"):
         return
@@ -212,9 +237,13 @@ def daemon(config: str) -> None:
                         continue
 
                     if package.is_syncing():
-                        if mirror.socket.worker.is_worker_running(package.pkgid):
+                        worker_syncing, progress = _get_worker_progress(package.pkgid)
+                        if worker_syncing is None:
                             _clear_mismatch(package.pkgid)
-                            _watchdog_check(package)
+                            continue
+                        if worker_syncing:
+                            _clear_mismatch(package.pkgid)
+                            _watchdog_check(package, progress)
                             continue
                         # Worker has no job for this package. Either we're still in setup
                         # (sync.start ran but execute_command hasn't been called yet) or the
@@ -252,7 +281,12 @@ def daemon(config: str) -> None:
                             package.set_status("ERROR")
                         _clear_mismatch(package.pkgid)
                         continue
-                    elif mirror.socket.worker.is_worker_running(package.pkgid):
+
+                    worker_syncing, _ = _get_worker_progress(package.pkgid)
+                    if worker_syncing is None:
+                        _clear_mismatch(package.pkgid)
+                        continue
+                    if worker_syncing:
                         now = time.time()
                         first_seen = _note_mismatch(package.pkgid, now)
                         if now - first_seen < MISMATCH_GRACE_SECONDS:

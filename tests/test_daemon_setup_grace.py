@@ -59,6 +59,7 @@ def test_grace_period_prevents_error_transition_when_sync_is_recent(
     mirror.packages = {pkgid: pkg}
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.sleep", side_effect=KeyboardInterrupt), \
          patch("sys.exit"):
@@ -115,6 +116,7 @@ def test_grace_period_triggers_error_transition_when_sync_is_stale(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.sleep", side_effect=fake_sleep), \
          patch("time.time", side_effect=fake_time), \

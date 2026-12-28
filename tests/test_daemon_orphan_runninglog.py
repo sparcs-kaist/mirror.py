@@ -97,6 +97,7 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=fake_pkg_logger), \
          patch("mirror.logger.exists", return_value=False), \
          patch("mirror.logger.reattach_logger", mock_reattach), \

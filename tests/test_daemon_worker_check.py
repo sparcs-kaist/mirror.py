@@ -93,7 +93,8 @@ def test_daemon_reports_worker_state_and_cleans_up(
     assert not (mirror.RUN_PATH / "master.sock.path").exists()
 
 
-def test_daemon_loop_starts_due_package(daemon_runtime, monkeypatch):
+@pytest.mark.parametrize("available", [True, False])
+def test_daemon_loop_starts_due_package_only_after_worker_check(daemon_runtime, monkeypatch, available):
     package = MagicMock(
         pkgid="test-pkg",
         lastsync=0,
@@ -105,6 +106,8 @@ def test_daemon_loop_starts_due_package(daemon_runtime, monkeypatch):
     mirror.packages = {package.pkgid: package}
 
     worker_running = MagicMock(side_effect=lambda *args: not bool(args))
+    progress = MagicMock(return_value={"syncing": False}, side_effect=None if available else TimeoutError)
+    monkeypatch.setattr(mirror.socket.worker, "get_progress", progress)
     sync_start = MagicMock()
     monkeypatch.setattr(mirror.socket.worker, "is_worker_running", worker_running)
     monkeypatch.setattr(mirror.sync, "start", sync_start)
@@ -113,6 +116,11 @@ def test_daemon_loop_starts_due_package(daemon_runtime, monkeypatch):
         daemon_mod.daemon("dummy_config.json")
 
     assert exc_info.value.code == 0
+    progress.assert_called_once_with(package.pkgid)
+    if not available:
+        sync_start.assert_not_called()
+        package.set_status.assert_not_called()
+        return
     sync_start.assert_called_once_with(package)
     daemon_runtime.log.info.assert_any_call(
         "Package test-pkg requires sync (last_sync=0, syncrate=10, status=ACTIVE)"
