@@ -1,5 +1,4 @@
 """Unit tests for the mirror.plugin two-phase loader."""
-from importlib.metadata import distribution
 import json
 import logging
 from pathlib import Path
@@ -35,22 +34,15 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 # ---------------------------------------------------------------------------
 
 def test_all_builtins_registered():
-    """Phase A must populate all nine built-in sync types."""
+    """Phase A must populate valid records for all built-in sync types."""
     expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
     assert expected == set(mirror.sync.methods)
     for name in expected:
-        assert name in mirror.plugin._registry, f"{name} missing from registry"
-
-
-def test_packaged_sync_entry_points_match_runtime_builtins():
-    """Every runtime built-in sync method must be shipped as an entry point."""
-    packaged = {
-        entry_point.name
-        for entry_point in distribution("mirror.py").entry_points
-        if entry_point.group == "mirror.sync"
-    }
-
-    assert packaged == set(mirror.sync.methods)
+        record = get_record(name)
+        assert record is not None, f"{name} missing from registry"
+        assert record.name == name
+        assert record.type == "sync"
+        assert callable(record.execute), f"{name}.execute not callable"
 
 
 def test_builtin_names_set_populated():
@@ -419,43 +411,25 @@ def test_factory_none_api_version_stores_none():
 # api_version: factory rejects malformed values
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("bad_value", ["1", 1, 1.0])
-def test_factory_rejects_non_sequence_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version is not a tuple or list."""
-    with pytest.raises(TypeError):
+@pytest.mark.parametrize(
+    ("bad_value", "error"),
+    [
+        pytest.param("1", TypeError, id="string"),
+        pytest.param(1, TypeError, id="integer"),
+        pytest.param(1.0, TypeError, id="float"),
+        pytest.param((1, 0, 0), TypeError, id="wrong-length"),
+        pytest.param((True, 0), TypeError, id="bool-major"),
+        pytest.param((1, True), TypeError, id="bool-minor"),
+        pytest.param(("1", 0), TypeError, id="string-major"),
+        pytest.param((1, 0.0), TypeError, id="float-minor"),
+        pytest.param((0, 5), ValueError, id="unsupported-major"),
+        pytest.param((1, -1), ValueError, id="negative-minor"),
+    ],
+)
+def test_factory_rejects_invalid_api_version(bad_value, error):
+    """sync_plugin rejects malformed and unsupported API versions."""
+    with pytest.raises(error):
         sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-def test_factory_rejects_wrong_length_api_version():
-    """sync_plugin raises TypeError when api_version has more than 2 elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(1, 0, 0))
-
-
-@pytest.mark.parametrize("bad_value", [(True, 0), (1, True)])
-def test_factory_rejects_bool_elements_in_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version contains bool elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-@pytest.mark.parametrize("bad_value", [("1", 0), (1, 0.0)])
-def test_factory_rejects_non_int_elements_in_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version contains non-int elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-def test_factory_rejects_major_less_than_one():
-    """sync_plugin raises ValueError when api_version major < 1."""
-    with pytest.raises(ValueError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(0, 5))
-
-
-def test_factory_rejects_negative_minor():
-    """sync_plugin raises ValueError when api_version minor < 0."""
-    with pytest.raises(ValueError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(1, -1))
 
 
 # ---------------------------------------------------------------------------

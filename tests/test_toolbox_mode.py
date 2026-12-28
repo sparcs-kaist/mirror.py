@@ -28,16 +28,6 @@ def test_parse_file_mode_valid(value, expected):
         "garbage",
         "0o778",
         "10000",
-    ],
-)
-def test_parse_file_mode_rejects_invalid_strings(value):
-    with pytest.raises(ValueError):
-        parse_file_mode(value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
         0o770,
         504,
         True,
@@ -47,6 +37,6 @@ def test_parse_file_mode_rejects_invalid_strings(value):
         ["0770"],
     ],
 )
-def test_parse_file_mode_rejects_non_strings(value):
+def test_parse_file_mode_rejects_invalid_values(value):
     with pytest.raises(ValueError):
         parse_file_mode(value)
