@@ -680,6 +680,9 @@ export function validateConfig(value) {
     if (packageValue.id !== undefined && packageValue.id !== key) {
       issues.push({ path: [...packagePath, "id"], message: `Package ID must match its map key (${key}).`, severity: "error" });
     }
+    if (!key.trim()) {
+      issues.push({ path: packagePath, message: "Package ID cannot be empty.", severity: "error" });
+    }
     if (key.startsWith("_") || RESERVED_PACKAGE_IDS.has(key)) {
       issues.push({ path: packagePath, message: "Package ID collides with a reserved Packages attribute.", severity: "error" });
     }

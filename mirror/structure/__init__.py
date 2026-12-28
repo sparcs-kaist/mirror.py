@@ -254,6 +254,8 @@ class Packages(Options):
         Raises:
             ValueError: If the pkgid collides with a reserved attribute name.
         """
+        if not pkgid.strip():
+            raise ValueError("Invalid package id: expected a non-empty string")
         if pkgid in cls._reserved_attrs() or pkgid.startswith("_"):
             raise ValueError(
                 f"Invalid package id '{pkgid}': collides with a reserved attribute"

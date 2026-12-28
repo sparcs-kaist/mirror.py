@@ -51,3 +51,11 @@ test('an empty package map is valid but a missing one is not', () => {
   delete config.packages;
   assert.ok(validateConfig(config).some((issue) => issue.path[0] === 'packages' && issue.severity === 'error'));
 });
+
+test('blank package IDs cannot select every worker job', () => {
+  for (const id of ['', '  ']) {
+    const config = createDefaultConfig();
+    config.packages[id] = createPackage(id);
+    assert.ok(validateConfig(config).some((issue) => issue.message === 'Package ID cannot be empty.'));
+  }
+});

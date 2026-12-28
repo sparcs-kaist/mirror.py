@@ -37,3 +37,9 @@ def test_packages_class_definition_does_not_apply_dataclass_decorator():
     assert params == ["self", "pkgs"], (
         f"Packages.__init__ should be the explicit one taking pkgs; got {params}"
     )
+
+
+@pytest.mark.parametrize("pkgid", ["", "  "])
+def test_blank_package_id_rejected(pkgid: str) -> None:
+    with pytest.raises(ValueError, match="Invalid package id"):
+        Packages({pkgid: {"id": pkgid}})
