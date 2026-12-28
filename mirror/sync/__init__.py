@@ -243,7 +243,10 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
                     except Exception as exc:
                         mirror.log.error(f"start({pkgid}): close_logger failed: {exc}")
                 package.statusinfo.runninglog = None
-                package.set_status("ERROR")
+                if package.status == "ERROR":
+                    package.set_status("ERROR", new_attempt=True)
+                else:
+                    package.set_status("ERROR")
                 raise
             if clean:
                 _extra_args[pkgid] = clean

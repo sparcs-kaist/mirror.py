@@ -141,3 +141,24 @@ def test_on_sync_done_records_post_compression_path(tmp_path, monkeypatch):
     )
     assert pkg.statusinfo.lastsuccesslog != str(pre_path)
 
+
+
+def test_repeated_logger_failure_restarts_retry_delay(monkeypatch):
+    from mirror.command.daemon import should_auto_sync
+
+    package = _make_package()
+    post = MagicMock()
+    monkeypatch.setattr(mirror.event, "post_event", post)
+    monkeypatch.setattr(mirror.logger, "create_logger", MagicMock(side_effect=OSError("full")))
+    monkeypatch.setattr(mirror.logger, "get", lambda name: None)
+    for now in (100, 200):
+        monkeypatch.setattr(time, "time", lambda: now)
+        with pytest.raises(OSError, match="full"):
+            mirror.sync.start(package)
+        assert package.statusinfo.lasterrortime == now
+        assert package.timestamp == now * 1000
+
+    assert package.statusinfo.errorcount == 2
+    assert sum(call.args[0].endswith(".POST") for call in post.call_args_list) == 2
+    assert not should_auto_sync(package, 201, 60)
+    assert should_auto_sync(package, 261, 60)

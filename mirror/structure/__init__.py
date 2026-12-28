@@ -124,16 +124,15 @@ class Package:
     def __str__(self) -> str:
         return self.pkgid
 
-    def set_status(self, status: Literal["ACTIVE", "SYNC", "ERROR", "UNKNOWN"], logfile: Optional[Path] = None) -> None:
-        if status == self.status: return
+    def set_status(self, status: Literal["ACTIVE", "SYNC", "ERROR", "UNKNOWN"], logfile: Optional[Path] = None, *, new_attempt: bool = False) -> None:
+        if status == self.status and not (status == "ERROR" and new_attempt):
+            return
         status_list = ('ACTIVE', 'SYNC', 'ERROR', 'UNKNOWN')
         if status not in status_list:
             mirror.log.error(f"Invalid status: {status}")
             if mirror.debug: raise ValueError(f"Invalid status: {status}")
             return
 
-        if self.status == status: return
-        
         mirror.event.post_event(
             "MASTER.PACKAGE_STATUS_UPDATE.PRE",
             self,
