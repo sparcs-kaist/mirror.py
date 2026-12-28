@@ -247,7 +247,7 @@ def _serialize_current_plugin_settings() -> dict:
     return out
 
 
-def _validate_candidate_packages(sanitized_dict: dict) -> None:
+def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packages:
     """Build candidate Packages from sanitized config without mutating state.
 
     Replicates the stat-merge that _load_from_dict performs, but only
@@ -274,7 +274,7 @@ def _validate_candidate_packages(sanitized_dict: dict) -> None:
         existing = current_stat_packages.get(pkgid)
         simulated[pkgid] = _merge_package_config_with_stat(pkg_config, existing)
 
-    mirror.structure.Packages(simulated)
+    return mirror.structure.Packages(simulated)
 
 
 def _perform_reload() -> dict:
@@ -398,7 +398,7 @@ def _perform_reload() -> dict:
     # by simulating the stat-merge that _load_from_dict performs, but only
     # in-memory. This must happen BEFORE any state mutation.
     try:
-        _validate_candidate_packages(sanitized_dict)
+        candidates = _validate_candidate_packages(sanitized_dict)
     except Exception as exc:
         return {
             "status": "error",
@@ -419,26 +419,15 @@ def _perform_reload() -> dict:
     removed = list(old_pkg_ids - new_pkg_ids)
     retained = new_pkg_ids & old_pkg_ids
 
-    # Detect modified packages by comparing config sub-dicts.
-    _config_fields = {"name", "synctype", "syncrate", "settings", "link", "href", "disabled"}
-    modified: list[str] = []
-    for pkgid in retained:
-        new_pkg_cfg = new_config_dict["packages"].get(pkgid, {})
-        with _reload_state_lock:
+    # Compare parsed fields so equivalent durations and omitted defaults match.
+    fields = ("name", "synctype", "syncrate", "settings", "link", "href", "disabled")
+    modified = []
+    with _reload_state_lock:
+        for pkgid in retained:
             old_pkg = mirror.packages.get(pkgid)
-        if old_pkg is None:
-            continue
-        old_pkg_dict = old_pkg.to_dict()
-        for field in _config_fields:
-            new_val = new_pkg_cfg.get(field)
-            old_val = old_pkg_dict.get(field)
-            if field == "disabled":
-                # Missing key means enabled (False); normalize both sides.
-                new_val = bool(new_val)
-                old_val = bool(old_val)
-            if new_val != old_val:
+            candidate = candidates.get(pkgid)
+            if any(getattr(candidate, field) != getattr(old_pkg, field) for field in fields):
                 modified.append(pkgid)
-                break
 
     # Step g: Stop in-flight syncs for removed packages.
     killed_inflight: list[str] = []

@@ -443,3 +443,10 @@ def test_load_and_reload_apply_stat_extensions(reload_env: dict, monkeypatch: py
         assert saved["count"] == 1
         info = saved["packages"]["pkg-one"]["status"]["statusinfo"]
         assert info["plugins"]["sample"] == {"source": src}
+
+
+def test_equivalent_duration_and_omitted_defaults_are_unchanged(reload_env: dict) -> None:
+    package = _make_pkg_entry("pkg-one", syncrate="PT60M")
+    del package["settings"]["options"]
+    _write_config(reload_env, {"pkg-one": package})
+    assert mirror.config.reload()["modified"] == []
