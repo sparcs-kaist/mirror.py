@@ -225,7 +225,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         self.assertEqual(call_kwargs['env'], seeded)
 
     @patch('mirror.socket.worker.execute_command')
-    def test_lftp_delegation_uses_configured_uid_gid(self, mock_execute_command):
+    def test_lftp_delegates_complete_worker_payload(self, mock_execute_command):
         pkg = MagicMock(spec=mirror.structure.Package)
         pkg.pkgid = "test-lftp"
         pkg.name = "Test LFTP"
@@ -234,33 +234,97 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         pkg.settings.dst = "/srv/mirror/lftp"
         pkg.settings.options = {}
 
-        mock_logger = MagicMock()
-        mock_logger.handlers = []
+        with tempfile.TemporaryDirectory() as tmp:
+            handler = logging.FileHandler(Path(tmp) / "lftp.log")
+            mock_logger = MagicMock(handlers=[handler])
+            try:
+                import mirror.sync.lftp as lftp_module
+                lftp_module.execute(pkg, mock_logger)
+            finally:
+                handler.close()
 
-        import mirror.sync.lftp as lftp_module
-        lftp_module.execute(pkg, mock_logger)
-
-        mock_execute_command.assert_called_once()
-        call_kwargs = mock_execute_command.call_args[1]
-        self.assertEqual(call_kwargs.get("uid"), mirror.conf.uid)
-        self.assertEqual(call_kwargs.get("gid"), mirror.conf.gid)
+        expected_script = (
+            "set ftp:anon-user anonymous; "
+            "set ftp:anon-pass mirror@ftp.example.org; "
+            "set cmd:verbose yes; "
+            "set net:max-retries 3; "
+            "set net:timeout 60; "
+            "mirror --continue --delete --no-perms --verbose=3 "
+            "-X '\\.(mirror|notar)' -x '\\.in\\..*\\.' -X 'lost+found' "
+            "ftp://ftp.example.org/path /srv/mirror/lftp"
+        )
+        mock_execute_command.assert_called_once_with(
+            job_id="test-lftp",
+            sync_method="lftp",
+            commandline=["lftp", "-c", expected_script],
+            env={},
+            uid=mirror.conf.uid,
+            gid=mirror.conf.gid,
+            log_path=handler.baseFilename,
+        )
 
     @patch('mirror.socket.worker.execute_command')
-    def test_bandersnatch_delegation_uses_configured_uid_gid(self, mock_execute_command):
+    def test_bandersnatch_delegates_complete_worker_payload(self, mock_execute_command):
         pkg = MagicMock(spec=mirror.structure.Package)
         pkg.pkgid = "test-bandersnatch"
         pkg.name = "Test Bandersnatch"
 
-        mock_logger = MagicMock()
-        mock_logger.handlers = []
+        with tempfile.TemporaryDirectory() as tmp:
+            handler = logging.FileHandler(Path(tmp) / "bandersnatch.log")
+            mock_logger = MagicMock(handlers=[handler])
+            try:
+                import mirror.sync.bandersnatch as bandersnatch_module
+                bandersnatch_module.execute(pkg, mock_logger)
+            finally:
+                handler.close()
 
+        mock_execute_command.assert_called_once_with(
+            job_id="test-bandersnatch",
+            sync_method="bandersnatch",
+            commandline=["bandersnatch", "mirror"],
+            env={},
+            uid=mirror.conf.uid,
+            gid=mirror.conf.gid,
+            log_path=handler.baseFilename,
+        )
+
+    def test_lftp_and_bandersnatch_report_delegation_failure(self):
         import mirror.sync.bandersnatch as bandersnatch_module
-        bandersnatch_module.execute(pkg, mock_logger)
+        import mirror.sync.lftp as lftp_module
 
-        mock_execute_command.assert_called_once()
-        call_kwargs = mock_execute_command.call_args[1]
-        self.assertEqual(call_kwargs.get("uid"), mirror.conf.uid)
-        self.assertEqual(call_kwargs.get("gid"), mirror.conf.gid)
+        lftp_pkg = MagicMock(spec=mirror.structure.Package)
+        lftp_pkg.pkgid = "test-lftp"
+        lftp_pkg.name = "Test LFTP"
+        lftp_pkg.settings = MagicMock()
+        lftp_pkg.settings.src = "ftp://ftp.example.org/path"
+        lftp_pkg.settings.dst = "/srv/mirror/lftp"
+        lftp_pkg.settings.options = {}
+
+        bandersnatch_pkg = MagicMock(spec=mirror.structure.Package)
+        bandersnatch_pkg.pkgid = "test-bandersnatch"
+        bandersnatch_pkg.name = "Test Bandersnatch"
+
+        cases = (
+            (lftp_module, lftp_pkg),
+            (bandersnatch_module, bandersnatch_pkg),
+        )
+        for module, package in cases:
+            with self.subTest(sync_method=module.__name__):
+                logger = MagicMock(handlers=[])
+                with (
+                    patch(
+                        "mirror.socket.worker.execute_command",
+                        side_effect=RuntimeError("worker unavailable"),
+                    ),
+                    patch("mirror.sync.on_sync_done") as on_done,
+                ):
+                    module.execute(package, logger)
+
+                logger.error.assert_called_once()
+                self.assertIn("worker unavailable", logger.error.call_args.args[0])
+                on_done.assert_called_once_with(
+                    package.pkgid, success=False, returncode=None
+                )
 
     def test_rsync_ffts_uptodate_routes_through_on_sync_done(self):
         """When FFTS reports up-to-date, rsync.execute must call on_sync_done, not execute_command."""
