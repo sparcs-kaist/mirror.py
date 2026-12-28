@@ -60,9 +60,9 @@
             "settings": {
                 "hidden": false,
                 "src": "",
-                "dst": "/mirror/var/www"
-            },
-            "options": {}
+                "dst": "/mirror/var/www",
+                "options": {}
+            }
         },
         "debian": {
             "name": "Debian",
