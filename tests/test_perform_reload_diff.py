@@ -526,3 +526,38 @@ def test_remove_during_preparation_waits_for_completion(reload_env, monkeypatch,
     assert (pkg.pkgid in mirror.packages.keys()) == restore
     assert (pkg.pkgid in mirror.status["lists"]) == restore
     assert (pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]) == restore
+
+
+@pytest.mark.parametrize("scenario", ["reload", "restart", "cancel"])
+def test_method_change_waits_for_original_completion_hook(reload_env, monkeypatch, scenario):
+    monkeypatch.setattr(mirror.event, "post_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mirror.logger, "get", MagicMock())
+    monkeypatch.setattr(mirror.logger, "close_logger", lambda logger: None)
+    pkg = mirror.packages.get("pkg-one")
+    pkg.synctype = "ftpsync"
+    pkg.set_status("SYNC")
+    result = mirror.config.reload()
+    assert any("synctype change deferred" in w for w in result["warnings"])
+    assert mirror.packages.get(pkg.pkgid) is pkg
+    assert mirror.status[pkg.pkgid]["synctype"] == "ftpsync"
+    if scenario == "restart":
+        mirror.config.load(reload_env["config_path"])
+    elif scenario == "cancel":
+        entry = dict(_make_pkg_entry(pkg.pkgid), synctype="ftpsync")
+        _write_config(reload_env, {pkg.pkgid: entry})
+        assert mirror.config.reload()["status"] == "ok"
+    else:
+        assert mirror.config.reload()["status"] == "ok"
+
+    records = {"ftpsync": MagicMock(), "rsync": MagicMock()}
+    monkeypatch.setattr(mirror.plugin, "get_record", records.get)
+    mirror.sync.on_sync_done(pkg.pkgid, True, 0)
+    records["ftpsync"].on_sync_done.assert_called_once()
+    records["rsync"].on_sync_done.assert_not_called()
+    completed = mirror.packages.get(pkg.pkgid)
+    assert completed.synctype == ("ftpsync" if scenario == "cancel" else "rsync")
+    assert completed.status == "ACTIVE"
+    assert completed.lastsync > 0
+    mirror.config._on_package_status_update()
+    assert mirror.status[pkg.pkgid]["synctype"] == completed.synctype
+    assert "running_synctype" not in reload_env["stat_path"].read_text()

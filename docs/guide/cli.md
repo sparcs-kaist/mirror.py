@@ -121,7 +121,12 @@ removed, and modified packages plus any warnings. Settings that cannot be
 changed safely at runtime remain at their current values and require a daemon
 restart. If a package is removed during sync preparation, the master keeps
 tracking it until the job finishes. Removal of a job already handed to the
-worker still requests a stop. Reload warnings identify deferred removals.
+worker still requests a stop. A sync method change also waits until the current
+method's completion hook has run. Reload warnings identify deferred changes.
+Reloading again replaces or cancels a pending change for that package.
+After a master restart, the completion hook still uses the original method.
+Only runtime state is saved. Hooks cannot rely on previous connection settings
+being available after restart.
 
 | Option | Default | Description |
 |--------|---------|-------------|

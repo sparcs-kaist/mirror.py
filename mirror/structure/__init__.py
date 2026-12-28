@@ -260,9 +260,11 @@ class Packages(Options):
     def _defer_reload(self, running: Package) -> None:
         """Keep the running job in the candidate collection until completion."""
         key = running.pkgid
-        self._validate_id(key)
-        self._keys.append(key)
-        self._deferred[key] = None
+        replacement = self.get(key)
+        if replacement is None:
+            self._validate_id(key)
+            self._keys.append(key)
+        self._deferred[key] = replacement
         setattr(self, key, running)
 
     def _finish_deferred(self, package: Package) -> None:
@@ -274,9 +276,16 @@ class Packages(Options):
             return
         updated = copy(self)
         updated._deferred = self._deferred.copy()
-        updated._deferred.pop(key)
-        updated._keys = [pkgid for pkgid in self._keys if pkgid != key]
-        delattr(updated, key)
+        replacement = updated._deferred.pop(key)
+        if replacement is None:
+            updated._keys = [pkgid for pkgid in self._keys if pkgid != key]
+            delattr(updated, key)
+        else:
+            replacement.status = package.status
+            replacement.statusinfo = package.statusinfo
+            replacement.lastsync = package.lastsync
+            replacement.timestamp = package.timestamp
+            setattr(updated, key, replacement)
         mirror.packages = updated
 
     @classmethod

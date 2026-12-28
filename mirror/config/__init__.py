@@ -9,6 +9,7 @@ import mirror.config.status
 import mirror.toolbox
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 import os
 import tempfile
 import threading
@@ -227,6 +228,17 @@ def _load_from_dict(
             plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
             with plugins:
                 candidate_packages = mirror.structure.Packages(final_stat_packages)
+                for candidate in candidate_packages.values():
+                    if not candidate.is_syncing():
+                        continue
+                    key = candidate.pkgid
+                    current = mirror.packages.get(key) if is_reload else None
+                    method = current.synctype if current else candidate.statusinfo.running_synctype
+                    if isinstance(method, str) and method and method != candidate.synctype:
+                        # After a master restart only the method survives, never credentials.
+                        if current is None:
+                            current = replace(candidate, synctype=method)
+                        candidate_packages._defer_reload(current)
                 if not is_reload:
                     for key in stat_packages.keys() - config_packages.keys():
                         saved = stat_packages[key]
@@ -523,27 +535,15 @@ def _apply_reload() -> dict:
                 time.sleep(0.1)
         killed_timeout = list(remaining)
 
-    # Step i: Warn about synctype change on in-progress retained packages.
-    for pkgid in retained:
-        if not (pkg := mirror.packages.get(pkgid)) or not pkg.is_syncing():
-            continue
-        new_synctype = new_config_dict["packages"].get(pkgid, {}).get("synctype")
-        with _reload_state_lock:
-            old_pkg = mirror.packages.get(pkgid)
-        if old_pkg is not None and new_synctype and new_synctype != old_pkg.synctype:
-            warnings.append(
-                f"package {pkgid}: synctype changed mid-sync; "
-                "in-flight job will use NEW hooks"
-            )
-
-    # Step j: Apply — _load_from_dict holds _reload_state_lock internally.
+    # Recheck active jobs under the same lock as the state swap.
     with _reload_state_lock:
         _load_from_dict(
             sanitized_dict, load_plugins=False, is_reload=True,
             deferred_removals=tuple(deferred_removals),
         )
-        for pkgid in mirror.packages._deferred:
-            warnings.append(f"package {pkgid}: removal deferred until sync completes")
+        for pkgid, replacement in mirror.packages._deferred.items():
+            change = "removal" if replacement is None else "synctype change"
+            warnings.append(f"package {pkgid}: {change} deferred until sync completes")
 
     return {
         "status": "ok",
