@@ -159,6 +159,43 @@ def test_waiting_event_runs_listeners_in_priority_order():
     assert calls == ["first", "second"]
 
 
+def test_waiting_event_runs_inline_when_async_pool_is_saturated():
+    """wait=True must not depend on an available asynchronous worker."""
+    manager = event.EventManager(max_workers=1)
+    async_started = threading.Event()
+    release_async = threading.Event()
+    sync_finished = threading.Event()
+    caller_thread_ids = []
+    listener_thread_ids = []
+
+    def block_async_worker():
+        async_started.set()
+        release_async.wait(timeout=5.0)
+
+    def sync_listener():
+        listener_thread_ids.append(threading.get_ident())
+
+    def post_waiting_event():
+        caller_thread_ids.append(threading.get_ident())
+        manager.post_event("test.pool.wait", wait=True)
+        sync_finished.set()
+
+    manager.on("test.pool.async", block_async_worker)
+    manager.on("test.pool.wait", sync_listener)
+    posting_thread = threading.Thread(target=post_waiting_event)
+    try:
+        manager.post_event("test.pool.async")
+        assert async_started.wait(timeout=1.0)
+        posting_thread.start()
+        assert sync_finished.wait(timeout=1.0)
+    finally:
+        release_async.set()
+        posting_thread.join(timeout=1.0)
+        manager.shutdown()
+
+    assert listener_thread_ids == caller_thread_ids
+
+
 def test_async_event_returns_immediately_and_preserves_priority_order():
     """Async dispatch must return promptly and run its batch in priority order."""
     manager = event.EventManager(max_workers=2)

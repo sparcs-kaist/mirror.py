@@ -16,7 +16,6 @@ class EventManager:
         self._lock = threading.Lock()
         # Thread pool for asynchronous execution
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="EventWorker")
-        self._execution_state = threading.local()
 
     def on(self, event_name: str, listener: Callable, priority: int = 50) -> None:
         """Register a listener for a specific event.
@@ -101,29 +100,22 @@ class EventManager:
         logger.debug(f"Event '{event_name}' fired. Triggering {len(listeners)} listeners.")
 
         callbacks = [listener for _, listener in listeners]
-        if wait and getattr(self._execution_state, "active", False):
+        if wait:
             self._execute_listeners(callbacks, event_name, *args, **kwargs)
             return
 
-        future = self._executor.submit(
+        self._executor.submit(
             self._execute_listeners,
             callbacks,
             event_name,
             *args,
             **kwargs,
         )
-        if wait:
-            future.result()
 
     def _execute_listeners(self, listeners: list[Callable], event_name: str, *args, **kwargs) -> None:
         """Execute a priority-sorted listener batch sequentially."""
-        previous_state = getattr(self._execution_state, "active", False)
-        self._execution_state.active = True
-        try:
-            for listener in listeners:
-                self._call_listener(listener, event_name, *args, **kwargs)
-        finally:
-            self._execution_state.active = previous_state
+        for listener in listeners:
+            self._call_listener(listener, event_name, *args, **kwargs)
 
     @staticmethod
     def _call_listener(listener: Callable, event_name: str, *args, **kwargs) -> None:

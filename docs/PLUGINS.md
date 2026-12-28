@@ -162,7 +162,7 @@ Available events:
 | `MASTER.PACKAGE_STATUS_UPDATE.POST` | `(package, new_status)` | After mutation, after timestamps update |
 | `MASTER.WORKER_RECONNECTED` | — | After a master-side restart re-establishes the worker connection |
 
-Listeners run in a thread pool (`ThreadPoolExecutor`, 20 workers). If you mutate shared state, hold a lock. `wait=True` events block the caller until all listeners finish; `wait=False` events return immediately and listener exceptions are logged but not raised.
+`wait=True` events run inline on the caller's thread, with listeners invoked sequentially in priority order. `wait=False` events submit the listener batch to a thread pool (`ThreadPoolExecutor`, 20 workers) and return immediately. If you mutate shared state, hold a lock. Listener exceptions are logged and isolated so later listeners still run.
 
 ### `status` plug-ins
 
