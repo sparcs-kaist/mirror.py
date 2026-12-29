@@ -1,7 +1,9 @@
 """Concurrency tests for prune_finished: exactly-once notification and collision-safe re-insert."""
+
 import multiprocessing
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from mirror.worker import process
@@ -30,8 +32,6 @@ def _run_concurrent_prune(connection) -> None:
 
     call_args: list[str] = []
     call_lock = threading.Lock()
-    thread_errors: list[str] = []
-    error_lock = threading.Lock()
 
     def _slow_notify(job_id, success, returncode):
         time.sleep(0.05)
@@ -41,27 +41,13 @@ def _run_concurrent_prune(connection) -> None:
     barrier = threading.Barrier(10)
 
     def _worker():
-        try:
-            barrier.wait(timeout=2.0)
-            process.prune_finished()
-        except BaseException as exc:
-            with error_lock:
-                thread_errors.append(repr(exc))
+        barrier.wait(timeout=2.0)
+        process.prune_finished()
 
     try:
-        with patch.object(worker_module, "send_finished_notification", _slow_notify):
-            threads = [threading.Thread(target=_worker, daemon=True) for _ in range(10)]
-            for t in threads:
-                t.start()
-
-            deadline = time.monotonic() + 4.0
-            for t in threads:
-                t.join(timeout=max(0.0, deadline - time.monotonic()))
-
-        alive = sum(t.is_alive() for t in threads)
-        if alive:
-            connection.send({"alive": alive, "errors": thread_errors})
-            return
+        with patch.object(worker_module, "send_finished_notification", _slow_notify), ThreadPoolExecutor(max_workers=10) as executor:
+            futures = [executor.submit(_worker) for _ in range(10)]
+            thread_errors = [repr(error) for future in futures if (error := future.exception(timeout=4.0)) is not None]
 
         with process._jobs_lock:
             job_remains = wid in process._jobs
@@ -111,10 +97,7 @@ def test_concurrent_prune_notifies_once():
             child.close()
 
 
-def test_collision_safe_reinsert(
-    finished_job_factory,
-    patch_worker_notification,
-):
+def test_collision_safe_reinsert(finished_job_factory, patch_worker_notification):
     """When notification fails and a new job J2 occupies the wid, J1 must not overwrite J2."""
     wid = "coll_test"
     j1 = finished_job_factory(wid)
@@ -130,9 +113,8 @@ def test_collision_safe_reinsert(
         raise ConnectionError("no client")
 
     try:
-        with patch_worker_notification(_inject_and_raise):
-            with patch("mirror.worker.process.logger") as mock_logger:
-                process.prune_finished()
+        with patch_worker_notification(_inject_and_raise), patch("mirror.worker.process.logger") as mock_logger:
+            process.prune_finished()
 
         assert process._jobs.get(wid) is j2, (
             "J2 should remain in _jobs; J1 must not overwrite it"

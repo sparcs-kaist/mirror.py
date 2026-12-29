@@ -1,9 +1,11 @@
-import pytest
-import signal
-import logging
 import json
-from unittest.mock import MagicMock, patch
+import logging
+import signal
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
 import mirror.socket.worker
 from mirror.command.worker import worker
 
@@ -23,20 +25,21 @@ def mock_server():
     with patch("mirror.socket.worker.WorkerServer") as mock:
         yield mock
 
+
 @pytest.fixture
 def mock_logging():
-    with patch("logging.basicConfig") as mock_basic:
-        with patch("logging.getLogger") as mock_get:
-            yield mock_basic, mock_get
+    with patch("logging.basicConfig") as mock_basic, patch("logging.getLogger") as mock_get:
+        yield mock_basic, mock_get
+
 
 def test_worker_initialization(mock_server, mock_signal, mock_logging, mock_sys_exit):
     # Setup mocks
     server_instance = mock_server.return_value
-    
+
     # Run worker (we need to break the infinite loop)
     with patch("time.sleep", side_effect=Exception("BreakLoop")):
         worker("config.json", "/tmp/socket")
-    
+
     # Verify it exited with error because of our forced exception
     mock_sys_exit.assert_called_with(1)
 
@@ -45,38 +48,39 @@ def test_worker_initialization(mock_server, mock_signal, mock_logging, mock_sys_
     server_instance.set_version.assert_called()
     server_instance.start.assert_called()
 
-
     # Verify Signal handlers
     assert mock_signal.call_count == 2
-    
+
     # We can check if signal was called with SIGINT and SIGTERM
     args_list = mock_signal.call_args_list
     signals_registered = [args[0][0] for args in args_list]
     assert signal.SIGINT in signals_registered
     assert signal.SIGTERM in signals_registered
 
+
 def test_worker_signal_handling(mock_server):
     server_instance = mock_server.return_value
-    
+
     # Capture the signal handler
     signal_handler = None
+
     def capture_signal(sig, handler):
         nonlocal signal_handler
         if sig == signal.SIGINT:
             signal_handler = handler
-            
-    with patch("signal.signal", side_effect=capture_signal):
-        with patch("mirror.worker.manage", return_value=None):
-            worker("config.json")
+
+    with patch("signal.signal", side_effect=capture_signal), patch("mirror.worker.manage", return_value=None):
+        worker("config.json")
 
     assert signal_handler is not None
-    
+
     # Trigger signal handler
     with patch("sys.exit") as mock_exit:
         signal_handler(signal.SIGINT, None)
         assert mirror.exit is True
         server_instance.stop.assert_called()
         mock_exit.assert_called_with(0)
+
 
 def test_worker_config_usage(mock_server, mock_logging, tmp_path: Path) -> None:
     mock_basic_config, _ = mock_logging
@@ -89,7 +93,7 @@ def test_worker_config_usage(mock_server, mock_logging, tmp_path: Path) -> None:
     mock_basic_config.assert_called_with(
         level=logging.DEBUG,
         format="[%(asctime)s] %(levelname)s # %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
 
 
@@ -128,6 +132,7 @@ def test_worker_reads_socket_path_without_loading_config(tmp_path, monkeypatch):
 
     assert init_calls == [{"role": "worker", "kwargs": {"socket_path": None}}]
     import mirror.config
+
     assert mirror.config.SOCKET_PATH == str(socket_dir)
     assert stat_path.read_text() == before
 

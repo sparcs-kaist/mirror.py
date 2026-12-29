@@ -8,10 +8,7 @@ import mirror.socket.worker
 from mirror.worker import process
 
 
-def test_prune_force_prunes_after_attempt_budget(
-    finished_job_factory,
-    patch_worker_notification,
-):
+def test_prune_force_prunes_after_attempt_budget(finished_job_factory, patch_worker_notification):
     job = finished_job_factory("pr_test")
     job._notify_attempts = 0
 
@@ -38,10 +35,7 @@ def test_prune_force_prunes_after_attempt_budget(
             process._jobs.pop("pr_test", None)
 
 
-def test_prune_succeeds_when_notification_works(
-    finished_job_factory,
-    patch_worker_notification,
-):
+def test_prune_succeeds_when_notification_works(finished_job_factory, patch_worker_notification):
     sent = []
 
     def _ok(job_id, success, returncode):

@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import mirror.worker.process as process
+from mirror.worker import process
 
 
 def test_worker_chowns_only_log_paths_it_creates(tmp_path):

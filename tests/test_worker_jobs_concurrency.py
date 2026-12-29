@@ -1,8 +1,9 @@
 """Concurrent _jobs access is thread-safe."""
-import threading
+
 import os
-import time
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -44,34 +45,19 @@ class _FakePopen:
 
 
 def test_concurrent_create_and_get_no_race():
-    threads = []
-    errors = []
-
     def _create(i):
-        try:
-            process.create(f"j{i}", ["true"], {}, os.getuid(), os.getgid(), 0)
-        except Exception as exc:
-            errors.append((i, exc))
+        process.create(f"j{i}", ["true"], {}, os.getuid(), os.getgid(), 0)
 
     def _get(i):
-        try:
-            process.get(f"j{i}")
-            process.get_all()
-        except Exception as exc:
-            errors.append((i, exc))
+        process.get(f"j{i}")
+        process.get_all()
 
-    for i in range(50):
-        threads.append(threading.Thread(target=_create, args=(i,)))
-        threads.append(threading.Thread(target=_get, args=(i,)))
-
-    with patch("mirror.worker.process.subprocess.Popen", _FakePopen):
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=10.0)
+    with patch("mirror.worker.process.subprocess.Popen", _FakePopen), ThreadPoolExecutor(max_workers=20) as executor:
+        futures = [executor.submit(action, i) for i in range(50) for action in (_create, _get)]
+        for future in futures:
+            future.result(timeout=10.0)
 
     try:
-        assert not errors, f"errors: {errors}"
         with process._jobs_lock:
             assert len(process._jobs) == 50
     finally:

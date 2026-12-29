@@ -1,8 +1,8 @@
-from contextlib import contextmanager
 import os
+import types
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import types
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -81,6 +81,7 @@ def stub_mirror_event(monkeypatch):
 @pytest.fixture
 def reload_settings_factory():
     """Build settings dictionaries used by reload tests."""
+
     def make_settings(tmp_path: Path, **overrides) -> dict:
         settings = {
             "logfolder": str(tmp_path / "logs"),
@@ -129,11 +130,8 @@ def reload_settings_factory():
 @pytest.fixture
 def reload_package_factory():
     """Build package dictionaries used by reload tests."""
-    def make_package(
-        pkgid: str,
-        src: str = "rsync://src/a",
-        syncrate: str = "PT1H",
-    ) -> dict:
+
+    def make_package(pkgid: str, src: str = "rsync://src/a", syncrate: str = "PT1H") -> dict:
         return {
             "id": pkgid,
             "name": pkgid,
@@ -155,12 +153,8 @@ def reload_package_factory():
 @pytest.fixture
 def reload_config_factory(reload_settings_factory, reload_package_factory):
     """Build complete configuration dictionaries for reload tests."""
-    def make_config(
-        tmp_path: Path,
-        packages: dict | None = None,
-        default_pkgid: str = "pkg-alpha",
-        **settings_overrides,
-    ) -> dict:
+
+    def make_config(tmp_path: Path, packages: dict | None = None, default_pkgid: str = "pkg-alpha", **settings_overrides) -> dict:
         if packages is None:
             packages = {
                 default_pkgid: reload_package_factory(default_pkgid),
@@ -212,11 +206,8 @@ def mock_sys_exit():
 @pytest.fixture
 def ftpsync_package_factory():
     """Build a minimal package object for ftpsync config tests."""
-    def make_package(
-        options: dict,
-        src: str = "rsync.example.org",
-        dst: str = "/tmp/dst",
-    ) -> MagicMock:
+
+    def make_package(options: dict, src: str = "rsync.example.org", dst: str = "/tmp/dst") -> MagicMock:
         package = MagicMock()
         package.settings.src = src
         package.settings.dst = dst

@@ -1,6 +1,7 @@
 """Worker subprocess streams default to DEVNULL when no log_path is given."""
-import subprocess
+
 import os
+import subprocess
 from unittest.mock import patch
 
 from mirror.worker import process

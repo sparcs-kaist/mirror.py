@@ -4,10 +4,9 @@ import gzip
 import json
 import subprocess
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
-
 
 MIRROR_CONTAINER = "mirror"
 
@@ -248,7 +247,7 @@ class MirrorStack:
             pid = int(result.stdout.strip())
         except (ValueError, AttributeError):
             return 0
-        return pid if pid > 0 else 0
+        return max(0, pid)
 
     def swap_rsync_fixture_tree(self, src_dir: Path) -> None:
         """Replace the rsync-fixture data directory with new content via docker cp.
@@ -321,12 +320,7 @@ class MirrorStack:
             f"(last status: '{actual}', elapsed: {elapsed:.1f}s)"
         )
 
-    def wait_for_new_active_sync(
-        self,
-        pkgid: str,
-        previous_lastsync: float,
-        timeout: float = 60,
-    ) -> float:
+    def wait_for_new_active_sync(self, pkgid: str, previous_lastsync: float, timeout: float = 60) -> float:
         """Wait for a newly completed successful sync generation.
 
         Args:
@@ -401,6 +395,7 @@ def _wait_for_process_running(name: str, timeout: float = 30) -> None:
              "systemctl", "is-active", unit],
             capture_output=True,
             text=True,
+            check=False,
         )
         last_state = result.stdout.strip()
         if last_state == "active":
@@ -465,11 +460,7 @@ def make_minimal_config(packages: dict) -> dict:
     }
 
 
-def run_fixture_python(
-    container: str,
-    script: str,
-    *args: str,
-) -> subprocess.CompletedProcess[str]:
+def run_fixture_python(container: str, script: str, *args: str) -> subprocess.CompletedProcess[str]:
     """Run a bounded Python mutation inside a fixture container.
 
     Args:
@@ -515,6 +506,7 @@ def _rsync_fixture_exec(*args: str) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
         timeout=10,
+        check=False,
     )
 
 
@@ -559,12 +551,7 @@ def release_slow_rsync_gate() -> None:
 
 
 @contextmanager
-def temporary_rsync_package(
-    mirror_stack: MirrorStack,
-    pkgid: str,
-    *,
-    slow: bool = False,
-) -> Iterator[str]:
+def temporary_rsync_package(mirror_stack: MirrorStack, pkgid: str, *, slow: bool = False) -> Iterator[str]:
     """Install a manual-only rsync package for one integration test.
 
     The package is added only after ``mirror_stack`` has settled its baseline
@@ -651,5 +638,6 @@ def write_container_config(container: str, config_text: str) -> None:
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert result.returncode == 0, f"Failed to write config.json: {result.stderr!r}"

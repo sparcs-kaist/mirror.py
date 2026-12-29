@@ -1,7 +1,7 @@
 """Tests for the _worker_client dispatcher reuse logic in mirror.socket.worker."""
 
-import sys
 import os
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -90,9 +90,8 @@ def test_temporary_client_closes_on_ping_failure(monkeypatch):
     monkeypatch.setattr(worker_module, "_instance", None)
     client = _make_cm_mock()
     client.ping.side_effect = TimeoutError("ping timeout")
-    with patch.object(worker_module, "WorkerClient", return_value=client):
-        with pytest.raises(TimeoutError, match="ping timeout"):
-            worker_module.ping()
+    with patch.object(worker_module, "WorkerClient", return_value=client), pytest.raises(TimeoutError, match="ping timeout"):
+        worker_module.ping()
     client.__exit__.assert_called_once()
 
 
