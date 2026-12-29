@@ -5,8 +5,9 @@ Tests for TUI helpers, terminal interaction, and background log reading.
 import asyncio
 import os
 import time
+from itertools import pairwise
 from pathlib import Path
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from prompt_toolkit import Application
@@ -44,24 +45,12 @@ from mirror.command.tui import (
     visible_packages,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _make_package(
-    pkgid: str = "debian",
-    status: str = "UNKNOWN",
-    syncrate: int = 3600,
-    lastsync: float = 0.0,
-    disabled: bool = False,
-    timestamp: float = 0.0,
-    lastsuccesstime: float = 0.0,
-    lasterrortime: float = 0.0,
-    runninglog: str = None,
-    errorcount: int = 0,
-) -> mirror.structure.Package:
+def _make_package(pkgid: str = "debian", status: str = "UNKNOWN", syncrate: int = 3600, lastsync: float = 0.0, disabled: bool = False, timestamp: float = 0.0, lastsuccesstime: float = 0.0, lasterrortime: float = 0.0, runninglog: str | None = None, errorcount: int = 0) -> mirror.structure.Package:
     settings = mirror.structure.PackageSettings(
         hidden=False, src="rsync://example.com/debian", dst="/srv/mirror/debian", options={}
     )
@@ -381,7 +370,7 @@ class TestBuildTableHeader:
 
 
 class TestPackagesFromRpc:
-    def _build_payload(self, pkgid: str, runninglog: str = None):
+    def _build_payload(self, pkgid: str, runninglog: str | None = None):
         pkg = _make_package(pkgid=pkgid, status="ACTIVE", runninglog=runninglog)
         raw = pkg.to_status_dict()
         return {"packages": [raw]}
@@ -474,6 +463,7 @@ class TestPackagesFromRpc:
 class TestClickRegistration:
     def test_tui_subcommand_registered(self):
         from click.testing import CliRunner
+
         from mirror.__main__ import main
 
         runner = CliRunner()
@@ -614,6 +604,7 @@ class TestTuiLogReading:
                 assert tui._state.log_tail_path is None
             finally:
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_missing_other_package_never_keeps_old_content_and_recovers(self, tmp_path):
@@ -643,6 +634,7 @@ class TestTuiLogReading:
                 assert log.text == ''
             finally:
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_slow_obsolete_read_is_discarded(self, tmp_path):
@@ -683,6 +675,7 @@ class TestTuiLogReading:
                 release.set()
                 await pending
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_io_failure_does_not_prevent_next_read(self, tmp_path):
@@ -700,6 +693,7 @@ class TestTuiLogReading:
                 assert log.text == 'recovered\n'
             finally:
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_history_preserves_anchor_and_end_returns_to_physical_eof(self, tmp_path):
@@ -730,10 +724,12 @@ class TestTuiLogReading:
                 assert tui._state.log_following
             finally:
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_cancelled_gzip_preparation_cleans_worker(self, tmp_path):
         import threading
+
         from mirror.command.tui import _LogCancelled
 
         pkg = _make_package(runninglog=str(tmp_path / 'log'))
@@ -757,6 +753,7 @@ class TestTuiLogReading:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
             await asyncio.wait_for(tui._close_log_reader(), 5)
+
         asyncio.run(scenario())
 
 
@@ -865,7 +862,9 @@ class TestBoundedLogReader:
 
         cancel = threading.Event()
         snapshot = reader.read(path, tmp_path, False, "tail", cancel)
-        temporary = reader._temporary
+        backing_fd = reader._fd
+        assert backing_fd is not None
+        os.fstat(backing_fd)
         assert snapshot.size == len(expected)
         assert snapshot.data.endswith(b"line-200099\n")
 
@@ -874,7 +873,8 @@ class TestBoundedLogReader:
         assert snapshot.data.startswith(b"line-0\n")
         assert snapshot.more_below is True
         reader.close()
-        assert temporary.closed is True
+        with pytest.raises(OSError):
+            os.fstat(backing_fd)
 
     def test_cancellation_closes_plain_and_partial_gzip_backing(self, tmp_path):
         import gzip
@@ -907,7 +907,7 @@ class TestBoundedLogReader:
                 compressed, tmp_path, False, "tail", CancelAfterChunks()
             )
         assert reader._fd is None
-        assert reader._temporary is None
+        assert reader._fd is None
 
     def test_corrupt_gzip_and_enospc_close_partial_backing(self, tmp_path):
         import errno
@@ -920,22 +920,19 @@ class TestBoundedLogReader:
         with pytest.raises(OSError):
             reader.read(corrupt, tmp_path, False, "tail", threading.Event())
         assert reader._fd is None
-        assert reader._temporary is None
+        assert reader._fd is None
 
         compressed = tmp_path / "valid.log.gz"
         with gzip.open(compressed, "wb") as stream:
             stream.write(b"content\n")
         temporary = MagicMock()
+        temporary.__enter__.return_value = temporary
         temporary.write.side_effect = OSError(errno.ENOSPC, "no space")
-        with patch("tempfile.TemporaryFile", return_value=temporary):
-            with pytest.raises(OSError) as error:
-                reader.read(
-                    compressed, tmp_path, False, "tail", threading.Event()
-                )
+        with patch("tempfile.TemporaryFile", return_value=temporary), pytest.raises(OSError) as error:
+            reader.read(compressed, tmp_path, False, "tail", threading.Event())
         assert error.value.errno == errno.ENOSPC
-        temporary.close.assert_called_once()
+        temporary.__exit__.assert_called_once()
         assert reader._fd is None
-        assert reader._temporary is None
 
     def test_fstat_failure_closes_new_source_fd(self, tmp_path):
         import errno
@@ -947,11 +944,8 @@ class TestBoundedLogReader:
         source_fd = os.open(path, os.O_RDONLY)
 
         try:
-            with patch.object(
-                tui_module, "safe_open_log_for_read", return_value=source_fd
-            ), patch.object(tui_module.os, "fstat", side_effect=OSError("stat failed")):
-                with pytest.raises(OSError, match="stat failed"):
-                    reader.read(path, tmp_path, False, "tail", threading.Event())
+            with patch.object(tui_module, "safe_open_log_for_read", return_value=source_fd), patch.object(tui_module.os, "fstat", side_effect=OSError("stat failed")), pytest.raises(OSError, match="stat failed"):
+                reader.read(path, tmp_path, False, "tail", threading.Event())
 
             with pytest.raises(OSError) as error:
                 os.fstat(source_fd)
@@ -1023,7 +1017,7 @@ class TestBoundedLogReader:
                 ranges.append((snapshot.start, snapshot.end))
             assert ranges[0][0] == 0
             assert ranges[-1][1] == len(expected)
-            assert all(left[1] >= right[0] for left, right in zip(ranges, ranges[1:]))
+            assert all(left[1] >= right[0] for left, right in pairwise(ranges))
 
             snapshot = reader.read(path, tmp_path, False, "tail", cancel)
             assert snapshot.data.decode("utf-8")
@@ -1035,7 +1029,7 @@ class TestBoundedLogReader:
                 ranges.append((snapshot.start, snapshot.end))
             assert ranges[0][1] == len(expected)
             assert ranges[-1][0] == 0
-            assert all(left[0] <= right[1] for left, right in zip(ranges, ranges[1:]))
+            assert all(left[0] <= right[1] for left, right in pairwise(ranges))
         reader.close()
 
     def test_line_cap_counts_unterminated_final_line(self):
@@ -1141,9 +1135,8 @@ class TestBoundedLogReader:
                 data = original_read(fd, start, end, event)
                 return data[:-1]
 
-            with patch.object(reader, "_read_range", side_effect=short_prefix):
-                with pytest.raises(OSError, match="changed during backward"):
-                    reader.read(path, tmp_path, False, "up", cancel)
+            with patch.object(reader, "_read_range", side_effect=short_prefix), pytest.raises(OSError, match="changed during backward"):
+                reader.read(path, tmp_path, False, "up", cancel)
             assert reader._fd is None
 
             recovered = reader.read(path, tmp_path, False, "tail", cancel)
@@ -1282,6 +1275,7 @@ _RUNTIME_INFO = {
 class TestTuiStartup:
     def test_opens_without_blocking_runtime_rpc(self, monkeypatch):
         import importlib
+
         module = importlib.import_module("mirror.command.tui")
         constructor = MagicMock()
         monkeypatch.setattr(module, "MirrorTUI", constructor)
@@ -1649,6 +1643,7 @@ class TestApplyRuntimeInfo:
 class TestBuildHelpText:
     def test_returns_formatted_text(self):
         from prompt_toolkit.formatted_text import FormattedText
+
         result = build_help_text()
         assert isinstance(result, FormattedText)
 
@@ -1668,13 +1663,7 @@ class _SizedDummyOutput(DummyOutput):
         return self._size
 
 
-def _run_tui_keys(
-    tui: MirrorTUI,
-    keys: str,
-    *,
-    columns: int = 80,
-    rows: int = 24,
-) -> Application:
+def _run_tui_keys(tui: MirrorTUI, keys: str, *, columns: int = 80, rows: int = 24) -> Application:
     """Run keys through prompt_toolkit's real input and key processor."""
     layout, log_area = tui._build_layout()
     bindings = tui._build_keybindings(log_area)
@@ -1963,6 +1952,7 @@ class TestTuiConnectionLifecycle:
                 release.set()
                 await pending
                 await tui._close_log_reader()
+
         with patch.object(mirror.socket.master, 'MasterClient', return_value=client):
             asyncio.run(scenario())
 
@@ -1997,12 +1987,14 @@ class TestTuiConnectionLifecycle:
             finally:
                 release.set()
                 await tui._close_log_reader()
+
         with patch.object(mirror.socket.master, 'MasterClient', return_value=client):
             asyncio.run(scenario())
 
 
 class TestTuiDiskPageIntegration:
     _make_tui = TestTuiLogReading._make_tui
+
     def test_prepend_preserves_visible_line(self, tmp_path):
         from types import SimpleNamespace
 
@@ -2026,6 +2018,7 @@ class TestTuiDiskPageIntegration:
                 assert tui._log_snapshot.start > 0
             finally:
                 await tui._close_log_reader()
+
         asyncio.run(scenario())
 
     def test_segment_page_does_not_automatically_reverse_direction(self, tmp_path):
@@ -2058,6 +2051,7 @@ class TestTuiDiskPageIntegration:
                 assert tui._log_snapshot.start < start
             finally:
                 await tui._close_log_reader()
+
         with patch.object(module, 'LOG_MAX_LOADED_BYTES', 17):
             asyncio.run(scenario())
 
@@ -2065,6 +2059,7 @@ class TestTuiDiskPageIntegration:
 def test_tui_shutdown_wakes_pending_rpc_and_closes_reader():
     import importlib
     import threading
+
     from prompt_toolkit.application import Application as RealApplication
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -2086,6 +2081,7 @@ def test_tui_shutdown_wakes_pending_rpc_and_closes_reader():
 
     async def scenario():
         with create_pipe_input() as pipe:
+
             def make_app(**kwargs):
                 return RealApplication(input=pipe, output=DummyOutput(), **kwargs)
 
@@ -2109,6 +2105,7 @@ def test_tui_shutdown_wakes_pending_rpc_and_closes_reader():
                     if not task.done():
                         task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
     asyncio.run(scenario())
 
 
@@ -2155,6 +2152,7 @@ def test_opposite_page_queued_during_read_keeps_reader_and_display_in_sync(tmp_p
         finally:
             release.set()
             await tui._close_log_reader()
+
     with patch.object(module, 'LOG_MAX_LOADED_BYTES', 17):
         asyncio.run(scenario())
 
@@ -2187,4 +2185,5 @@ def test_live_follow_survives_growth_between_read_and_eof_stat(tmp_path):
             assert tui._state.log_following
         finally:
             await tui._close_log_reader()
+
     asyncio.run(scenario())
