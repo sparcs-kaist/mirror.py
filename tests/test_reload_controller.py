@@ -1,14 +1,14 @@
 """Tests for mirror.config.reload_controller.ReloadController and _ReloadResponse."""
+
 import threading
 import time
 
-
 from mirror.config.reload_controller import ReloadController
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_controller() -> ReloadController:
     return ReloadController()
@@ -17,6 +17,7 @@ def _make_controller() -> ReloadController:
 # ---------------------------------------------------------------------------
 # Test 1: request_signal sets flag without lock contention
 # ---------------------------------------------------------------------------
+
 
 def test_request_signal_sets_flag_without_lock():
     """request_signal() from a thread sets the flag; consume_pending() returns (True, [])."""
@@ -42,6 +43,7 @@ def test_request_signal_sets_flag_without_lock():
 # Test 2: request_sync timeout returns error and removes response from pending
 # ---------------------------------------------------------------------------
 
+
 def test_request_sync_timeout_returns_error():
     """request_sync(timeout=0.1) with no main loop returns a timeout error dict."""
     ctrl = _make_controller()
@@ -58,6 +60,7 @@ def test_request_sync_timeout_returns_error():
 # ---------------------------------------------------------------------------
 # Test 3: request_sync receives result via signal_done
 # ---------------------------------------------------------------------------
+
 
 def test_request_sync_receives_result_from_signal_done():
     """A thread calling request_sync receives the dict delivered by signal_done."""
@@ -88,6 +91,7 @@ def test_request_sync_receives_result_from_signal_done():
 # ---------------------------------------------------------------------------
 # Test 4: two concurrent request_sync callers get the same result
 # ---------------------------------------------------------------------------
+
 
 def test_two_concurrent_request_sync_callers_get_same_result():
     """Two concurrent request_sync callers both receive the same result dict."""
@@ -132,6 +136,7 @@ def test_two_concurrent_request_sync_callers_get_same_result():
 # Test 5: consume_pending after only request_signal returns empty response list
 # ---------------------------------------------------------------------------
 
+
 def test_consume_pending_after_only_signal_returns_empty_response_list():
     """request_signal() only (no request_sync) → consume_pending returns (True, [])."""
     ctrl = _make_controller()
@@ -145,6 +150,7 @@ def test_consume_pending_after_only_signal_returns_empty_response_list():
 # ---------------------------------------------------------------------------
 # Test 6: consume_pending clears state; second call returns (False, [])
 # ---------------------------------------------------------------------------
+
 
 def test_consume_pending_clears_state():
     """After consume_pending, the state is cleared; a second call returns (False, [])."""

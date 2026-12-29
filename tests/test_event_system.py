@@ -1,6 +1,7 @@
 import threading
 import time
-import mirror.event as event
+
+from mirror import event
 
 
 def test_event_system():
@@ -27,9 +28,10 @@ def test_event_system():
 
 def test_post_event_passes_payload_positional_args():
     """Listeners must receive positional payload args from post_event."""
-    from mirror.event import on, off, post_event
+    from mirror.event import off, on, post_event
 
     received = []
+
     def listener(*args, **kwargs):
         received.append((args, kwargs))
 
@@ -44,8 +46,8 @@ def test_post_event_passes_payload_positional_args():
 
 def test_pre_listener_observes_pre_mutation_status():
     """Package.set_status must fire PRE before mutating .status (wait=True)."""
+    from mirror.event import off, on
     from mirror.structure import Package
-    from mirror.event import on, off
 
     pkg = Package.__new__(Package)
     pkg.pkgid = "evt_test"

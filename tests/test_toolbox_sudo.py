@@ -1,5 +1,6 @@
 """Regression tests for has_root_or_sudo."""
-from unittest.mock import patch, MagicMock
+
+from unittest.mock import MagicMock, patch
 
 from mirror.toolbox import has_root_or_sudo
 

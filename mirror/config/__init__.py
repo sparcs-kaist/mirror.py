@@ -1,21 +1,22 @@
+import json
+import os
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+
 import mirror
+import mirror.config.config
+import mirror.config.stat
+import mirror.config.status
 import mirror.event
 import mirror.logger
 import mirror.plugin
 import mirror.structure
-import mirror.config.config
-import mirror.config.stat
-import mirror.config.status
 import mirror.toolbox
-import time
-from contextlib import nullcontext
-from dataclasses import replace
-import os
-import tempfile
-import threading
-
-from pathlib import Path
-import json
 
 _reload_state_lock = threading.RLock()
 # Block new RPC starts during removal polling without blocking completion callbacks.
@@ -29,6 +30,7 @@ SOCKET_PATH: str
 
 
 # --- Private Helpers ---
+
 
 def _atomic_write_json(path: Path, payload: dict, indent: int = 4, mode: int | None = None) -> None:
     """Write JSON atomically: tempfile in same dir, then os.replace.
@@ -103,6 +105,7 @@ def _to_stat_package_dict(package_data: dict) -> dict:
 
 # --- Loading Functions ---
 
+
 def _unique_config_keys(pairs: list[tuple[str, object]]) -> dict:
     """Reject duplicate JSON keys before a later value can hide an earlier one."""
     result = {}
@@ -117,11 +120,13 @@ def _read_config(path: Path) -> dict:
     """Read a JSON configuration object without accepting duplicate keys."""
     data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys)
     if not isinstance(data, dict):
-        raise ValueError(f"Configuration file {path} must contain a JSON object")
+        raise mirror.ConfigurationError(
+            f"Configuration file {path} must contain a JSON object"
+        )
     return data
 
 
-def load(conf_path: Path):
+def load(conf_path: Path) -> None:
     """
     Loads the main config file, derives other paths from it, synchronizes
     with the persistent stat file, and loads the state into the application.
@@ -147,10 +152,7 @@ def _validate_state_paths(config_path: Path | None, stat_path: Path, status_path
         raise ValueError("Configuration, statfile and statusfile must use distinct paths.")
 
 
-def _load_from_dict(
-    config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True,
-    is_reload: bool = False, deferred_removals: tuple[str, ...] = (),
-) -> None:
+def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_plugins: bool = True, is_reload: bool = False, deferred_removals: tuple[str, ...] = ()) -> None:
     """Load application state from an already-parsed config dictionary.
 
     Used by load() for initial startup and by the reload path when the config
@@ -174,7 +176,9 @@ def _load_from_dict(
     with _reload_state_lock:
         config_packages = config_dict.get("packages")
         if not isinstance(config_packages, dict):
-            raise ValueError("Config file must contain a 'packages' object.")
+            raise mirror.ConfigurationError(
+                "Config file must contain a 'packages' object."
+            )
 
         # 1. Derive paths from settings block
         config = config_dict.get("settings", {})
@@ -367,9 +371,10 @@ def _apply_reload() -> dict:
         }
     """
     import copy
+
     import mirror.socket.worker
-    import mirror.sync
     import mirror.structure
+    import mirror.sync
 
     warnings: list[str] = []
 
@@ -381,7 +386,7 @@ def _apply_reload() -> dict:
     # Step b: Read and parse the new config JSON.
     try:
         new_config_dict = _read_config(Path(config_path))
-    except Exception as exc:
+    except (OSError, TypeError, ValueError) as exc:
         return {"status": "error", "error": f"failed to read/parse config: {exc}"}
 
     # Step c: Validate top-level shape.
@@ -394,7 +399,7 @@ def _apply_reload() -> dict:
     sanitized_dict = copy.deepcopy(new_config_dict)
     settings_block = sanitized_dict["settings"]
 
-    def _check_and_override(key: str, current_value) -> None:
+    def _check_and_override(key: str, current_value: str | int | None) -> None:
         supplied = settings_block.get(key)
         # Compare as strings so Path vs str differences don't matter.
         if supplied is not None and str(supplied) != str(current_value):
@@ -431,7 +436,7 @@ def _apply_reload() -> dict:
     if supplied_socket is not None:
         try:
             supplied_parsed = mirror.structure.Config.SocketSettings.from_dict(supplied_socket)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             supplied_parsed = None
         if supplied_parsed is None or (
             (supplied_parsed.uid, supplied_parsed.gid, supplied_parsed.mode)
@@ -444,7 +449,7 @@ def _apply_reload() -> dict:
     try:
         _validate_state_paths(config_path, STAT_DATA_PATH, STATUS_PATH)
         mirror.structure.Config.load_from_dict(sanitized_dict)
-    except Exception as exc:
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         return {
             "status": "error",
             "error": f"config validation failed: {exc}",
@@ -468,7 +473,7 @@ def _apply_reload() -> dict:
     # in-memory. This must happen BEFORE any state mutation.
     try:
         candidates = _validate_candidate_packages(sanitized_dict)
-    except Exception as exc:
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         return {
             "status": "error",
             "error": f"config validation failed: {exc}",
@@ -519,7 +524,7 @@ def _apply_reload() -> dict:
                     killed_inflight.append(pkgid)
                 else:
                     warnings.append(f"package {pkgid}: worker did not confirm stop (status={status!r})")
-            except Exception as exc:
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 warnings.append(f"package {pkgid}: stop request failed: {exc}")
                 mirror.log.error(f"_perform_reload: stop_command({pkgid}) failed: {exc}")
 
@@ -535,8 +540,12 @@ def _apply_reload() -> dict:
                     continue
                 try:
                     mirror.socket.worker.get_progress(pkgid)
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    mirror.log.debug(
+                        "_perform_reload: get_progress(%s) failed while waiting: %s",
+                        pkgid,
+                        exc,
+                    )
             if remaining:
                 time.sleep(0.1)
         killed_timeout = list(remaining)
@@ -570,7 +579,21 @@ def reload() -> dict:
     """
     return _perform_reload()
 
-def generate_and_save_web_status():
+
+def _collect_status_fields(package: mirror.structure.Package, hooks: list[tuple[str, Callable]], field: str) -> dict:
+    """Isolate optional plug-in fields so one broken hook cannot prevent a state write."""
+    extras = {}
+    for plugin_name, hook in hooks:
+        try:
+            contributed = hook(package)
+            if contributed:
+                extras[plugin_name] = contributed
+        except Exception as exc:
+            mirror.log.warning(f"Status plug-in {plugin_name} {field} failed: {exc}", exc_info=mirror.debug)
+    return extras
+
+
+def generate_and_save_web_status() -> None:
     """
     Generates the web status dictionary from the current package states
     and saves it to the status.json file.
@@ -586,7 +609,8 @@ def generate_and_save_web_status():
             "lists": [],
         }
 
-        for pkg_id in mirror.packages.keys():
+        package_ids = mirror.packages.keys()
+        for pkg_id in package_ids:
             package = getattr(mirror.packages, pkg_id)
             if package.settings.hidden:
                 continue
@@ -608,52 +632,39 @@ def generate_and_save_web_status():
                 "errorcount": package.statusinfo.errorcount,
                 "links": [link.to_dict() for link in package.link],
             }
-            if mirror.plugin._status_web_hooks:
-                plugin_extras = {}
-                for plugin_name, hook in mirror.plugin._status_web_hooks:
-                    try:
-                        contributed = hook(package)
-                        if contributed:
-                            plugin_extras[plugin_name] = contributed
-                    except Exception as e:
-                        mirror.log.warning(f"Status plug-in {plugin_name} extend_web_status_fields failed: {e}")
-                if plugin_extras:
-                    web_status[pkg_id]["plugins"] = plugin_extras
+            extras = _collect_status_fields(package, mirror.plugin._status_web_hooks, "extend_web_status_fields")
+            if extras:
+                web_status[pkg_id]["plugins"] = extras
 
         import mirror.plugin as _plugin
+
         if _plugin._web_status_transform_owner is not None:
             plugin_name, transform_fn = _plugin._web_status_transform_owner
             try:
                 web_status = transform_fn(web_status)
             except Exception as e:
-                mirror.log.warning(f"Web status transform from plug-in '{plugin_name}' failed: {e}")
+                mirror.log.warning(f"Web status transform from plug-in '{plugin_name}' failed: {e}", exc_info=mirror.debug)
 
         try:
             _atomic_write_json(STATUS_PATH, web_status, mode=0o644)
             mirror.status = web_status
             mirror.log.info(f"Web status successfully generated and saved to {STATUS_PATH}")
-        except Exception as e:
+        except (AttributeError, OSError, TypeError, ValueError) as e:
             mirror.log.error(f"Failed to save web status to {STATUS_PATH}: {e}")
+
 
 def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
     """Apply active status extensions to the supplied package snapshot."""
     packages_dict = {}
-    for pkg_id in packages.keys():
+    package_ids = packages.keys()
+    for pkg_id in package_ids:
         package = packages.get(pkg_id)
         pkg_dict = package.to_dict()
         if isinstance(packages, mirror.structure.Packages) and packages._deferred.get(pkg_id, package) is None:
             pkg_dict["status"]["statusinfo"]["pending_removal"] = True
-        if mirror.plugin._status_stat_hooks:
-            plugin_extras = {}
-            for plugin_name, hook in mirror.plugin._status_stat_hooks:
-                try:
-                    contributed = hook(package)
-                    if contributed:
-                        plugin_extras[plugin_name] = contributed
-                except Exception as e:
-                    mirror.log.warning(f"Status plug-in {plugin_name} extend_stat_fields failed: {e}")
-            if plugin_extras:
-                pkg_dict["status"]["statusinfo"]["plugins"] = plugin_extras
+        extras = _collect_status_fields(package, mirror.plugin._status_stat_hooks, "extend_stat_fields")
+        if extras:
+            pkg_dict["status"]["statusinfo"]["plugins"] = extras
         packages_dict[pkg_id] = _to_stat_package_dict(pkg_dict)
 
     full_stat = {
@@ -662,17 +673,18 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
     }
 
     import mirror.plugin as _plugin
+
     if _plugin._stat_transform_owner is not None:
         plugin_name, transform_fn = _plugin._stat_transform_owner
         try:
             full_stat = transform_fn(full_stat)
         except Exception as e:
-            mirror.log.warning(f"Stat transform from plug-in '{plugin_name}' failed: {e}")
+            mirror.log.warning(f"Stat transform from plug-in '{plugin_name}' failed: {e}", exc_info=mirror.debug)
 
     return full_stat
 
 
-def save_stat_data():
+def save_stat_data() -> None:
     """Saves the current package states to the persistent stat file."""
     if not STAT_DATA_PATH:
         mirror.log.error("Cannot save stat data, path not set.")
@@ -682,10 +694,11 @@ def save_stat_data():
         full_stat = _build_stat_payload(mirror.conf.name, mirror.packages)
         try:
             _atomic_write_json(STAT_DATA_PATH, full_stat, mode=0o600)
-        except Exception as e:
+        except (OSError, TypeError, ValueError) as e:
             mirror.log.error(f"Failed to save stat data to {STAT_DATA_PATH}: {e}")
 
-def _resolve_output_path(plugin_name: str, output) -> Path:
+
+def _resolve_output_path(plugin_name: str, output: mirror.plugin.StatusOutput) -> Path:
     """Resolve the path for a StatusOutput, honoring config-based override.
 
     Args:
@@ -696,6 +709,7 @@ def _resolve_output_path(plugin_name: str, output) -> Path:
         path(Path): Resolved filesystem path.
     """
     import mirror.plugin as _plugin
+
     if output.config_path_key:
         try:
             cfg = _plugin.get_config(plugin_name)
@@ -718,6 +732,7 @@ def _write_status_outputs() -> None:
     other outputs proceed.
     """
     import mirror.plugin as _plugin
+
     claimed = {
         Path(path).resolve()
         for key in ("CONFIG_PATH", "STAT_DATA_PATH", "STATUS_PATH")
@@ -734,12 +749,13 @@ def _write_status_outputs() -> None:
             _atomic_write_json(path, payload, mode=0o644)
         except Exception as e:
             mirror.log.warning(
-                f"Status output '{output_name}' from plug-in '{plugin_name}' failed: {e}"
+                f"Status output '{output_name}' from plug-in '{plugin_name}' failed: {e}",
+                exc_info=mirror.debug,
             )
 
 
 @mirror.event.listener("MASTER.PACKAGE_STATUS_UPDATE.POST")
-def _on_package_status_update(*args, **kwargs):
+def _on_package_status_update(*args: object, **kwargs: object) -> None:
     """Automatically save status and stats when a package status changes."""
     generate_and_save_web_status()
     save_stat_data()

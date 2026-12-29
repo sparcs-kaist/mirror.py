@@ -10,11 +10,13 @@ Two request shapes are supported:
 - ``request_sync(timeout)``: blocks until the main loop reports the result.
   Used by the ``mirror config reload`` CLI via the master socket RPC.
 """
+
 import threading
 
 
 class _ReloadResponse:
     """Per-request future used by ``request_sync`` callers."""
+
     __slots__ = ("event", "result")
 
     def __init__(self) -> None:

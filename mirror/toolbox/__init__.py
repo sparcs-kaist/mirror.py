@@ -1,7 +1,10 @@
-import re
 import os
+import re
 import shutil
 import subprocess
+
+import mirror
+
 
 def parse_iso_duration(iso8601: str) -> int:
     """Parse an ISO 8601 duration string into total seconds.
@@ -16,13 +19,13 @@ def parse_iso_duration(iso8601: str) -> int:
     """
     if not iso8601:
         return 0
-    
+
     if iso8601 == "PUSH":
         return -1
 
     match = re.fullmatch(
         r'P((?P<years>\d+)Y)?((?P<months>\d+)M)?((?P<weeks>\d+)W)?((?P<days>\d+)D)?(T((?P<hours>\d+)H)?((?P<minutes>\d+)M)?((?P<seconds>\d+)S)?)?',
-        iso8601
+        iso8601,
     )
     if not match:
         raise ValueError("Invalid ISO8601 duration string")
@@ -34,10 +37,11 @@ def parse_iso_duration(iso8601: str) -> int:
         raise ValueError("Invalid ISO8601 duration string")
     if "T" in iso8601 and not any((match["hours"], match["minutes"], match["seconds"])):
         raise ValueError("Invalid ISO8601 duration string")
-    return int(match['days'] or 0)*24*3600 + \
-        int(match['hours'] or 0)*3600 + \
-        int(match['minutes'] or 0)*60 + \
+    return int(match['days'] or 0) * 24 * 3600 + \
+        int(match['hours'] or 0) * 3600 + \
+        int(match['minutes'] or 0) * 60 + \
         int(match['seconds'] or 0)
+
 
 def format_iso_duration(duration: int) -> str:
     """Format total seconds into an ISO 8601 duration string.
@@ -60,30 +64,31 @@ def format_iso_duration(duration: int) -> str:
         return ""
 
     iso8601 = "P"
-    
+
     days = duration // 86400
     duration %= 86400
     if days > 0:
         iso8601 += f"{days}D"
-    
+
     if duration > 0:
         iso8601 += "T"
-        
+
         hours = duration // 3600
         duration %= 3600
         if hours > 0:
             iso8601 += f"{hours}H"
-            
+
         minutes = duration // 60
         duration %= 60
         if minutes > 0:
             iso8601 += f"{minutes}M"
-            
+
         seconds = duration
         if seconds > 0:
             iso8601 += f"{seconds}S"
-            
+
     return iso8601
+
 
 def parse_file_mode(value: str) -> int:
     """Parse an octal file-mode string into an integer.
@@ -96,8 +101,8 @@ def parse_file_mode(value: str) -> int:
     Returns:
         mode(int): Parsed file mode as an integer (e.g. 0o770).
     """
-    if isinstance(value, bool) or not isinstance(value, str):
-        raise ValueError('file mode must be an octal string like "0770"')
+    if not isinstance(value, str):
+        raise mirror.ConfigurationError('file mode must be an octal string like "0770"')
     text = value.strip()
     if not text:
         raise ValueError("file mode string is empty")
@@ -131,6 +136,7 @@ def set_rsync_user(url: str, user: str) -> str:
     else:
         raise ValueError("Invalid URL")
 
+
 def has_root_or_sudo() -> bool:
     """Check that user has root or passwordless sudo permission.
 
@@ -141,6 +147,7 @@ def has_root_or_sudo() -> bool:
         return True
     result = subprocess.run(["sudo", "-n", "true"], check=False, capture_output=True)
     return result.returncode == 0
+
 
 def command_exists(command: str) -> bool:
     """Check whether the given command is available on PATH.

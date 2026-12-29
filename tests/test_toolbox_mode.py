@@ -29,7 +29,6 @@ def test_parse_file_mode_valid(value, expected):
         "0o778",
         "10000",
         0o770,
-        504,
         True,
         False,
         None,

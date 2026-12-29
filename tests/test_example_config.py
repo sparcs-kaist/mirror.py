@@ -72,13 +72,13 @@ def test_load_config_example(setup_example_env):
     # 3. Verify individual package attributes
 
     # - Geoul (synctype: local, syncrate: "")
-    geoul = getattr(mirror.packages, 'geoul')
+    geoul = mirror.packages.geoul
     assert geoul.name == "Geoul"
     assert geoul.synctype == "local"
     assert geoul.syncrate == 0
 
     # - Debian (synctype: ftpsync, syncrate: "PUSH")
-    debian = getattr(mirror.packages, 'debian')
+    debian = mirror.packages.debian
     assert debian.name == "Debian"
     assert debian.synctype == "ftpsync"
     assert debian.syncrate == -1

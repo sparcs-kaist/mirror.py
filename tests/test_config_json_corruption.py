@@ -1,4 +1,5 @@
 """Tests for JSON-corruption guards in mirror/config/__init__.py."""
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,18 +11,13 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Shared fixture that resets global state between tests
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture()
-def corruption_env(
-    tmp_path,
-    monkeypatch,
-    reload_config_factory,
-    reload_package_factory,
-):
+def corruption_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory):
     """Set up file paths and reset mirror globals before each test."""
     config_path = tmp_path / "config.json"
     stat_path = tmp_path / "stat.json"
@@ -48,6 +44,7 @@ def corruption_env(
 # Test 1: corrupt config.json raises ValueError
 # ---------------------------------------------------------------------------
 
+
 def test_load_raises_on_corrupt_config_json(corruption_env):
     """mirror.config.load() must raise ValueError when config.json is not valid JSON."""
     config_path: Path = corruption_env["config_path"]
@@ -68,6 +65,7 @@ def test_load_raises_on_corrupt_config_json(corruption_env):
 # Test 2: corrupt stat.json raises RuntimeError on load
 # ---------------------------------------------------------------------------
 
+
 def test_load_raises_on_corrupt_stat_json(corruption_env):
     """mirror.config.load() must raise RuntimeError when stat.json contains garbage."""
     config_path: Path = corruption_env["config_path"]
@@ -87,6 +85,7 @@ def test_load_raises_on_corrupt_stat_json(corruption_env):
 # ---------------------------------------------------------------------------
 # Test 3: zero-byte stat.json also raises RuntimeError
 # ---------------------------------------------------------------------------
+
 
 def test_load_empty_stat_treated_as_corrupt(corruption_env):
     """A zero-byte stat.json must raise RuntimeError, not silently produce empty data."""
@@ -124,6 +123,7 @@ def test_startup_rebuilds_web_status(corruption_env: dict, previous: str) -> Non
 # ---------------------------------------------------------------------------
 # Test 5: _perform_reload returns error dict when stat.json is corrupt
 # ---------------------------------------------------------------------------
+
 
 def test_validate_candidate_packages_raises_on_corrupt_stat(corruption_env, monkeypatch):
     """_perform_reload must return {status: error} when stat.json becomes corrupt mid-run."""

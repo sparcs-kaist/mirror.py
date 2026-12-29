@@ -1,4 +1,5 @@
 """Packages.__init__ must reject pkgids that collide with reserved attributes."""
+
 import pytest
 
 from mirror.structure import Packages
@@ -32,6 +33,7 @@ def test_packages_class_definition_does_not_apply_dataclass_decorator():
     We verify the explicit __init__ is the one Packages defines.
     """
     import inspect
+
     sig = inspect.signature(Packages.__init__)
     params = list(sig.parameters)
     assert params == ["self", "pkgs"], (

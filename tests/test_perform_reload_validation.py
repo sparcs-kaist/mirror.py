@@ -1,4 +1,5 @@
 """Tests for _perform_reload validation: malformed/invalid config returns error without state mutation."""
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,10 +11,10 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Per-test fixture
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture()
 def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory):
@@ -63,6 +64,7 @@ def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory
 # Test 1: malformed JSON → error, no state change
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_malformed_json_returns_error(val_env):
     """Garbage config.json → _perform_reload returns error without mutating state."""
     config_path: Path = val_env["config_path"]
@@ -89,10 +91,8 @@ def test_perform_reload_malformed_json_returns_error(val_env):
 # Test 2: valid JSON but missing "settings" key → error, no state change
 # ---------------------------------------------------------------------------
 
-def test_perform_reload_missing_settings_block_returns_error(
-    val_env,
-    reload_package_factory,
-):
+
+def test_perform_reload_missing_settings_block_returns_error(val_env, reload_package_factory):
     """Config missing 'settings' dict → error, state unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]
@@ -121,11 +121,7 @@ def test_perform_reload_missing_settings_block_returns_error(
 # ---------------------------------------------------------------------------
 
 
-def test_perform_reload_invalid_pkgid_returns_error(
-    val_env,
-    reload_config_factory,
-    reload_package_factory,
-):
+def test_perform_reload_invalid_pkgid_returns_error(val_env, reload_config_factory, reload_package_factory):
     """Config with a reserved pkgid (starts with '_') → error, state unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]
@@ -154,11 +150,8 @@ def test_perform_reload_invalid_pkgid_returns_error(
 # Test 4: invalid synctype → error, stat file byte-identical (no write)
 # ---------------------------------------------------------------------------
 
-def test_perform_reload_invalid_synctype_no_state_change(
-    val_env,
-    reload_config_factory,
-    reload_package_factory,
-):
+
+def test_perform_reload_invalid_synctype_no_state_change(val_env, reload_config_factory, reload_package_factory):
     """Config with an invalid synctype → error returned, packages and stat unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]

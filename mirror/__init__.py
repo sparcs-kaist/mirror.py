@@ -1,7 +1,9 @@
-import mirror.structure
-
-from pathlib import Path
 import logging
+from pathlib import Path
+
+import mirror.plugin
+import mirror.structure
+import mirror.sync
 
 conf: mirror.structure.Config
 packages: mirror.structure.Packages
@@ -17,6 +19,9 @@ __version__ = "1.4.1"
 STATE_PATH = Path("/var/lib/mirror/")
 RUN_PATH = Path("/var/run/mirror/")
 
-import mirror.sync
-import mirror.plugin
+
+class ConfigurationError(ValueError):
+    """A configuration field has an invalid value or JSON type."""
+
+
 mirror.plugin.load_builtin_plugins()

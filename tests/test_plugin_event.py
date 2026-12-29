@@ -1,4 +1,5 @@
 """Unit tests for event plug-in registration and listener dispatch."""
+
 import pytest
 
 import mirror.event
@@ -12,6 +13,7 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 # ---------------------------------------------------------------------------
 # Event plug-in registration
 # ---------------------------------------------------------------------------
+
 
 def test_event_plugin_setup_called_on_register():
     """setup() must be called immediately when _register_event is invoked."""

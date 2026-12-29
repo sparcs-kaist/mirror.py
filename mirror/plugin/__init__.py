@@ -49,10 +49,11 @@ import importlib
 import importlib.metadata
 import json
 import logging
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, Literal, Optional
+from typing import Literal
 
 import mirror
 
@@ -61,6 +62,7 @@ log = logging.getLogger("mirror")
 # ---------------------------------------------------------------------------
 # StatusOutput
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class StatusOutput:
@@ -78,12 +80,13 @@ class StatusOutput:
     name: str
     default_path: str
     build: Callable
-    config_path_key: Optional[str] = None
+    config_path_key: str | None = None
 
 
 # ---------------------------------------------------------------------------
 # ConfigCreateResult
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class ConfigCreateResult:
@@ -102,6 +105,7 @@ class ConfigCreateResult:
 # ---------------------------------------------------------------------------
 # PluginRecord
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class PluginRecord:
@@ -137,24 +141,25 @@ class PluginRecord:
 
     name: str
     type: Literal["sync", "event", "status"]
-    execute: Optional[Callable] = field(default=None)
-    on_sync_done: Optional[Callable] = field(default=None)
-    setup: Optional[Callable] = field(default=None)
-    extend_stat_fields: Optional[Callable] = field(default=None)
-    extend_web_status_fields: Optional[Callable] = field(default=None)
-    transform_stat_payload: Optional[Callable] = field(default=None)
-    transform_web_status_payload: Optional[Callable] = field(default=None)
-    outputs: Optional[list] = field(default=None)  # list[StatusOutput] — kept generic to avoid forward-ref issues
-    create_config: Optional[Callable] = field(default=None)
-    config_filename: Optional[str] = field(default=None)
-    api_version: Optional[tuple[int, int]] = field(default=None)
+    execute: Callable | None = field(default=None)
+    on_sync_done: Callable | None = field(default=None)
+    setup: Callable | None = field(default=None)
+    extend_stat_fields: Callable | None = field(default=None)
+    extend_web_status_fields: Callable | None = field(default=None)
+    transform_stat_payload: Callable | None = field(default=None)
+    transform_web_status_payload: Callable | None = field(default=None)
+    outputs: list | None = field(default=None)  # list[StatusOutput] — kept generic to avoid forward-ref issues
+    create_config: Callable | None = field(default=None)
+    config_filename: str | None = field(default=None)
+    api_version: tuple[int, int] | None = field(default=None)
 
 
 # ---------------------------------------------------------------------------
 # Factory helpers
 # ---------------------------------------------------------------------------
 
-def _normalize_api_version(name: str, api_version) -> Optional[tuple[int, int]]:
+
+def _normalize_api_version(name: str, api_version: object) -> tuple[int, int] | None:
     """Return a normalized (major, minor) tuple, or None if api_version is None."""
     if api_version is None:
         return None
@@ -186,7 +191,7 @@ def _normalize_api_version(name: str, api_version) -> Optional[tuple[int, int]]:
     return (major, minor)
 
 
-def _is_api_compatible(name: str, api_version: Optional[tuple[int, int]]) -> bool:
+def _is_api_compatible(name: str, api_version: tuple[int, int] | None) -> bool:
     """Return True if the already-normalized api_version is compatible with PLUGIN_API_VERSION."""
     if api_version is None:
         log.warning(
@@ -212,15 +217,7 @@ def _is_api_compatible(name: str, api_version: Optional[tuple[int, int]]) -> boo
     return True
 
 
-def sync_plugin(
-    name: str,
-    execute: Callable,
-    on_sync_done: Optional[Callable] = None,
-    setup: Optional[Callable] = None,
-    create_config: Optional[Callable] = None,
-    config_filename: Optional[str] = None,
-    api_version: Optional[tuple[int, int]] = None,
-) -> PluginRecord:
+def sync_plugin(name: str, execute: Callable, on_sync_done: Callable | None = None, setup: Callable | None = None, create_config: Callable | None = None, config_filename: str | None = None, api_version: tuple[int, int] | None = None) -> PluginRecord:
     """Build a PluginRecord for a sync plug-in with contract validation.
 
     Args:
@@ -270,13 +267,7 @@ def sync_plugin(
     )
 
 
-def event_plugin(
-    name: str,
-    setup: Callable,
-    create_config: Optional[Callable] = None,
-    config_filename: Optional[str] = None,
-    api_version: Optional[tuple[int, int]] = None,
-) -> PluginRecord:
+def event_plugin(name: str, setup: Callable, create_config: Callable | None = None, config_filename: str | None = None, api_version: tuple[int, int] | None = None) -> PluginRecord:
     """Build a PluginRecord for an event plug-in with contract validation.
 
     Args:
@@ -314,18 +305,7 @@ def event_plugin(
     )
 
 
-def status_plugin(
-    name: str,
-    extend_stat_fields: Optional[Callable] = None,
-    extend_web_status_fields: Optional[Callable] = None,
-    transform_stat_payload: Optional[Callable] = None,
-    transform_web_status_payload: Optional[Callable] = None,
-    outputs: Optional[list] = None,
-    setup: Optional[Callable] = None,
-    create_config: Optional[Callable] = None,
-    config_filename: Optional[str] = None,
-    api_version: Optional[tuple[int, int]] = None,
-) -> PluginRecord:
+def status_plugin(name: str, extend_stat_fields: Callable | None = None, extend_web_status_fields: Callable | None = None, transform_stat_payload: Callable | None = None, transform_web_status_payload: Callable | None = None, outputs: list | None = None, setup: Callable | None = None, create_config: Callable | None = None, config_filename: str | None = None, api_version: tuple[int, int] | None = None) -> PluginRecord:
     """Build a PluginRecord for a status plug-in with contract validation.
 
     Args:
@@ -362,26 +342,20 @@ def status_plugin(
         raise TypeError(
             "status_plugin requires at least one of extend_*, transform_*, or outputs"
         )
-    if extend_stat_fields is not None and not callable(extend_stat_fields):
-        raise TypeError(
-            f"status_plugin '{name}': extend_stat_fields must be callable, "
-            f"got {type(extend_stat_fields)!r}"
-        )
-    if extend_web_status_fields is not None and not callable(extend_web_status_fields):
-        raise TypeError(
-            f"status_plugin '{name}': extend_web_status_fields must be callable, "
-            f"got {type(extend_web_status_fields)!r}"
-        )
-    if transform_stat_payload is not None and not callable(transform_stat_payload):
-        raise TypeError(
-            f"status_plugin '{name}': transform_stat_payload must be callable, "
-            f"got {type(transform_stat_payload)!r}"
-        )
-    if transform_web_status_payload is not None and not callable(transform_web_status_payload):
-        raise TypeError(
-            f"status_plugin '{name}': transform_web_status_payload must be callable, "
-            f"got {type(transform_web_status_payload)!r}"
-        )
+    callable_fields = {
+        "extend_stat_fields": extend_stat_fields,
+        "extend_web_status_fields": extend_web_status_fields,
+        "transform_stat_payload": transform_stat_payload,
+        "transform_web_status_payload": transform_web_status_payload,
+        "setup": setup,
+        "create_config": create_config,
+    }
+    for field_name, value in callable_fields.items():
+        if value is not None and not callable(value):
+            raise TypeError(
+                f"status_plugin '{name}': {field_name} must be callable or None, "
+                f"got {type(value)!r}"
+            )
     if outputs is not None:
         for item in outputs:
             if not isinstance(item, StatusOutput):
@@ -389,14 +363,6 @@ def status_plugin(
                     f"status_plugin '{name}': each item in outputs must be a StatusOutput instance, "
                     f"got {type(item)!r}"
                 )
-    if setup is not None and not callable(setup):
-        raise TypeError(
-            f"status_plugin '{name}': setup must be callable or None, got {type(setup)!r}"
-        )
-    if create_config is not None and not callable(create_config):
-        raise TypeError(
-            f"status_plugin '{name}': create_config must be callable or None, got {type(create_config)!r}"
-        )
     norm_api_version = _normalize_api_version(name, api_version)
     return PluginRecord(
         name=name,
@@ -423,8 +389,8 @@ _registry: dict[str, PluginRecord] = {}
 _BUILTIN_NAMES: set[str] = set()
 _status_stat_hooks: list[tuple[str, Callable]] = []
 _status_web_hooks: list[tuple[str, Callable]] = []
-_stat_transform_owner: Optional[tuple] = None  # (plugin_name, callable)
-_web_status_transform_owner: Optional[tuple] = None  # (plugin_name, callable)
+_stat_transform_owner: tuple | None = None  # (plugin_name, callable)
+_web_status_transform_owner: tuple | None = None  # (plugin_name, callable)
 _status_outputs: dict = {}  # output_name -> (plugin_name, StatusOutput)
 
 # Hard-coded built-in entry-point references (module_path:attr)
@@ -444,6 +410,7 @@ _BUILTIN_ENTRY_POINTS: list[tuple[str, str]] = [
 # ---------------------------------------------------------------------------
 # Internal registration helpers
 # ---------------------------------------------------------------------------
+
 
 def _register_sync(record: PluginRecord) -> None:
     """Register a sync plug-in into the registry and mirror.sync namespace.
@@ -502,6 +469,24 @@ def _register_event(record: PluginRecord) -> None:
         raise
 
 
+def _validate_output_names(record: PluginRecord) -> None:
+    """Reject duplicate or claimed output names before registering any hooks."""
+    if not record.outputs:
+        return
+    seen_names: set[str] = set()
+    for out in record.outputs:
+        if out.name in seen_names:
+            raise ValueError(
+                f"status_plugin '{record.name}': duplicate output name '{out.name}' "
+                "within the same plug-in's outputs list"
+            )
+        seen_names.add(out.name)
+        if out.name in _status_outputs:
+            raise ValueError(
+                f"output '{out.name}' already owned by '{_status_outputs[out.name][0]}'"
+            )
+
+
 def _register_status(record: PluginRecord) -> None:
     """Register a status plug-in and append its hooks to the hook lists.
 
@@ -532,19 +517,7 @@ def _register_status(record: PluginRecord) -> None:
         raise ValueError(
             f"web_status transform already owned by '{_web_status_transform_owner[0]}'"
         )
-    if record.outputs:
-        seen_names: set[str] = set()
-        for out in record.outputs:
-            if out.name in seen_names:
-                raise ValueError(
-                    f"status_plugin '{record.name}': duplicate output name '{out.name}' "
-                    "within the same plug-in's outputs list"
-                )
-            seen_names.add(out.name)
-            if out.name in _status_outputs:
-                raise ValueError(
-                    f"output '{out.name}' already owned by '{_status_outputs[out.name][0]}'"
-                )
+    _validate_output_names(record)
 
     # Phase 2: mutate atomically — all validation passed.
     _registry[record.name] = record
@@ -597,6 +570,7 @@ def _unregister(name: str) -> None:
     # Clean sync methods.
     if record.type == "sync":
         import mirror.sync
+
         if name in mirror.sync.methods:
             mirror.sync.methods.remove(name)
 
@@ -612,6 +586,7 @@ _REGISTER_DISPATCH: dict[str, Callable[[PluginRecord], None]] = {
 # Phase A — built-in plug-ins
 # ---------------------------------------------------------------------------
 
+
 def load_builtin_plugins() -> None:
     """Phase A: import and register all built-in sync plug-ins.
 
@@ -621,8 +596,6 @@ def load_builtin_plugins() -> None:
     a successful import that yields a malformed PluginRecord raises immediately
     (that is a programmer error, not a deployment error).
     """
-    global _BUILTIN_NAMES
-
     for module_path, attr in _BUILTIN_ENTRY_POINTS:
         try:
             mod = importlib.import_module(module_path)
@@ -640,7 +613,7 @@ def load_builtin_plugins() -> None:
 
         record = factory()
         if not isinstance(record, PluginRecord):
-            raise RuntimeError(
+            raise TypeError(
                 f"Built-in plug-in {module_path}:{attr}() must return a PluginRecord, "
                 f"got {type(record)!r}"
             )
@@ -655,13 +628,15 @@ def load_builtin_plugins() -> None:
                 record.setup()
             except Exception as exc:
                 log.warning(
-                    "Built-in plug-in %r setup() raised: %s", record.name, exc
+                    "Built-in plug-in %r setup() raised: %s", record.name, exc,
+                    exc_info=mirror.debug,
                 )
 
 
 # ---------------------------------------------------------------------------
 # Phase B — external plug-ins + config-based disabling
 # ---------------------------------------------------------------------------
+
 
 @contextmanager
 def startup_plugins(settings: dict) -> Iterator[None]:
@@ -739,7 +714,7 @@ def load_external_plugins(plugin_settings: dict) -> None:
     for group in ("mirror.sync", "mirror.event", "mirror.status"):
         try:
             eps = importlib.metadata.entry_points(group=group)
-        except Exception as exc:
+        except (AttributeError, ImportError, OSError) as exc:
             log.warning("Failed to query entry-point group %r: %s", group, exc)
             continue
 
@@ -763,6 +738,7 @@ def load_external_plugins(plugin_settings: dict) -> None:
                 log.warning(
                     "Failed to load entry point %r from group %r: %s",
                     ep.name, group, exc,
+                    exc_info=mirror.debug,
                 )
                 continue
 
@@ -779,6 +755,7 @@ def load_external_plugins(plugin_settings: dict) -> None:
                 log.warning(
                     "Entry point %r (group=%r) factory() raised: %s",
                     ep.name, group, exc,
+                    exc_info=mirror.debug,
                 )
                 continue
 
@@ -823,7 +800,8 @@ def load_external_plugins(plugin_settings: dict) -> None:
             record.setup()
         except Exception as exc:
             log.warning(
-                "External plug-in %r setup() raised: %s", record.name, exc
+                "External plug-in %r setup() raised: %s", record.name, exc,
+                exc_info=mirror.debug,
             )
 
 
@@ -831,7 +809,8 @@ def load_external_plugins(plugin_settings: dict) -> None:
 # Public utility
 # ---------------------------------------------------------------------------
 
-def _resolve_plugin_config_path(record: PluginRecord) -> "Path | None":
+
+def _resolve_plugin_config_path(record: PluginRecord) -> Path | None:
     """Resolve the filesystem path for a plug-in's per-plugin config file.
 
     The path is resolved relative to the directory containing the main
@@ -863,7 +842,7 @@ def _resolve_plugin_config_path(record: PluginRecord) -> "Path | None":
     return Path(config_path).parent / filename
 
 
-def get_record(name: str) -> "PluginRecord | None":
+def get_record(name: str) -> PluginRecord | None:
     """Return the registered PluginRecord for the given plug-in name, or None.
 
     Args:

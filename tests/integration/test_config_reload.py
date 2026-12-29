@@ -7,11 +7,11 @@ result logged to mirror.log). Both paths are exercised here.
 """
 
 import concurrent.futures
-from contextlib import contextmanager
-from copy import deepcopy
 import json
 import subprocess
 import time
+from contextlib import contextmanager
+from copy import deepcopy
 
 import pytest
 
@@ -625,6 +625,7 @@ def test_concurrent_cli_reloads(mirror_stack):
             ["docker", "exec", "mirror", "mirror", "config", "reload"],
             capture_output=True,
             text=True,
+            check=False,
         )
 
     try:

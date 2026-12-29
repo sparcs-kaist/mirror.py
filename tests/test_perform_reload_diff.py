@@ -1,4 +1,5 @@
 """Tests for mirror.config._perform_reload diff classification and sanitization."""
+
 import json
 import time
 from pathlib import Path
@@ -11,10 +12,10 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Shared config builders
 # ---------------------------------------------------------------------------
+
 
 def _make_pkg_entry(pkgid: str, src: str = "rsync://src/a", syncrate: str = "PT1H") -> dict:
     return {
@@ -50,6 +51,7 @@ def make_config(reload_settings_factory):
 # Per-test fixture: set up a known starting state in mirror.config globals
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture()
 def reload_env(tmp_path, monkeypatch, make_config):
     """Initialize mirror.config global state with a single known package."""
@@ -58,6 +60,7 @@ def reload_env(tmp_path, monkeypatch, make_config):
     # Use sys.modules directly — import-as returns the attribute (which may be a mock);
     # sys.modules["mirror.toolbox"] always returns the real module object.
     import sys as _sys
+
     _real_toolbox = _sys.modules["mirror.toolbox"]
     monkeypatch.setattr(mirror, "toolbox", _real_toolbox, raising=False)
 
@@ -116,6 +119,7 @@ def reload_env(tmp_path, monkeypatch, make_config):
 # Helper: write a new config to disk
 # ---------------------------------------------------------------------------
 
+
 def _write_config(env: dict, packages: dict, **settings_overrides) -> None:
     tmp_path = env["tmp_path"]
     new_cfg = env["make_config"](tmp_path, packages, **settings_overrides)
@@ -125,6 +129,7 @@ def _write_config(env: dict, packages: dict, **settings_overrides) -> None:
 # ---------------------------------------------------------------------------
 # Test 1: no changes → empty diff
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_no_changes(reload_env):
     """Identical config → added/removed/modified are all empty, status=ok."""
@@ -141,6 +146,7 @@ def test_perform_reload_no_changes(reload_env):
 # ---------------------------------------------------------------------------
 # Test 2: detect added package
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_detects_added_package(reload_env):
     """Config with a new pkgid → result['added'] contains it."""
@@ -160,6 +166,7 @@ def test_perform_reload_detects_added_package(reload_env):
 # ---------------------------------------------------------------------------
 # Test 3: detect removed package (idle)
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_detects_removed_package(reload_env):
     """Config without an existing idle pkg → result['removed'] contains it, no kill."""
@@ -196,6 +203,7 @@ def test_reload_hides_package_only_in_web_status(reload_env: dict) -> None:
 # ---------------------------------------------------------------------------
 # Test 4: detect modified package
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_detects_modified_package(reload_env):
     """Changing syncrate of an existing pkg → result['modified'] contains it."""
@@ -284,6 +292,7 @@ def test_reload_keeps_completion_before_async_save(reload_env: dict, monkeypatch
 # Test 5: path-setting change → warns and ignores
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_path_setting_change_warns_and_ignores(reload_env):
     """Changed socket_path/logfolder emits warnings but runtime values are unchanged."""
     original_socket = mirror.config.SOCKET_PATH
@@ -312,6 +321,7 @@ def test_perform_reload_path_setting_change_warns_and_ignores(reload_env):
 # Test 6: plugin-config change → warns and ignores
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_plugin_change_warns_and_ignores(reload_env):
     """Changed plugins block emits a warning; the plugin registry is untouched."""
     import mirror.plugin
@@ -337,6 +347,7 @@ def test_perform_reload_plugin_change_warns_and_ignores(reload_env):
 # ---------------------------------------------------------------------------
 # Test 7: kills removed in-flight package
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
     """Removed pkg with in-flight sync → stop_command called, killed_inflight set."""
@@ -374,6 +385,7 @@ def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
 # ---------------------------------------------------------------------------
 # Test 8: in-flight kill timeout
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     """stop_command called but sync never clears → pkg appears in killed_timeout."""
@@ -505,7 +517,7 @@ def test_remove_during_preparation_waits_for_completion(reload_env, monkeypatch,
     mirror.sync.on_sync_done(pkg.pkgid, success, 0 if success else 1)
     record.on_sync_done.assert_called_once()
     mirror.config._on_package_status_update()
-    assert (pkg.pkgid in mirror.packages.keys()) == restore
+    assert (pkg.pkgid in mirror.packages) == restore
     assert (pkg.pkgid in mirror.status["lists"]) == restore
     assert (pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]) == restore
 

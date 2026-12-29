@@ -1,5 +1,6 @@
 """Unit tests for status plug-in field contribution in save_stat_data() and
 generate_and_save_web_status()."""
+
 import json
 import logging
 import stat
@@ -23,10 +24,10 @@ from mirror.plugin import (
 )
 from mirror.structure import Package, PackageSettings, PluginSettings
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_package(pkgid: str = "pkg1") -> Package:
     settings = PackageSettings(hidden=False, src="rsync://example.com/debian", dst="/srv/debian", options={})
@@ -62,6 +63,7 @@ def _make_conf(name: str = "test-mirror") -> MagicMock:
 # Fixture: restore plug-in state after each test
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def _restore_plugin_state():
     """Snapshot all plug-in state stores and restore them after each test.
@@ -91,6 +93,7 @@ def _restore_plugin_state():
 # ---------------------------------------------------------------------------
 # save_stat_data — stat hooks
 # ---------------------------------------------------------------------------
+
 
 def test_two_status_plugins_contribute_independently(tmp_path, monkeypatch):
     """Two status plug-ins writing different fields both appear under their own key."""
@@ -181,6 +184,7 @@ def test_raising_hook_does_not_abort_save(tmp_path, monkeypatch, caplog):
 # generate_and_save_web_status — web hooks
 # ---------------------------------------------------------------------------
 
+
 def test_web_status_hook_contributes_under_plugin_name(tmp_path, monkeypatch):
     """Web status hooks appear nested under web_status[pkg_id]['plugins'][plugin_name]."""
     status_file = tmp_path / "status.json"
@@ -233,6 +237,7 @@ def test_two_web_hooks_independent(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # New tests — transform, StatusOutput, _unregister, atomic write
 # ---------------------------------------------------------------------------
+
 
 def test_transform_stat_payload_after_extend(tmp_path: Path, monkeypatch) -> None:
     """extend_stat_fields runs first, then transform_stat_payload sees the extended dict."""
@@ -618,8 +623,9 @@ def test_unregister_cleans_all_state(tmp_path: Path) -> None:
 
 def test_unregister_sync_removes_from_methods() -> None:
     """_unregister a sync plug-in removes it from mirror.sync.methods."""
-    record = sync_plugin(name="test-sync", execute=lambda p, l: None)
+    record = sync_plugin(name="test-sync", execute=lambda package, logger: None)
     from mirror.plugin import _register_sync
+
     _register_sync(record)
 
     assert "test-sync" in mirror.sync.methods

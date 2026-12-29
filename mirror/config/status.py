@@ -1,4 +1,3 @@
-
 DEFAULT_STATUS = {
     "lastupdate": 17535432060580.473,
     "mirrorname": "KAIST FTP TEST",
@@ -8,7 +7,7 @@ DEFAULT_STATUS = {
         "almalinux",
         "openwrt",
         "rpmfusion",
-        "tinycorelinux-tc"
+        "tinycorelinux-tc",
     ],
     "mirror": {
         "name": "KAIST FTP TEST Mirror",
