@@ -20,10 +20,10 @@ from mirror.sync.debmirror import (
     plugin,
 )
 
-
 # ---------------------------------------------------------------------------
 # Delegation / preflight / lifecycle-invariant tests (worker-boundary level)
 # ---------------------------------------------------------------------------
+
 
 class TestSyncDebmirrorDelegation(unittest.TestCase):
     def setUp(self):
@@ -101,9 +101,7 @@ class TestSyncDebmirrorDelegation(unittest.TestCase):
     @patch("mirror.socket.worker.execute_command")
     @patch("mirror.sync.on_sync_done")
     @patch("mirror.toolbox.command_exists", return_value=False)
-    def test_preflight_missing_binary_routes_to_on_sync_done(
-        self, mock_command_exists, mock_on_sync_done, mock_execute_command
-    ):
+    def test_preflight_missing_binary_routes_to_on_sync_done(self, mock_command_exists, mock_on_sync_done, mock_execute_command):
         mock_logger = MagicMock()
         mock_logger.handlers = []
 
@@ -250,8 +248,8 @@ class TestDebmirrorPlugin(unittest.TestCase):
 # build_command — pure unit tests
 # ---------------------------------------------------------------------------
 
-def _make_pkg(src="http://deb.debian.org/debian", dst="/srv/mirror/debian",
-              options=None, pkgid="debmirror-test"):
+
+def _make_pkg(src="http://deb.debian.org/debian", dst="/srv/mirror/debian", options=None, pkgid="debmirror-test"):
     """Build a MagicMock package suitable for build_command() unit tests."""
     pkg = MagicMock()
     pkg.pkgid = pkgid
@@ -263,6 +261,7 @@ def _make_pkg(src="http://deb.debian.org/debian", dst="/srv/mirror/debian",
 
 
 # --- src parsing ---
+
 
 def test_build_command_http_src_parsing():
     argv, _ = build_command(_make_pkg(src="http://deb.debian.org/debian"))
@@ -360,6 +359,7 @@ def test_build_command_src_option_overrides():
 
 # --- source / nosource ---
 
+
 def test_build_command_default_nosource():
     argv, _ = build_command(_make_pkg())
     assert "--nosource" in argv
@@ -373,6 +373,7 @@ def test_build_command_source_opt_in():
 
 
 # --- GPG ---
+
 
 def test_build_command_gpg_default_with_keyring():
     keyring = "/usr/share/keyrings/debian-archive-keyring.gpg"
@@ -430,6 +431,7 @@ def test_build_command_ignore_missing_release_flag():
 
 # --- cleanup ---
 
+
 def test_build_command_cleanup_default_postcleanup():
     argv, _ = build_command(_make_pkg())
     assert "--postcleanup" in argv
@@ -451,6 +453,7 @@ def test_build_command_cleanup_invalid_raises():
 
 
 # --- diff / rsync-extra enums ---
+
 
 def test_build_command_diff_enum():
     argv, _ = build_command(_make_pkg(options={"dist": "bookworm", "diff": "use"}))
@@ -474,6 +477,7 @@ def test_build_command_rsync_extra_invalid_raises():
 
 # --- DI options ---
 
+
 def test_build_command_di_options():
     argv, _ = build_command(_make_pkg(options={
         "dist": "bookworm", "di_dist": ["bookworm"], "di_arch": "amd64",
@@ -483,6 +487,7 @@ def test_build_command_di_options():
 
 
 # --- filter regexes ---
+
 
 def test_build_command_filter_regexes():
     argv, _ = build_command(_make_pkg(options={
@@ -500,6 +505,7 @@ def test_build_command_filter_regexes():
 
 # --- proxy / passive ---
 
+
 def test_build_command_proxy_and_passive():
     argv, _ = build_command(_make_pkg(options={
         "dist": "bookworm", "proxy": "http://proxy.example.org:3128", "passive": True,
@@ -514,6 +520,7 @@ def test_build_command_proxy_with_whitespace_raises():
 
 
 # --- auth ---
+
 
 def test_build_command_ftp_password_uses_reserved_environment():
     argv, env = build_command(_make_pkg(
@@ -599,6 +606,7 @@ def test_build_command_http_auth_not_emitted_and_pure(caplog):
 
 # --- rsync-options / timeout / rename / symlinks ---
 
+
 def test_build_command_rsync_options_passthrough():
     argv, _ = build_command(_make_pkg(options={"dist": "bookworm", "rsync_options": "--bwlimit=1000"}))
     assert argv[argv.index("--rsync-options") + 1] == "--bwlimit=1000"
@@ -629,6 +637,7 @@ def test_build_command_allow_dist_rename_and_omit_symlinks():
 
 # --- positional dst ---
 
+
 def test_build_command_dst_is_last_argument():
     argv, _ = build_command(_make_pkg(dst="/srv/mirror/debian"))
     assert argv[-1] == "/srv/mirror/debian"
@@ -640,6 +649,7 @@ def test_build_command_relative_dst_raises():
 
 
 # --- validation routing ---
+
 
 def test_build_command_bad_method_raises():
     with pytest.raises(ValueError):
@@ -677,6 +687,7 @@ def test_build_command_rejects_explicit_empty_or_invalid_selection(key, value):
 # ---------------------------------------------------------------------------
 # _redact_command
 # ---------------------------------------------------------------------------
+
 
 def test_redact_command_masks_passwd_value():
     argv = ["debmirror", "--method", "ftp", "--user", "anon", "--passwd", "secret", "/dst"]

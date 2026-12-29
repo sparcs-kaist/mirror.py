@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -18,11 +19,7 @@ import pytest
 from mirror.sync import debmirror as discovery
 
 
-def _release(
-    codename: str = "bookworm",
-    components: str = "main contrib",
-    architectures: str = "amd64 all",
-) -> bytes:
+def _release(codename: str = "bookworm", components: str = "main contrib", architectures: str = "amd64 all") -> bytes:
     return (
         f"Suite: stable\nCodename: {codename}\n"
         f"Components: {components}\nArchitectures: {architectures}\n"
@@ -76,9 +73,7 @@ def test_explicit_dimensions_are_preserved_independently(tmp_path: Path) -> None
     assert _flag(result, "--arch") == "amd64,arm64"
 
 
-def test_complete_native_command_does_no_io_and_parser_respects_filter_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_complete_native_command_does_no_io_and_parser_respects_filter_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(discovery, "_fetch", MagicMock(side_effect=AssertionError("unexpected I/O")))
     argv = _argv(
         tmp_path,
@@ -95,9 +90,7 @@ def test_complete_native_command_does_no_io_and_parser_respects_filter_values(
     ("architectures", "source", "expected"),
     [("all", False, "none"), ("source", True, "none")],
 )
-def test_non_binary_archives_select_none(
-    tmp_path: Path, architectures: str, source: bool, expected: str
-) -> None:
+def test_non_binary_archives_select_none(tmp_path: Path, architectures: str, source: bool, expected: str) -> None:
     _write_release(tmp_path, "bookworm", _release(architectures=architectures))
     argv = _argv(tmp_path, "--dist", "bookworm", "--section", "main")
     if source:
@@ -113,9 +106,7 @@ def test_source_only_archive_requires_source_option(tmp_path: Path) -> None:
         discovery.resolve_command(_argv(tmp_path, "--dist", "bookworm", "--section", "main"))
 
 
-def test_automatic_dist_skips_only_missing_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_automatic_dist_skips_only_missing_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(discovery, "_list_distributions", lambda options: ("missing", "bookworm"))
     monkeypatch.setattr(
         discovery,
@@ -130,9 +121,7 @@ def test_automatic_dist_skips_only_missing_metadata(
     assert _flag(result, "--dist") == "bookworm"
 
 
-def test_signature_failure_is_not_treated_as_missing_distribution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_signature_failure_is_not_treated_as_missing_distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(discovery, "_list_distributions", lambda options: ("bookworm",))
     monkeypatch.setattr(
         discovery, "_read_release", MagicMock(side_effect=discovery.DiscoveryError("signature failed"))
@@ -183,9 +172,7 @@ def test_missing_release_signature_fails_explicitly(monkeypatch: pytest.MonkeyPa
         discovery._read_release(options, "bookworm")
 
 
-def test_ignore_release_gpg_uses_metadata_after_failed_verification(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ignore_release_gpg_uses_metadata_after_failed_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "https", "--host", "repo.example", "--root", "debian",
          "--check-gpg", "--ignore-release-gpg", "--nosource", "/mirror"]
@@ -255,9 +242,7 @@ def test_release_rejects_reserved_none_architecture(tmp_path: Path) -> None:
         discovery.resolve_command(_argv(tmp_path))
 
 
-def test_http_listing_accepts_only_same_origin_direct_children(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_listing_accepts_only_same_origin_direct_children(monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "https", "--host", "repo.example", "--root", "debian",
          "--no-check-gpg", "--nosource", "/mirror"]
@@ -285,9 +270,7 @@ def test_https_redirect_handler_rejects_downgrade() -> None:
         )
 
 
-def test_ftp_proxy_routes_listing_and_fetch_through_url_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ftp_proxy_routes_listing_and_fetch_through_url_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     argv = [
         "debmirror", "--method", "ftp", "--host", "repo.example", "--root", "debian",
         "--proxy", "http://proxy.example", "--no-check-gpg", "--nosource", str(tmp_path),
@@ -304,12 +287,7 @@ def test_ftp_proxy_routes_listing_and_fetch_through_url_transport(
     ("message", "error_type"),
     [("550 No such file", discovery.ResourceMissing), ("550 Permission denied", discovery.DiscoveryError)],
 )
-def test_ftp_fetch_distinguishes_missing_from_permission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    message: str,
-    error_type: type[Exception],
-) -> None:
+def test_ftp_fetch_distinguishes_missing_from_permission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, error_type: type[Exception]) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "ftp", "--host", "repo.example", "--root", "debian",
          "--no-check-gpg", "--nosource", str(tmp_path)]
@@ -322,9 +300,7 @@ def test_ftp_fetch_distinguishes_missing_from_permission(
         discovery._ftp_fetch(options, "dists/bookworm/InRelease")
 
 
-def test_http_fetch_distinguishes_missing_from_forbidden(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_http_fetch_distinguishes_missing_from_forbidden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "https", "--host", "repo.example", "--root", "debian",
          "--no-check-gpg", "--nosource", str(tmp_path)]
@@ -339,9 +315,7 @@ def test_http_fetch_distinguishes_missing_from_forbidden(
         discovery._http_open(options, "dists/bookworm/InRelease")
 
 
-def test_rsync_fetch_requires_successful_parent_listing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_rsync_fetch_requires_successful_parent_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "rsync", "--host", "repo.example", "--root", "debian",
          "--no-check-gpg", "--nosource", str(tmp_path)]
@@ -356,6 +330,22 @@ def test_rsync_fetch_requires_successful_parent_listing(
         discovery._rsync_fetch(options, "dists/bookworm/InRelease")
 
 
+def test_metadata_command_preserves_arguments_and_parent_limit() -> None:
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    expected = discovery._MAX_METADATA_SIZE
+    if before[0] != resource.RLIM_INFINITY:
+        expected = min(expected, before[0])
+    command = [
+        sys.executable, "-c",
+        "import resource, sys; print(resource.getrlimit(resource.RLIMIT_FSIZE)[0], sys.argv[1])",
+        "a path; with spaces",
+    ]
+    result = discovery._run_process(command, 10, subprocess.PIPE)
+    assert result.returncode == 0
+    assert result.stdout == f"{expected} a path; with spaces\n".encode()
+    assert resource.getrlimit(resource.RLIMIT_FSIZE) == before
+
+
 def test_subprocess_file_output_is_limited() -> None:
     command = [
         sys.executable,
@@ -363,7 +353,7 @@ def test_subprocess_file_output_is_limited() -> None:
         f"import sys; sys.stdout.buffer.write(b'x' * ({discovery._MAX_METADATA_SIZE} + 1))",
     ]
     with tempfile.TemporaryFile() as output:
-        result = discovery._run_process(command, 10, output)
+        result = discovery._run_process(command, 10, output.fileno())
         assert result.returncode != 0
         assert output.tell() <= discovery._MAX_METADATA_SIZE
 
@@ -391,9 +381,7 @@ def test_local_listing_does_not_follow_symlink_outside_root(tmp_path: Path) -> N
     assert discovery._file_list(options) == ()
 
 
-def test_gpgv_uses_explicit_keyrings_and_inherited_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_gpgv_uses_explicit_keyrings_and_inherited_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(
         ["debmirror", "--method", "file", "--root", str(tmp_path), "--check-gpg",
          "--keyring", "/keys/one.gpg", "--keyring=/keys/two.gpg", "--nosource", "/mirror"]
@@ -453,9 +441,7 @@ def test_main_pops_ftp_password_and_passes_it_explicitly(monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize("returncode", [0, 7])
-def test_native_run_isolates_config_and_removes_it_after_exit(
-    monkeypatch: pytest.MonkeyPatch, returncode: int,
-) -> None:
+def test_native_run_isolates_config_and_removes_it_after_exit(monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
     paths = []
 
     def start(command: list[str], **kwargs: object) -> MagicMock:

@@ -16,7 +16,6 @@ from .helpers import (
     write_container_config,
 )
 
-
 PACKAGE_ID = "debmirror-test"
 FIXTURE_CONTAINER = "apt-fixture"
 FIXTURE_PATH = Path(__file__).parent / "docker" / "apt-fixture"
@@ -71,12 +70,7 @@ def _tamper_metadata() -> None:
     run_fixture_python(FIXTURE_CONTAINER, script)
 
 
-def _wait_for_completion(
-    mirror_stack: Any,
-    previous_lastsync: float,
-    expected_status: str,
-    timeout: float = 120,
-) -> float:
+def _wait_for_completion(mirror_stack: Any, previous_lastsync: float, expected_status: str, timeout: float = 120) -> float:
     """Wait for a new debmirror completion with the expected terminal status."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -287,9 +281,7 @@ def test_debmirror_signature_failure_preserves_mirror_and_recovers(mirror_stack:
 
 
 @pytest.mark.integration
-def test_explicit_allonly_dist_bypasses_listing_and_uses_arch_none(
-    mirror_stack: Any,
-) -> None:
+def test_explicit_allonly_dist_bypasses_listing_and_uses_arch_none(mirror_stack: Any) -> None:
     """A denied listing fails auto discovery, while explicit all-only dist works."""
     destination = mirror_stack.publish_dir / PACKAGE_ID
     preserved = destination / "pool/main/m/mirror-test/mirror-test_1.0_amd64.deb"
@@ -316,9 +308,7 @@ def test_explicit_allonly_dist_bypasses_listing_and_uses_arch_none(
 
 
 @pytest.mark.integration
-def test_partial_dist_listing_preserves_existing_distributions(
-    mirror_stack: Any,
-) -> None:
+def test_partial_dist_listing_preserves_existing_distributions(mirror_stack: Any) -> None:
     """A partial successful listing cannot clean an existing distribution."""
     destination = mirror_stack.publish_dir / PACKAGE_ID
     release = destination / "dists/bullseye/Release"

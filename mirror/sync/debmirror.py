@@ -1,6 +1,6 @@
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 import mirror.toolbox
 
@@ -11,7 +11,6 @@ import logging
 import os
 import posixpath
 import re
-import resource
 import shlex
 import signal
 import subprocess
@@ -21,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,7 +99,6 @@ class ReleaseMetadata:
 
 def setup(path: Path, package: mirror.structure.Package) -> None:
     """Prepare the sync environment (no-op for debmirror)."""
-    pass
 
 
 def execute(package: mirror.structure.Package, logger: logging.Logger, trigger: str = "auto") -> None:
@@ -161,7 +160,7 @@ def execute(package: mirror.structure.Package, logger: logging.Logger, trigger: 
             log_path=log_path,
         )
     except Exception as e:
-        logger.error(f"Sync for {package.pkgid} failed: {e}")
+        logger.error(f"Sync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
@@ -176,7 +175,7 @@ def _validate_control_characters(value: str, label: str) -> str:
 def _validate_token(value: str, label: str, pattern: re.Pattern[str]) -> str:
     """Validate a non-empty option token that cannot be mistaken for a flag."""
     if not isinstance(value, str):
-        raise ValueError(f"debmirror {label}: must be a string, got {type(value)!r}")
+        raise mirror.ConfigurationError(f"debmirror {label}: must be a string, got {type(value)!r}")
     value = _validate_control_characters(value, label)
     if not value:
         raise ValueError(f"debmirror {label}: must not be empty")
@@ -194,7 +193,7 @@ def _join_option_values(value: str | list[str], label: str, pattern: re.Pattern[
     elif isinstance(value, list):
         items = value
     else:
-        raise ValueError(f"debmirror {label}: must be a string or list of strings")
+        raise mirror.ConfigurationError(f"debmirror {label}: must be a string or list of strings")
     if not items:
         raise ValueError(f"debmirror {label}: must not be empty")
     return ",".join(_validate_token(item, label, pattern) for item in items)
@@ -214,7 +213,7 @@ def _validate_keyring(path: str) -> str:
     about) in execute(), which already performs I/O.
     """
     if not isinstance(path, str):
-        raise ValueError(f"debmirror keyring: must be a string, got {type(path)!r}")
+        raise mirror.ConfigurationError(f"debmirror keyring: must be a string, got {type(path)!r}")
     path = _validate_control_characters(path, "keyring")
     if not path:
         raise ValueError("debmirror keyring: must not be empty")
@@ -226,7 +225,7 @@ def _validate_keyring(path: str) -> str:
 def _validate_dst(dst: str) -> str:
     """Validate the mirrordir positional: str, no control chars, absolute path."""
     if not isinstance(dst, str):
-        raise ValueError(f"debmirror dst: must be a string, got {type(dst)!r}")
+        raise mirror.ConfigurationError(f"debmirror dst: must be a string, got {type(dst)!r}")
     dst = _validate_control_characters(dst, "dst")
     if not dst or not Path(dst).is_absolute():
         raise ValueError(f"debmirror dst: must be a non-empty absolute path, got {dst!r}")
@@ -241,21 +240,39 @@ def _extend_filter_args(argv: list[str], options: dict, key: str, flag: str) -> 
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, list):
-        raise ValueError(f"debmirror {key}: must be a string or list of strings")
+        raise mirror.ConfigurationError(f"debmirror {key}: must be a string or list of strings")
     for item in values:
         if not isinstance(item, str):
-            raise ValueError(f"debmirror {key}: each item must be a string")
+            raise mirror.ConfigurationError(f"debmirror {key}: each item must be a string")
         argv.extend([flag, _validate_control_characters(item, key)])
 
 
 def _validate_file_root(root: str) -> str:
     """Validate an absolute local archive root for debmirror's file method."""
     if not isinstance(root, str):
-        raise ValueError(f"debmirror root: must be a string, got {type(root)!r}")
+        raise mirror.ConfigurationError(f"debmirror root: must be a string, got {type(root)!r}")
     root = _validate_control_characters(root, "root")
     if not root or not Path(root).is_absolute():
         raise ValueError(f"debmirror root: file method requires an absolute path, got {root!r}")
     return root
+
+
+def _parse_file_src(parsed: urllib.parse.ParseResult | None, options: dict) -> tuple[str, None, str]:
+    """Validate a local file repository source."""
+    if parsed is None or parsed.scheme != "file":
+        raise ValueError("debmirror src: file method requires a file: URL")
+    if "host" in options:
+        raise ValueError("debmirror host: options.host is not supported for file method")
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raise ValueError("debmirror host: file URL authority must be empty or localhost")
+    if parsed.query or parsed.fragment:
+        raise ValueError("debmirror src: file URL must not contain a query or fragment")
+    if _MALFORMED_PERCENT_RE.search(parsed.path):
+        raise ValueError("debmirror src: file URL contains malformed percent escape")
+    root = options.get("root")
+    if root is None:
+        root = urllib.parse.unquote(parsed.path)
+    return "file", None, _validate_file_root(root)
 
 
 def _parse_src(src: str, options: dict) -> tuple[str, str | None, str]:
@@ -281,20 +298,7 @@ def _parse_src(src: str, options: dict) -> tuple[str, str | None, str]:
     _validate_enum(method, _METHODS, "method")
 
     if method == "file":
-        if parsed is None or parsed.scheme != "file":
-            raise ValueError("debmirror src: file method requires a file: URL")
-        if "host" in options:
-            raise ValueError("debmirror host: options.host is not supported for file method")
-        if parsed.netloc and parsed.netloc.lower() != "localhost":
-            raise ValueError("debmirror host: file URL authority must be empty or localhost")
-        if parsed.query or parsed.fragment:
-            raise ValueError("debmirror src: file URL must not contain a query or fragment")
-        if _MALFORMED_PERCENT_RE.search(parsed.path):
-            raise ValueError("debmirror src: file URL contains malformed percent escape")
-
-        root_opt = options.get("root")
-        root = root_opt if root_opt is not None else urllib.parse.unquote(parsed.path)
-        return method, None, _validate_file_root(root)
+        return _parse_file_src(parsed, options)
 
     host = options.get("host") or (parsed.netloc if parsed else None)
     if not host:
@@ -309,6 +313,86 @@ def _parse_src(src: str, options: dict) -> tuple[str, str | None, str]:
     root = _validate_token(root, "root", _ROOT_RE)
 
     return method, host, root
+
+
+def _append_verification_args(argv: list[str], options: dict) -> None:
+    """Add signature and Release checks with the configured trust roots."""
+    check_gpg = options.get("check_gpg", True)
+    if check_gpg:
+        argv.append("--check-gpg")
+        keyring_opt = options.get("keyring")
+        if keyring_opt:
+            keyrings = keyring_opt if isinstance(keyring_opt, list) else [keyring_opt]
+            for keyring in keyrings:
+                argv += ["--keyring", _validate_keyring(keyring)]
+        if options.get("ignore_release_gpg"):
+            argv.append("--ignore-release-gpg")
+    else:
+        argv.append("--no-check-gpg")
+
+    if options.get("ignore_missing_release"):
+        argv.append("--ignore-missing-release")
+
+
+def _append_content_args(argv: list[str], options: dict) -> None:
+    """Add cleanup policy and optional repository content selections."""
+    cleanup = _validate_enum(options.get("cleanup", "postcleanup"), _CLEANUP_MODES, "cleanup")
+    argv.append(f"--{cleanup}")
+
+    diff_opt = options.get("diff")
+    if diff_opt:
+        argv += ["--diff", _validate_enum(diff_opt, _DIFF_MODES, "diff")]
+
+    rsync_extra_opt = options.get("rsync_extra")
+    if rsync_extra_opt:
+        rsync_extra = _join_option_values(rsync_extra_opt, "rsync_extra", _RSYNC_EXTRA_TOKEN_RE)
+        for item in rsync_extra.split(","):
+            _validate_enum(item, _RSYNC_EXTRA_CHOICES, "rsync_extra")
+        argv += ["--rsync-extra", rsync_extra]
+
+    if options.get("i18n"):
+        argv.append("--i18n")
+    if options.get("getcontents"):
+        argv.append("--getcontents")
+
+    di_dist_opt = options.get("di_dist")
+    if di_dist_opt:
+        argv += ["--di-dist", _join_option_values(di_dist_opt, "di_dist", _DIST_RE)]
+    di_arch_opt = options.get("di_arch")
+    if di_arch_opt:
+        argv += ["--di-arch", _join_option_values(di_arch_opt, "di_arch", _DIST_RE)]
+
+
+def _configure_transport(argv: list[str], options: dict, method: str, host: str | None, pkgid: str) -> dict[str, str]:
+    """Set transport flags and return the environment for this method."""
+    proxy_opt = options.get("proxy")
+    if proxy_opt:
+        proxy = _validate_control_characters(str(proxy_opt), "proxy")
+        if any(ch.isspace() for ch in proxy):
+            raise ValueError("debmirror proxy: must not contain whitespace")
+        argv += ["--proxy", proxy]
+    if options.get("passive"):
+        argv.append("--passive")
+
+    env = dict(mirror.sync.get_extra_args(pkgid))
+    env[_FTP_PASSWORD_ENV] = ""
+
+    user = options.get("user")
+    password = options.get("password")
+    if user:
+        user = _validate_token(str(user), "user", _USER_RE)
+        if method == "ftp":
+            argv += ["--user", user]
+            if password:
+                env[_FTP_PASSWORD_ENV] = _validate_control_characters(
+                    str(password), "passwd"
+                )
+        elif method == "rsync":
+            env["RSYNC_PASSWORD"] = _validate_control_characters(str(password), "password") if password else ""
+            argv[argv.index("--host") + 1] = f"{user}@{host}"
+        # http/https/file have no inline basic auth: the user is validated above
+        # but not emitted here; execute() logs the ignored-credentials warning.
+    return env
 
 
 def build_command(package: mirror.structure.Package) -> tuple[list[str], dict[str, str]]:
@@ -344,78 +428,9 @@ def build_command(package: mirror.structure.Package) -> tuple[list[str], dict[st
 
     argv.append("--source" if options.get("source") else "--nosource")
 
-    # Signature verification and trusted keyrings.
-    check_gpg = options.get("check_gpg", True)
-    if check_gpg:
-        argv.append("--check-gpg")
-        keyring_opt = options.get("keyring")
-        if keyring_opt:
-            keyrings = keyring_opt if isinstance(keyring_opt, list) else [keyring_opt]
-            for keyring in keyrings:
-                argv += ["--keyring", _validate_keyring(keyring)]
-        if options.get("ignore_release_gpg"):
-            argv.append("--ignore-release-gpg")
-    else:
-        argv.append("--no-check-gpg")
-
-    if options.get("ignore_missing_release"):
-        argv.append("--ignore-missing-release")
-
-    # Cleanup and optional repository content.
-    cleanup = _validate_enum(options.get("cleanup", "postcleanup"), _CLEANUP_MODES, "cleanup")
-    argv.append(f"--{cleanup}")
-
-    diff_opt = options.get("diff")
-    if diff_opt:
-        argv += ["--diff", _validate_enum(diff_opt, _DIFF_MODES, "diff")]
-
-    rsync_extra_opt = options.get("rsync_extra")
-    if rsync_extra_opt:
-        rsync_extra = _join_option_values(rsync_extra_opt, "rsync_extra", _RSYNC_EXTRA_TOKEN_RE)
-        for item in rsync_extra.split(","):
-            _validate_enum(item, _RSYNC_EXTRA_CHOICES, "rsync_extra")
-        argv += ["--rsync-extra", rsync_extra]
-
-    if options.get("i18n"):
-        argv.append("--i18n")
-    if options.get("getcontents"):
-        argv.append("--getcontents")
-
-    di_dist_opt = options.get("di_dist")
-    if di_dist_opt:
-        argv += ["--di-dist", _join_option_values(di_dist_opt, "di_dist", _DIST_RE)]
-    di_arch_opt = options.get("di_arch")
-    if di_arch_opt:
-        argv += ["--di-arch", _join_option_values(di_arch_opt, "di_arch", _DIST_RE)]
-
-    # Transport settings and credentials.
-    proxy_opt = options.get("proxy")
-    if proxy_opt:
-        proxy = _validate_control_characters(str(proxy_opt), "proxy")
-        if any(ch.isspace() for ch in proxy):
-            raise ValueError("debmirror proxy: must not contain whitespace")
-        argv += ["--proxy", proxy]
-    if options.get("passive"):
-        argv.append("--passive")
-
-    env = dict(mirror.sync.get_extra_args(package.pkgid))
-    env[_FTP_PASSWORD_ENV] = ""
-
-    user = options.get("user")
-    password = options.get("password")
-    if user:
-        user = _validate_token(str(user), "user", _USER_RE)
-        if method == "ftp":
-            argv += ["--user", user]
-            if password:
-                env[_FTP_PASSWORD_ENV] = _validate_control_characters(
-                    str(password), "passwd"
-                )
-        elif method == "rsync":
-            env["RSYNC_PASSWORD"] = _validate_control_characters(str(password), "password") if password else ""
-            argv[argv.index("--host") + 1] = f"{user}@{host}"
-        # http/https/file have no inline basic auth: the user is validated above
-        # but not emitted here; execute() logs the ignored-credentials warning.
+    _append_verification_args(argv, options)
+    _append_content_args(argv, options)
+    env = _configure_transport(argv, options, method, host, package.pkgid)
 
     for key, flag in (
         ("exclude", "--exclude"),
@@ -454,15 +469,23 @@ def _redact_command(command: list[str]) -> str:
     return " ".join(redacted)
 
 
-def _limit_child_file_size() -> None:
-    """Limit files written by metadata subprocesses."""
-    current_soft, current_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    limit = _MAX_METADATA_SIZE
-    if current_soft != resource.RLIM_INFINITY:
-        limit = min(limit, current_soft)
-    if current_hard != resource.RLIM_INFINITY:
-        limit = min(limit, current_hard)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, current_hard))
+# A fresh interpreter applies the file cap before exec, without running Python
+# between fork and exec in a possibly multithreaded parent. Keep the child's PID.
+_LIMITED_EXEC = """
+import os
+import resource
+import signal
+import sys
+
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+limit = int(sys.argv[1])
+if soft != resource.RLIM_INFINITY:
+    limit = min(soft, limit)
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
 
 
 class _LinkParser(html.parser.HTMLParser):
@@ -487,15 +510,7 @@ class _LinkParser(html.parser.HTMLParser):
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject redirect chains that downgrade TLS or forward URL credentials."""
 
-    def redirect_request(
-        self,
-        request: urllib.request.Request,
-        file_pointer: object,
-        code: int,
-        message: str,
-        headers: object,
-        new_url: str,
-    ) -> urllib.request.Request | None:
+    def redirect_request(self, request: urllib.request.Request, file_pointer: object, code: int, message: str, headers: object, new_url: str) -> urllib.request.Request | None:
         old = urllib.parse.urlsplit(request.full_url)
         new = urllib.parse.urlsplit(new_url)
         if old.scheme == "https" and new.scheme != "https":
@@ -740,18 +755,15 @@ def _rsync_source(options: NativeOptions, relative: str) -> str:
     return f"rsync://{options.host}/{posixpath.join(root, relative)}"
 
 
-def _run_process(
-    command: list[str], timeout: float, stdout: int | None = subprocess.DEVNULL
-) -> subprocess.CompletedProcess[bytes]:
+def _run_process(command: list[str], timeout: float, stdout: int | None = subprocess.DEVNULL) -> subprocess.CompletedProcess[bytes]:
     """Run a child process while exposing it to the helper's signal handler."""
     global _ACTIVE_PROCESS
 
     try:
         _ACTIVE_PROCESS = subprocess.Popen(
-            command,
+            [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC, str(_MAX_METADATA_SIZE), *command],
             stdout=stdout,
             stderr=subprocess.DEVNULL,
-            preexec_fn=_limit_child_file_size,
         )
         output, _ = _ACTIVE_PROCESS.communicate(timeout=timeout)
         return subprocess.CompletedProcess(command, _ACTIVE_PROCESS.returncode, output, b"")
@@ -768,8 +780,6 @@ def _run_process(
 
 def _terminate_child(signum: int, frame: object) -> None:
     """Terminate the active child before stopping the wrapper process."""
-    global _ACTIVE_PROCESS
-
     del frame
     if _ACTIVE_PROCESS is not None:
         _ACTIVE_PROCESS.terminate()
@@ -861,7 +871,7 @@ def _http_list(options: NativeOptions) -> tuple[str, ...]:
         target_path = urllib.parse.unquote(target.path)
         if not target_path.endswith("/") or not target_path.startswith(base_path):
             continue
-        remainder = target_path[len(base_path):].strip("/")
+        remainder = target_path[len(base_path) :].strip("/")
         if "/" not in remainder and _DIST_RE.fullmatch(remainder):
             names.add(remainder)
     return tuple(sorted(names))
@@ -884,16 +894,7 @@ def _ftp_list(options: NativeOptions) -> tuple[str, ...]:
             )
 
     try:
-        try:
-            for name, facts in ftp.mlsd(path):
-                if facts.get("type") in {"dir", "cdir"}:
-                    add_entry(name)
-        except AttributeError:
-            ftp.retrlines(f"NLST {path}", add_entry)
-        except ftplib.error_perm as error:
-            if not str(error).startswith(("500", "501", "502", "504")):
-                raise
-            ftp.retrlines(f"NLST {path}", add_entry)
+        _collect_ftp_entries(ftp, path, add_entry)
         return tuple(sorted(set(entries)))
     except (OSError, ftplib.Error) as error:
         raise DiscoveryError("repository dists listing failed; set options.dist explicitly") from error
@@ -902,6 +903,20 @@ def _ftp_list(options: NativeOptions) -> tuple[str, ...]:
             ftp.quit()
         except (OSError, ftplib.Error):
             ftp.close()
+
+
+def _collect_ftp_entries(ftp: ftplib.FTP, path: str, add_entry: Callable[[str], None]) -> None:
+    """Collect FTP directory entries using MLSD with an NLST fallback."""
+    try:
+        for name, facts in ftp.mlsd(path):
+            if facts.get("type") in {"dir", "cdir"}:
+                add_entry(name)
+    except AttributeError:
+        ftp.retrlines(f"NLST {path}", add_entry)
+    except ftplib.error_perm as error:
+        if not str(error).startswith(("500", "501", "502", "504")):
+            raise
+        ftp.retrlines(f"NLST {path}", add_entry)
 
 
 def _file_list(options: NativeOptions) -> tuple[str, ...]:
@@ -926,33 +941,19 @@ def _file_list(options: NativeOptions) -> tuple[str, ...]:
 
 def _rsync_listing(options: NativeOptions, relative: str) -> bytes:
     """Return a bounded rsync directory listing."""
-    global _ACTIVE_PROCESS
-
+    command = [
+        "rsync", "--timeout", str(options.timeout), *options.rsync_options,
+        "--list-only", _rsync_source(options, relative),
+    ]
     with tempfile.TemporaryFile() as output:
-        command = [
-            "rsync", "--timeout", str(options.timeout), *options.rsync_options,
-            "--list-only", _rsync_source(options, relative),
-        ]
         try:
-            _ACTIVE_PROCESS = subprocess.Popen(
-                command,
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=_limit_child_file_size,
-            )
-            _ACTIVE_PROCESS.communicate(timeout=_remaining_timeout(options))
-            returncode = _ACTIVE_PROCESS.returncode
-        except (OSError, subprocess.TimeoutExpired) as error:
-            if _ACTIVE_PROCESS is not None:
-                _ACTIVE_PROCESS.kill()
-                _ACTIVE_PROCESS.communicate()
+            result = _run_process(command, _remaining_timeout(options), output.fileno())
+        except DiscoveryError as error:
             raise DiscoveryError("repository rsync listing failed") from error
-        finally:
-            _ACTIVE_PROCESS = None
+        if result.returncode != 0:
+            raise DiscoveryError("repository rsync listing failed")
         output.seek(0)
         listing = _check_metadata_size(output.read(_MAX_METADATA_SIZE + 1), "dists listing")
-    if returncode != 0:
-        raise DiscoveryError("repository rsync listing failed")
     return listing
 
 
@@ -1104,12 +1105,7 @@ def _parse_fields(data: bytes) -> dict[str, str]:
     return {name: " ".join(parts) for name, parts in fields.items()}
 
 
-def _parse_release_metadata(
-    dist: str,
-    data: bytes,
-    need_components: bool,
-    need_architectures: bool,
-) -> ReleaseMetadata:
+def _parse_release_metadata(dist: str, data: bytes, need_components: bool, need_architectures: bool) -> ReleaseMetadata:
     """Validate fields used to select automatic debmirror options."""
     fields = _parse_fields(data)
     codename_value = fields.get("Codename")
@@ -1346,6 +1342,7 @@ def plugin() -> "mirror.plugin.PluginRecord":
         record(mirror.plugin.PluginRecord): Sync plug-in record exposing execute.
     """
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="debmirror", execute=execute)
 
 
