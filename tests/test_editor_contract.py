@@ -1,9 +1,9 @@
 import copy
 import json
 import logging
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -11,7 +11,6 @@ import mirror
 import mirror.config
 import mirror.sync
 from mirror.structure import Config, Package
-
 
 SCHEMA_PATH = Path(__file__).parents[1] / "docs" / "editor" / "src" / "schema.js"
 BUILTIN_METHODS = (
@@ -165,9 +164,7 @@ def test_default_config_matches_python_loader_and_is_valid(tmp_path, monkeypatch
         (("settings", "logger", "packageformat"), "{unknown} %(message)s"),
     ],
 )
-def test_editor_and_runtime_reject_invalid_logger_settings(
-    tmp_path, monkeypatch, path, value
-):
+def test_editor_and_runtime_reject_invalid_logger_settings(tmp_path, monkeypatch, path, value):
     config = _default_config()
     config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
     _set_nested(config, path, value)
@@ -223,9 +220,7 @@ def test_schema_exposes_all_builtin_method_option_schemas():
 
 
 @pytest.mark.parametrize("method", BUILTIN_METHODS)
-def test_representative_method_config_matches_editor_and_package_loader(
-    monkeypatch, method_packages, method
-):
+def test_representative_method_config_matches_editor_and_package_loader(monkeypatch, method_packages, method):
     config = _default_config()
     config["packages"] = {method: copy.deepcopy(method_packages[method])}
 
