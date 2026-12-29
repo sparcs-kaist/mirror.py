@@ -39,7 +39,7 @@ def test_per_package_log_created_and_compressed(mirror_stack):
         f"No .gz log files found for rsync-test; files present: {[str(p) for p in log_files]}"
     )
 
-    latest_gz = sorted(gz_files)[-1]
+    latest_gz = max(gz_files)
     raw_bytes = latest_gz.read_bytes()
 
     assert raw_bytes[:2] == b"\x1f\x8b", (

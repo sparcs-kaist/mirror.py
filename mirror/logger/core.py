@@ -1,12 +1,20 @@
-import mirror
+import datetime
+import logging
+import os
+from pathlib import Path
+from typing import TextIO
 
 from prompt_toolkit import PromptSession
-from pathlib import Path
-import logging
-import datetime
-import os
 
-from .handler import PromptHandler, DynamicGzipRotatingFileHandler, _time_formatting, compress_file, apply_configured_owner
+import mirror
+
+from .handler import (
+    DynamicGzipRotatingFileHandler,
+    PromptHandler,
+    _time_formatting,
+    apply_configured_owner,
+    compress_file,
+)
 
 # --- Module State ---
 psession = PromptSession()
@@ -41,12 +49,12 @@ logger.handlers[0].setFormatter(logging.Formatter(DEFAULT_FORMAT))
 
 def _validate_log_level(value: object, key: str) -> None:
     if not isinstance(value, str) or not isinstance(logging.getLevelName(value), int):
-        raise ValueError(f"logger.{key} must be a valid logging level name")
+        raise mirror.ConfigurationError(f"logger.{key} must be a valid logging level name")
 
 
 def _validate_formatter(value: object, key: str, package: bool = False) -> None:
     if not isinstance(value, str):
-        raise ValueError(f"logger.{key} must be a string")
+        raise mirror.ConfigurationError(f"logger.{key} must be a string")
 
     try:
         if package:
@@ -63,35 +71,35 @@ def _validate_formatter(value: object, key: str, package: bool = False) -> None:
         )
         formatter.format(record)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
-        raise ValueError(f"logger.{key} is invalid: {exc}") from exc
+        raise mirror.ConfigurationError(f"logger.{key} is invalid: {exc}") from exc
 
 
 def _validate_file_format(value: object, key: str, package: bool = False) -> None:
     if not isinstance(value, dict):
-        raise ValueError(f"logger.{key} must be an object")
+        raise mirror.ConfigurationError(f"logger.{key} must be an object")
 
     for required_key in ("base", "folder", "filename"):
         if required_key not in value:
-            raise ValueError(f"logger.{key}.{required_key} is required")
+            raise mirror.ConfigurationError(f"logger.{key}.{required_key} is required")
 
     base = value["base"]
     if not isinstance(base, str) or not base:
-        raise ValueError(f"logger.{key}.base must be a non-empty string")
+        raise mirror.ConfigurationError(f"logger.{key}.base must be a non-empty string")
 
-    validation_time = datetime.datetime(2000, 1, 2, 3, 4, 5, 6000)
+    validation_time = datetime.datetime(2000, 1, 2, 3, 4, 5, 6000, tzinfo=datetime.timezone.utc)
     package_id = "package" if package else None
     for template_key in ("folder", "filename"):
         template = value[template_key]
         if not isinstance(template, str):
-            raise ValueError(f"logger.{key}.{template_key} must be a string")
+            raise mirror.ConfigurationError(f"logger.{key}.{template_key} must be a string")
         try:
             formatted = _time_formatting(template, validation_time, package_id)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ValueError(
+            raise mirror.ConfigurationError(
                 f"logger.{key}.{template_key} is invalid: {exc}"
             ) from exc
         if template_key == "filename" and not formatted:
-            raise ValueError(f"logger.{key}.filename must not format to an empty string")
+            raise mirror.ConfigurationError(f"logger.{key}.filename must not format to an empty string")
 
 
 def validate_logger_settings(settings: dict) -> None:
@@ -106,11 +114,11 @@ def validate_logger_settings(settings: dict) -> None:
         ValueError: If a required setting is missing or a value is invalid.
     """
     if not isinstance(settings, dict):
-        raise ValueError("logger settings must be an object")
+        raise mirror.ConfigurationError("logger settings must be an object")
 
     for required_key in ("level", "format", "fileformat"):
         if required_key not in settings:
-            raise ValueError(f"logger.{required_key} is required")
+            raise mirror.ConfigurationError(f"logger.{required_key} is required")
 
     _validate_log_level(settings["level"], "level")
     _validate_log_level(
@@ -163,7 +171,7 @@ def create_logger(name: str, start_time: float) -> logging.Logger:
     prompthandler.setLevel(level)
     pkg_logger.addHandler(prompthandler)
 
-    now = datetime.datetime.fromtimestamp(start_time)
+    now = datetime.datetime.fromtimestamp(start_time, datetime.timezone.utc).astimezone()
     pkg_base_path = Path(mirror.conf.logger["packagefileformat"]["base"]).resolve()
     if not pkg_base_path.exists():
         pkg_base_path.mkdir(parents=True)
@@ -242,7 +250,7 @@ def setup_logger() -> None:
         folder_template=mirror.conf.logger["fileformat"]["folder"],
         filename_template=mirror.conf.logger["fileformat"]["filename"],
         gzip_enabled=gzip_enabled,
-        encoding='utf-8'
+        encoding='utf-8',
     )
     filehandler.setLevel(logging.INFO)
     filehandler.setFormatter(formatter)
@@ -252,8 +260,9 @@ def setup_logger() -> None:
         main_logger.setLevel(logging.DEBUG)
         main_logger.handlers[0].setLevel(logging.DEBUG)
         main_logger.handlers[1].setLevel(logging.DEBUG)
-    
+
     mirror.log = main_logger
+
 
 def get_log_path(pkg_logger: logging.Logger) -> Path | None:
     """Return the file path used by the logger's FileHandler, or None.
@@ -268,6 +277,7 @@ def get_log_path(pkg_logger: logging.Logger) -> Path | None:
         if isinstance(handler, logging.FileHandler):
             return Path(handler.baseFilename)
     return None
+
 
 def get(pkgid: str) -> logging.Logger:
     """Return the logger for the given package ID.
@@ -311,7 +321,7 @@ class SafeAppendFileHandler(logging.FileHandler):
         encoding(str): Text encoding for the stream.
     """
 
-    def __init__(self, fd: int, filename, encoding: str = "utf-8"):
+    def __init__(self, fd: int, filename: str | Path, encoding: str = "utf-8") -> None:
         logging.Handler.__init__(self)
         self.baseFilename = str(filename)
         self.mode = "a"
@@ -320,7 +330,7 @@ class SafeAppendFileHandler(logging.FileHandler):
         self.delay = False
         self.stream = os.fdopen(fd, "a", encoding=encoding)
 
-    def _open(self):
+    def _open(self) -> TextIO:
         # Used only if the stream was closed and logging tries to reopen.
         # Stay safe with O_NOFOLLOW.
         fd = os.open(
@@ -328,6 +338,34 @@ class SafeAppendFileHandler(logging.FileHandler):
             os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
         )
         return os.fdopen(fd, "a", encoding=self.encoding or "utf-8")
+
+
+def _resolve_package_log(log_file_path: Path, pkgid: str) -> Path | None:
+    """Return an existing, non-symlink log path inside the package log base."""
+    if "packagefileformat" not in mirror.conf.logger:
+        mirror.conf.logger["packagefileformat"] = DEFAULT_PACKAGE_FILE_FORMAT
+    base = Path(mirror.conf.logger["packagefileformat"]["base"]).resolve(strict=False)
+
+    try:
+        resolved = log_file_path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        mirror.log.warning(f"reattach_logger({pkgid}): resolve failed: {exc}")
+        return None
+
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        mirror.log.warning(
+            f"reattach_logger({pkgid}): refusing path outside package log base "
+            f"(base={base}, requested={log_file_path})"
+        )
+        return None
+
+    if log_file_path.is_symlink():
+        mirror.log.warning(f"reattach_logger({pkgid}): refusing symlink path: {log_file_path}")
+        return None
+
+    return resolved if resolved.exists() else None
 
 
 def reattach_logger(pkg_logger: logging.Logger, log_file_path: Path, pkgid: str) -> bool:
@@ -353,30 +391,8 @@ def reattach_logger(pkg_logger: logging.Logger, log_file_path: Path, pkgid: str)
     if any(isinstance(h, logging.FileHandler) for h in pkg_logger.handlers):
         return False
 
-    if "packagefileformat" not in mirror.conf.logger:
-        mirror.conf.logger["packagefileformat"] = DEFAULT_PACKAGE_FILE_FORMAT
-    base = Path(mirror.conf.logger["packagefileformat"]["base"]).resolve(strict=False)
-
-    try:
-        resolved = log_file_path.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        mirror.log.warning(f"reattach_logger({pkgid}): resolve failed: {exc}")
-        return False
-
-    try:
-        resolved.relative_to(base)
-    except ValueError:
-        mirror.log.warning(
-            f"reattach_logger({pkgid}): refusing path outside package log base "
-            f"(base={base}, requested={log_file_path})"
-        )
-        return False
-
-    if log_file_path.is_symlink():
-        mirror.log.warning(f"reattach_logger({pkgid}): refusing symlink path: {log_file_path}")
-        return False
-
-    if not resolved.exists():
+    resolved = _resolve_package_log(log_file_path, pkgid)
+    if resolved is None:
         return False
 
     try:
@@ -421,4 +437,3 @@ def reattach_logger(pkg_logger: logging.Logger, log_file_path: Path, pkgid: str)
     pkg_logger.setLevel(level)
     pkg_logger.propagate = False
     return True
-

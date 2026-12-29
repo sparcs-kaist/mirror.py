@@ -6,6 +6,7 @@ Requirements (used by the web status panel):
 - on_sync_done records the post-compression path (.log.gz when gzip is on),
   not the pre-compression .log path that no longer exists after compression.
 """
+
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -142,7 +143,6 @@ def test_on_sync_done_records_post_compression_path(tmp_path, monkeypatch):
     assert pkg.statusinfo.lastsuccesslog != str(pre_path)
 
 
-
 def test_repeated_logger_failure_restarts_retry_delay(monkeypatch):
     from mirror.command.daemon import should_auto_sync
 
@@ -152,7 +152,7 @@ def test_repeated_logger_failure_restarts_retry_delay(monkeypatch):
     monkeypatch.setattr(mirror.logger, "create_logger", MagicMock(side_effect=OSError("full")))
     monkeypatch.setattr(mirror.logger, "get", lambda name: None)
     for now in (100, 200):
-        monkeypatch.setattr(time, "time", lambda: now)
+        monkeypatch.setattr(time, "time", lambda now=now: now)
         with pytest.raises(OSError, match="full"):
             mirror.sync.start(package)
         assert package.statusinfo.lasterrortime == now

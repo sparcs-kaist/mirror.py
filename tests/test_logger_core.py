@@ -2,10 +2,11 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 import mirror
 import mirror.logger
-import pytest
-from mirror.logger.handler import PromptHandler, compress_file, apply_configured_owner
+from mirror.logger.handler import PromptHandler, apply_configured_owner, compress_file
 
 
 def _logger_settings(base):
