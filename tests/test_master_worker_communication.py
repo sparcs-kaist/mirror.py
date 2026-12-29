@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from mirror.socket.worker import WorkerServer, WorkerClient
+from mirror.socket.worker import WorkerClient, WorkerServer
 
 
 @pytest.fixture
@@ -53,7 +53,8 @@ def test_completion_reaches_master_over_socket(connected_worker):
 def test_supervisor_reconnects_after_worker_restart(tmp_path):
     """The WorkerClientSupervisor must reconnect after the worker server restarts."""
     import time
-    from mirror.socket.worker import WorkerServer, WorkerClientSupervisor
+
+    from mirror.socket.worker import WorkerClientSupervisor, WorkerServer
 
     sock = tmp_path / "supervisor.sock"
 
@@ -101,12 +102,14 @@ def test_supervisor_reconnects_after_worker_restart(tmp_path):
 def test_supervisor_fires_reconnect_event_only_after_initial(tmp_path):
     """MASTER.WORKER_RECONNECTED must fire on reconnect, not on initial connect."""
     import time
-    from mirror.socket.worker import WorkerServer, WorkerClientSupervisor
+
     import mirror.event as event_mod
+    from mirror.socket.worker import WorkerClientSupervisor, WorkerServer
 
     sock = tmp_path / "reconnect_event.sock"
 
     seen = []
+
     def _listener(*args, **kwargs):
         seen.append(("MASTER.WORKER_RECONNECTED", args, kwargs))
 
@@ -156,6 +159,7 @@ def test_supervisor_fires_reconnect_event_only_after_initial(tmp_path):
 def test_supervisor_stops_cleanly(tmp_path):
     """supervisor.stop() must terminate the thread within the join timeout."""
     import time
+
     from mirror.socket.worker import WorkerClientSupervisor
 
     # Point at a non-existent socket so it loops in backoff.

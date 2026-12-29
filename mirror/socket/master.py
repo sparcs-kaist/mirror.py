@@ -5,22 +5,21 @@ Provides MasterServer/MasterClient classes,
 module-level instance management, and convenience functions.
 """
 
-import mirror
 import time
-
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+import mirror
+
+from .base import BaseClient, BaseServer, RPCError
 from .protocol import expose
-from .base import BaseServer, BaseClient
+
 
 def _default_master_socket_path() -> Path:
     """Resolve the master socket path, preferring config.SOCKET_PATH when set."""
-    try:
-        import mirror.config
-        configured = getattr(mirror.config, "SOCKET_PATH", None)
-    except Exception:
-        configured = None
+    import mirror.config
+
+    configured = getattr(mirror.config, "SOCKET_PATH", None)
     if configured:
         p = Path(str(configured))
         if p.suffix == ".sock":
@@ -29,7 +28,7 @@ def _default_master_socket_path() -> Path:
     return mirror.RUN_PATH / "master.sock"
 
 
-def _resolve_master_socket_perms() -> tuple[Optional[int], Optional[int], Optional[int]]:
+def _resolve_master_socket_perms() -> tuple[int | None, int | None, int | None]:
     """Resolve master socket (uid, gid, mode) from the loaded config.
 
     Returns (None, None, None) when no socket settings are configured, which
@@ -58,7 +57,7 @@ class MasterServer(BaseServer):
         socket_path(Path | str, optional): Socket file path
     """
 
-    def __init__(self, socket_path: Optional[Path | str] = None):
+    def __init__(self, socket_path: Path | str | None = None) -> None:
         if socket_path is None:
             socket_path = _default_master_socket_path()
         uid, gid, mode = _resolve_master_socket_perms()
@@ -110,7 +109,7 @@ class MasterServer(BaseServer):
         return {"package_id": package_id, "status": "started"}
 
     @expose("push_sync")
-    def _handle_push_sync(self, package_id: str, extra_args: Optional[dict] = None) -> dict:
+    def _handle_push_sync(self, package_id: str, extra_args: dict | None = None) -> dict:
         """Trigger a one-shot push sync of a package.
 
         Args:
@@ -193,6 +192,7 @@ class MasterServer(BaseServer):
             result(dict): The reload result from ``_perform_reload`` (or a timeout error).
         """
         from mirror.config.reload_controller import reload_controller
+
         return reload_controller.request_sync(timeout=float(timeout))
 
     @expose("get_runtime_info")
@@ -225,7 +225,7 @@ class MasterClient(BaseClient):
         socket_path(Path | str, optional): Socket file path
     """
 
-    def __init__(self, socket_path: Optional[Path | str] = None):
+    def __init__(self, socket_path: Path | str | None = None) -> None:
         if socket_path is None:
             socket_path = _default_master_socket_path()
         super().__init__(socket_path, role="cli")
@@ -246,7 +246,7 @@ class MasterClient(BaseClient):
         """Start sync for a package"""
         return self.send_command("start_sync", package_id=package_id)
 
-    def push_sync(self, package_id: str, extra_args: Optional[dict[str, str]] = None) -> dict:
+    def push_sync(self, package_id: str, extra_args: dict[str, str] | None = None) -> dict:
         """Trigger a one-shot push sync"""
         return self.send_command("push_sync", package_id=package_id, extra_args=extra_args)
 
@@ -276,7 +276,7 @@ class MasterClient(BaseClient):
 # --- Instance management ---
 
 
-def init_instance(role: str, **kwargs) -> MasterServer | MasterClient:
+def init_instance(role: str, **kwargs: Any) -> MasterServer | MasterClient:
     """Initialize and store the module-level master instance
 
     Args:
@@ -321,53 +321,49 @@ def stop_instance() -> None:
 # --- Convenience functions ---
 
 
-def ping(socket_path: Optional[Path | str] = None) -> dict:
+def ping(socket_path: Path | str | None = None) -> dict:
     """Health check via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.ping()
 
 
-def status(socket_path: Optional[Path | str] = None) -> dict:
+def status(socket_path: Path | str | None = None) -> dict:
     """Get master daemon status via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.status()
 
 
-def list_packages(socket_path: Optional[Path | str] = None) -> dict:
+def list_packages(socket_path: Path | str | None = None) -> dict:
     """List all packages via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.list_packages()
 
 
-def start_sync(package_id: str, socket_path: Optional[Path | str] = None) -> dict:
+def start_sync(package_id: str, socket_path: Path | str | None = None) -> dict:
     """Start sync for a package via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.start_sync(package_id)
 
 
-def push_sync(
-    package_id: str,
-    extra_args: Optional[dict[str, str]] = None,
-    socket_path: Optional[Path | str] = None,
-) -> dict:
+def push_sync(package_id: str, extra_args: dict[str, str] | None = None, socket_path: Path | str | None = None) -> dict:
     """Trigger a one-shot push sync via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.push_sync(package_id, extra_args=extra_args)
 
 
-def stop_sync(package_id: str, socket_path: Optional[Path | str] = None) -> dict:
+def stop_sync(package_id: str, socket_path: Path | str | None = None) -> dict:
     """Stop sync for a package via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.stop_sync(package_id)
 
 
-def get_package(package_id: str, socket_path: Optional[Path | str] = None) -> dict:
+def get_package(package_id: str, socket_path: Path | str | None = None) -> dict:
     """Get package details via a temporary client"""
     with MasterClient(socket_path) as client:
         return client.get_package(package_id)
 
 
-def reload(socket_path: Optional[Path | str] = None, timeout: float = 30.0) -> dict:
+def reload(socket_path: Path | str | None = None, timeout: float = 30.0) -> dict:
     """Convenience wrapper for ``MasterClient.reload`` with auto-connect.
 
     Args:
@@ -381,7 +377,7 @@ def reload(socket_path: Optional[Path | str] = None, timeout: float = 30.0) -> d
         return client.reload(timeout=timeout)
 
 
-def get_runtime_info(socket_path: Optional[Path | str] = None) -> dict:
+def get_runtime_info(socket_path: Path | str | None = None) -> dict:
     """Fetch daemon runtime info via a temporary client
 
     Args:
@@ -394,7 +390,7 @@ def get_runtime_info(socket_path: Optional[Path | str] = None) -> dict:
         return client.get_runtime_info()
 
 
-def get_master_client(socket_path: Optional[Path | str] = None) -> MasterClient:
+def get_master_client(socket_path: Path | str | None = None) -> MasterClient:
     """Create and connect a MasterClient instance
 
     Args:
@@ -408,7 +404,7 @@ def get_master_client(socket_path: Optional[Path | str] = None) -> MasterClient:
     return client
 
 
-def is_master_running(socket_path: Optional[Path | str] = None) -> bool:
+def is_master_running(socket_path: Path | str | None = None) -> bool:
     """Check if master daemon is running
 
     Args:
@@ -421,20 +417,20 @@ def is_master_running(socket_path: Optional[Path | str] = None) -> bool:
         with MasterClient(socket_path) as client:
             client.ping()
             return True
-    except Exception:
+    except (OSError, RPCError, AttributeError, TypeError, ValueError):
         return False
 
 
 __all__ = [
-    "MasterServer",
-    "MasterClient",
     "MASTER_SOCKET_PATH",
+    "MasterClient",
+    "MasterServer",
     "_default_master_socket_path",
-    "init_instance",
-    "stop_instance",
     "get_master_client",
     "get_runtime_info",
+    "init_instance",
     "is_master_running",
     "push_sync",
     "reload",
+    "stop_instance",
 ]

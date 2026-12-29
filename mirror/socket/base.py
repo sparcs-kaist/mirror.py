@@ -5,31 +5,38 @@ Provides the connection lifecycle, handshake protocol,
 command dispatch, and message listener infrastructure.
 """
 
+import inspect
+import logging
 import os
 import queue
 import socket
 import threading
 import time
 import traceback
-import logging
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional, Callable, Any
+from typing import Any, TypeVar
 
 from .protocol import (
-    PROTOCOL_VERSION,
     APP_NAME,
     HANDSHAKE_TIMEOUT,
     MESSAGE_TIMEOUT,
+    PROTOCOL_VERSION,
     HandshakeInfo,
-    send_message,
     recv_message,
+    send_message,
 )
 
 logger = logging.getLogger(__name__)
 
 _CONNECTION_ERROR_SENTINEL = object()
 MAX_CONNECTIONS = 64
+_Client = TypeVar("_Client", bound="BaseClient")
+
+
+class RPCError(RuntimeError):
+    """The peer returned an error response to an RPC command."""
 
 
 class BaseServer:
@@ -43,14 +50,11 @@ class BaseServer:
         socket_mode(int, optional): Permission mode for the socket file
     """
 
-    def __init__(self, socket_path: Path | str, role: str,
-                 socket_uid: Optional[int] = None,
-                 socket_gid: Optional[int] = None,
-                 socket_mode: Optional[int] = None):
+    def __init__(self, socket_path: Path | str, role: str, socket_uid: int | None = None, socket_gid: int | None = None, socket_mode: int | None = None) -> None:
         self.socket_path = Path(socket_path)
         self.role = role
         self.running = False
-        self.server: Optional[socket.socket] = None
+        self.server: socket.socket | None = None
         self._handlers: dict[str, Callable] = {}
         self._version = "unknown"
         self._connections: list[socket.socket] = []
@@ -66,13 +70,10 @@ class BaseServer:
     def _register_exposed_handlers(self) -> None:
         """Scan for methods decorated with @expose and register them"""
         for attr_name in dir(self):
-            try:
-                attr = getattr(self, attr_name)
-                if getattr(attr, "_is_rpc_handler", False):
-                    cmd_name = attr._rpc_command or attr_name
-                    self._handlers[cmd_name] = attr
-            except Exception:
-                pass
+            # Inspect the declaration without evaluating unrelated properties.
+            attr = inspect.getattr_static(self, attr_name, None)
+            if getattr(attr, "_is_rpc_handler", False):
+                self._handlers[attr._rpc_command or attr_name] = getattr(self, attr_name)
 
     def set_version(self, version: str) -> None:
         """Set application version for handshake
@@ -101,7 +102,7 @@ class BaseServer:
             role=self.role,
         )
 
-    def _perform_handshake(self, conn: socket.socket) -> Optional[HandshakeInfo]:
+    def _perform_handshake(self, conn: socket.socket) -> HandshakeInfo | None:
         """Execute handshake with a connecting client"""
         try:
             self._send_to_connection(conn, {
@@ -136,7 +137,7 @@ class BaseServer:
             self._send_to_connection(conn, {"status": 200, "message": "OK", "data": None})
             return client_info
 
-        except Exception as exc:
+        except (OSError, TypeError, ValueError, AttributeError) as exc:
             logger.warning("Handshake failed: %s", exc)
             return None
 
@@ -169,11 +170,11 @@ class BaseServer:
 
         deadline = time.monotonic() + MESSAGE_TIMEOUT
         if not send_lock.acquire(timeout=MESSAGE_TIMEOUT):
-            raise socket.timeout("timed out waiting to send message")
+            raise TimeoutError("timed out waiting to send message")
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise socket.timeout("timed out waiting to send message")
+                raise TimeoutError("timed out waiting to send message")
             send_message(conn, data, remaining)
         finally:
             send_lock.release()
@@ -212,7 +213,7 @@ class BaseServer:
         finally:
             self._close_connection(conn)
 
-    def _dispatch_command(self, command: str, kwargs: Optional[dict]) -> dict:
+    def _dispatch_command(self, command: str, kwargs: dict | None) -> dict:
         """Route a command to its handler and build the response"""
         handler = self._handlers.get(command)
         if handler is None:
@@ -369,16 +370,16 @@ class BaseClient:
         role(str): Client role identifier for handshake
     """
 
-    def __init__(self, socket_path: Path | str, role: str):
+    def __init__(self, socket_path: Path | str, role: str) -> None:
         self.socket_path = Path(socket_path)
         self.role = role
         self._version = "unknown"
-        self._sock: Optional[socket.socket] = None
-        self._server_info: Optional[HandshakeInfo] = None
+        self._sock: socket.socket | None = None
+        self._server_info: HandshakeInfo | None = None
         self._connected = False
         self._pending_responses: dict[str, queue.Queue] = {}
         self._pending_lock = threading.Lock()
-        self._listener_thread: Optional[threading.Thread] = None
+        self._listener_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
 
     def set_version(self, version: str) -> None:
@@ -620,7 +621,7 @@ class BaseClient:
             return response.get("data")
 
         error_msg = response.get("message", "Unknown error")
-        raise Exception(f"RPC Error ({response.get('status')}): {error_msg}")
+        raise RPCError(f"RPC Error ({response.get('status')}): {error_msg}")
 
     def __getattr__(self, name: str) -> Callable:
         """Forward unknown method calls as RPC commands"""
@@ -629,10 +630,11 @@ class BaseClient:
 
         def wrapper(**kwargs: Any) -> Any:
             return self.send_command(name, **kwargs)
+
         return wrapper
 
     @property
-    def server_info(self) -> Optional[HandshakeInfo]:
+    def server_info(self) -> HandshakeInfo | None:
         """Server's handshake info (available after connect)"""
         return self._server_info
 
@@ -641,15 +643,16 @@ class BaseClient:
         """Whether the client is currently connected"""
         return self._connected
 
-    def __enter__(self):
+    def __enter__(self: _Client) -> _Client:
         self.connect()
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: object) -> None:
         self.disconnect()
 
 
 __all__ = [
-    "BaseServer",
     "BaseClient",
+    "BaseServer",
+    "RPCError",
 ]

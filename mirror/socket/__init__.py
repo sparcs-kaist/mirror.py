@@ -7,8 +7,14 @@ with automatic handshake protocol for version and role exchange.
 
 from typing import Any
 
-from .protocol import HandshakeInfo, PROTOCOL_VERSION, APP_NAME, HANDSHAKE_TIMEOUT, expose
-from .base import BaseServer, BaseClient
+from .base import BaseClient, BaseServer
+from .protocol import (
+    APP_NAME,
+    HANDSHAKE_TIMEOUT,
+    PROTOCOL_VERSION,
+    HandshakeInfo,
+    expose,
+)
 
 
 def init(role: str, **kwargs: Any) -> Any:
@@ -52,12 +58,12 @@ def stop() -> None:
 
 
 __all__ = [
-    "BaseServer",
-    "BaseClient",
-    "HandshakeInfo",
-    "PROTOCOL_VERSION",
     "APP_NAME",
     "HANDSHAKE_TIMEOUT",
+    "PROTOCOL_VERSION",
+    "BaseClient",
+    "BaseServer",
+    "HandshakeInfo",
     "expose",
     "init",
     "stop",
