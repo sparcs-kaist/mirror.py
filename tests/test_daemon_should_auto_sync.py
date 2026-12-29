@@ -48,15 +48,7 @@ def make_package(syncrate: int, lastsync: float, status: str) -> MagicMock:
         pytest.param(1000.0, 10, 0.0, "ERROR", 989.0, 60, False, id="error-transition-time"),
     ],
 )
-def test_should_auto_sync_boundaries(
-    now: float,
-    syncrate: int,
-    lastsync: float,
-    status: str,
-    lasterrortime: float,
-    errorcontinuetime: int,
-    expected: bool,
-) -> None:
+def test_should_auto_sync_boundaries(now: float, syncrate: int, lastsync: float, status: str, lasterrortime: float, errorcontinuetime: int, expected: bool) -> None:
     pkg = make_package(syncrate=syncrate, lastsync=lastsync, status=status)
     pkg.statusinfo.lasterrortime = lasterrortime
 

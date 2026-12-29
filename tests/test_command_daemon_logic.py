@@ -1,11 +1,14 @@
-import pytest
 import signal
 import sys
 from unittest.mock import MagicMock, patch
-from mirror.command.daemon import daemon
+
+import pytest
+
 import mirror
+from mirror.command.daemon import daemon
 
 pytestmark = pytest.mark.usefixtures("mock_worker_check")
+
 
 @pytest.fixture
 def mock_worker_check():
@@ -13,18 +16,19 @@ def mock_worker_check():
     with patch("mirror.socket.worker.is_worker_running", return_value=True) as mock:
         yield mock
 
+
 def test_daemon_initialization(daemon_master_server, mock_signal, daemon_dependencies, mock_sys_exit):
     server_instance = daemon_master_server.return_value
-    
+
     # Run daemon (break loop with exception)
     with patch("time.sleep", side_effect=Exception("BreakLoop")):
         daemon("config.json")
-        
+
     # Verify Server initialization
     daemon_master_server.assert_called_once()
     server_instance.set_version.assert_called()
     server_instance.start.assert_called()
-    
+
     # Verify Signal handlers
     assert mock_signal.call_count == 3
     args_list = mock_signal.call_args_list
@@ -32,28 +36,27 @@ def test_daemon_initialization(daemon_master_server, mock_signal, daemon_depende
     assert signal.SIGINT in signals_registered
     assert signal.SIGTERM in signals_registered
     assert signal.SIGHUP in signals_registered
-    
+
     # Verify exit called (due to exception)
     mock_sys_exit.assert_called_with(1)
 
+
 def test_daemon_signal_handling(daemon_master_server, daemon_dependencies):
     server_instance = daemon_master_server.return_value
-    
+
     signal_handler = None
+
     def capture_signal(sig, handler):
         nonlocal signal_handler
         if sig == signal.SIGINT:
             signal_handler = handler
-            
-    with patch("signal.signal", side_effect=capture_signal):
-        with patch("time.sleep", side_effect=Exception("BreakLoop")):
-            # Suppress exit to continue test
-            with patch("sys.exit") as mock_exit:
-                daemon("config.json")
-    
+
+    with patch("signal.signal", side_effect=capture_signal), patch("time.sleep", side_effect=Exception("BreakLoop")), patch("sys.exit") as mock_exit:
+        daemon("config.json")
+
     assert signal_handler is not None
     server_instance.stop.reset_mock()
-    
+
     # Triggering the handler itself must not do unsafe cleanup work.
     with patch("sys.exit") as mock_exit:
         signal_handler(signal.SIGINT, None)

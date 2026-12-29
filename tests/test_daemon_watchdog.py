@@ -1,10 +1,12 @@
 """Tests for the _watchdog_check helper in mirror.command.daemon."""
-import pytest
+
 from unittest.mock import MagicMock
 
+import pytest
+
 import mirror
-from mirror.sync import _watchdog_fired, _start_lock
 from mirror.command.daemon import _watchdog_check
+from mirror.sync import _start_lock, _watchdog_fired
 
 pytestmark = pytest.mark.usefixtures("mock_mirror_log")
 
@@ -12,6 +14,7 @@ pytestmark = pytest.mark.usefixtures("mock_mirror_log")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def make_package(pkgid: str = "testpkg") -> MagicMock:
     """Build a minimal Package stub for _watchdog_check tests.
@@ -39,6 +42,7 @@ def _set_max_runtime(monkeypatch, seconds: int) -> None:
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def _reset_watchdog_fired():
     with _start_lock:
@@ -51,6 +55,7 @@ def _reset_watchdog_fired():
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
 
 def test_watchdog_disabled_when_max_runtime_zero(monkeypatch):
     """_watchdog_check must not call get_progress when max_runtime_seconds == 0."""
@@ -68,9 +73,11 @@ def test_watchdog_disabled_when_max_runtime_zero(monkeypatch):
 
 def _make_stop_recorder(stop_calls, status="stopped"):
     """Return a stop_command stub that records calls and returns the given status."""
+
     def stop(job_id):
         stop_calls.append(job_id)
         return {"status": status, "job_id": job_id}
+
     return stop
 
 

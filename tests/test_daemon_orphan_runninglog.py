@@ -6,17 +6,20 @@ Verifies that when a package is stuck in SYNC with no worker, the daemon:
 - clears runninglog
 - transitions to ERROR
 """
+
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import mirror
 import mirror.sync
 from mirror.command.daemon import (
     MISMATCH_GRACE_SECONDS,
     SETUP_GRACE_SECONDS,
-    daemon,
     _mismatch_first_seen,
+    daemon,
 )
 
 
@@ -43,16 +46,9 @@ def _make_orphan_pkg(pkgid: str, stale_ms: float, runninglog: str) -> MagicMock:
     return pkg
 
 
-def test_daemon_orphan_error_clears_runninglog_and_reattaches(
-    daemon_master_server,
-    daemon_dependencies,
-):
-    """Orphan SYNC package: reattach logger, close it, clear runninglog, set ERROR.
-
-    Setup: package status=SYNC, statusinfo.runninglog set, timestamp old enough
-    that sync_age > SETUP_GRACE_SECONDS. The daemon must reattach the logger
-    (no active handlers), close it, clear runninglog, and call set_status("ERROR").
-    """
+@pytest.mark.parametrize("failure", [None, "reattach", "close"])
+def test_daemon_orphan_error_clears_runninglog_and_reattaches(daemon_master_server, daemon_dependencies, failure: str | None) -> None:
+    """An orphan must transition to ERROR even if log cleanup fails."""
     _mismatch_first_seen.clear()
 
     pkgid = "orphan-test-pkg"
@@ -67,18 +63,20 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
     fake_pkg_logger = MagicMock()
     fake_pkg_logger.handlers = []
 
-    def _fake_reattach(logger, path, pkgid):
+    def _fake_reattach(logger: MagicMock, path: Path, pkgid: str) -> bool:
+        if failure == "reattach":
+            raise OSError("Cannot reopen log")
         logger.handlers.append(MagicMock())
         return True
 
     mock_reattach = MagicMock(side_effect=_fake_reattach)
-    mock_close = MagicMock()
+    mock_close = MagicMock(side_effect=OSError("Cannot close log") if failure == "close" else None)
 
     base_time = time.time()
     time_values = [
-        base_time,                                # iteration 1: note_mismatch
-        base_time + MISMATCH_GRACE_SECONDS + 1,   # iteration 2: now (branch check)
-        base_time + MISMATCH_GRACE_SECONDS + 1,   # iteration 2: now (sync_age)
+        base_time,  # iteration 1: note_mismatch
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (branch check)
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (sync_age)
     ]
     time_index = [0]
 
@@ -113,6 +111,9 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
     mock_reattach.assert_called_once_with(
         fake_pkg_logger, Path(runninglog_path), pkgid
     )
-    mock_close.assert_called_once()
+    if failure == "reattach":
+        mock_close.assert_not_called()
+    else:
+        mock_close.assert_called_once_with(fake_pkg_logger)
     assert pkg.statusinfo.runninglog is None
     pkg.set_status.assert_called_once_with("ERROR")

@@ -4,17 +4,23 @@ Verifies that a package stuck in SYNC status without a corresponding worker
 job is not immediately transitioned to ERROR. Instead, a grace window of
 SETUP_GRACE_SECONDS is observed before the ERROR transition fires.
 """
+
 import time
 from unittest.mock import MagicMock, patch
 
 import mirror
 import mirror.sync
-from mirror.command.daemon import MISMATCH_GRACE_SECONDS, SETUP_GRACE_SECONDS, daemon, _mismatch_first_seen
-
+from mirror.command.daemon import (
+    MISMATCH_GRACE_SECONDS,
+    SETUP_GRACE_SECONDS,
+    _mismatch_first_seen,
+    daemon,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 def _make_syncing_pkg(pkgid: str, timestamp_ms: float) -> MagicMock:
     """Build a Package stub in SYNC status with a given timestamp.
@@ -41,10 +47,8 @@ def _make_syncing_pkg(pkgid: str, timestamp_ms: float) -> MagicMock:
 # Tests
 # ---------------------------------------------------------------------------
 
-def test_grace_period_prevents_error_transition_when_sync_is_recent(
-    daemon_master_server,
-    daemon_dependencies,
-):
+
+def test_grace_period_prevents_error_transition_when_sync_is_recent(daemon_master_server, daemon_dependencies):
     """A package in SYNC status with timestamp < SETUP_GRACE_SECONDS ago must not become ERROR.
 
     When the worker reports no active job but the sync was started fewer than
@@ -72,10 +76,7 @@ def test_grace_period_prevents_error_transition_when_sync_is_recent(
     pkg.set_status.assert_not_called()
 
 
-def test_grace_period_triggers_error_transition_when_sync_is_stale(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_grace_period_triggers_error_transition_when_sync_is_stale(daemon_master_server, daemon_dependencies):
     """A package in SYNC status with timestamp > SETUP_GRACE_SECONDS ago must become ERROR.
 
     When the worker reports no active job and the sync was started more than
@@ -98,8 +99,8 @@ def test_grace_period_triggers_error_transition_when_sync_is_stale(
     base_time = time.time()
     time_values = [
         base_time,                              # first iteration: note_mismatch records now
-        base_time + MISMATCH_GRACE_SECONDS + 1, # second iteration: now - first_seen > grace
-        base_time + MISMATCH_GRACE_SECONDS + 1, # second call inside the lock block (sync_age)
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # second iteration: now - first_seen > grace
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # second call inside the lock block (sync_age)
     ]
     time_index = [0]
 

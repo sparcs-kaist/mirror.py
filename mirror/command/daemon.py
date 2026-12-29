@@ -1,17 +1,18 @@
-import mirror
-import mirror.config
-import mirror.logger
-import mirror.sync
-import mirror.socket
-import mirror.socket.worker
-import mirror.event
-import mirror.structure
-
-import time
+import os
 import signal
 import sys
-import os
+import time
 from pathlib import Path
+from types import FrameType
+
+import mirror
+import mirror.config
+import mirror.event
+import mirror.logger
+import mirror.socket
+import mirror.socket.worker
+import mirror.structure
+import mirror.sync
 
 SETUP_GRACE_SECONDS = 60
 MISMATCH_GRACE_SECONDS = 5
@@ -37,10 +38,10 @@ def _clear_mismatch(pkgid: str) -> None:
     _mismatch_first_seen.pop(pkgid, None)
 
 
-def _cleanup_daemon(socket_server, pid_file: Path, sock_path_file: Path) -> None:
+def _cleanup_daemon(socket_server: mirror.socket.BaseServer, pid_file: Path, sock_path_file: Path) -> None:
     try:
         socket_server.stop()
-    except Exception as exc:
+    except (OSError, RuntimeError) as exc:
         mirror.log.debug(f"Failed to stop master socket server: {exc}")
     mirror.socket.stop()
     if pid_file.exists():
@@ -59,7 +60,7 @@ def _get_worker_progress(pkgid: str) -> tuple[bool | None, dict | None]:
     """
     try:
         progress = mirror.socket.worker.get_progress(pkgid)
-    except Exception as exc:
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         mirror.log.debug(f"get_progress failed for {pkgid}: {exc}")
         return None, None
 
@@ -70,10 +71,7 @@ def _get_worker_progress(pkgid: str) -> tuple[bool | None, dict | None]:
     return progress["syncing"], progress
 
 
-def _watchdog_check(
-    package: mirror.structure.Package,
-    progress: dict | None = None,
-) -> None:
+def _watchdog_check(package: mirror.structure.Package, progress: dict | None = None) -> None:
     """Probe the worker for uptime and kill the sync if max_runtime exceeded.
 
     Reads the global cap from `mirror.conf.max_runtime_seconds`. The cap is
@@ -90,7 +88,7 @@ def _watchdog_check(
     if progress is None:
         try:
             progress = mirror.socket.worker.get_progress(package.pkgid)
-        except Exception as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             mirror.log.debug(f"watchdog: get_progress failed for {package.pkgid}: {exc}")
             return
 
@@ -111,7 +109,7 @@ def _watchdog_check(
     )
     try:
         result = mirror.socket.worker.stop_command(job_id=package.pkgid)
-    except Exception as exc:
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         # Release the marker so the next iteration can retry. Without this a
         # transient RPC error would leave the package locked out of watchdog
         # retries and stuck in SYNC indefinitely.
@@ -192,17 +190,18 @@ def daemon(config: str) -> None:
 
     shutdown_requested = False
 
-    def signal_handler(sig, frame):
+    def signal_handler(sig: int, frame: FrameType | None) -> None:
         nonlocal shutdown_requested
         shutdown_requested = True
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    def sighup_handler(sig, frame):
+    def sighup_handler(sig: int, frame: FrameType | None) -> None:
         # SIGNAL-HANDLER SAFETY: this MUST do as little as possible.
         # request_signal() ONLY does `self._sighup_pending = True` (no lock, no Event).
         from mirror.config.reload_controller import reload_controller
+
         reload_controller.request_signal()
 
     signal.signal(signal.SIGHUP, sighup_handler)
@@ -223,7 +222,7 @@ def daemon(config: str) -> None:
                     result = mirror.config._perform_reload()
                     result.setdefault("status", "ok")
                 except Exception as e:
-                    mirror.log.error(f"Reload failed: {e}")
+                    mirror.log.error(f"Reload failed: {e}", exc_info=mirror.debug)
                     result = {"status": "error", "error": str(e)}
                 result["duration_seconds"] = round(time.monotonic() - t0, 3)
                 if result.get("status") == "ok":
@@ -261,18 +260,18 @@ def daemon(config: str) -> None:
                                 f"Package {package.pkgid} marked as syncing but no worker found "
                                 f"after {sync_age:.0f}s; transitioning to ERROR"
                             )
-                            pkg_logger = mirror.logger.get(package.pkgid)
-                            if not mirror.logger.exists(package.pkgid) and package.statusinfo.runninglog:
-                                try:
+                            try:
+                                pkg_logger = mirror.logger.get(package.pkgid)
+                                if not mirror.logger.exists(package.pkgid) and package.statusinfo.runninglog:
                                     mirror.logger.reattach_logger(
                                         pkg_logger, Path(package.statusinfo.runninglog), package.pkgid
                                     )
-                                except Exception as exc:
-                                    mirror.log.warning(
-                                        f"daemon orphan-cleanup: reattach failed for {package.pkgid}: {exc}"
-                                    )
-                            if pkg_logger and pkg_logger.handlers:
-                                mirror.logger.close_logger(pkg_logger)
+                                if pkg_logger.handlers:
+                                    mirror.logger.close_logger(pkg_logger)
+                            except Exception as exc:
+                                mirror.log.warning(
+                                    f"Log cleanup failed for {package.pkgid}: {exc}", exc_info=mirror.debug
+                                )
                             package.statusinfo.runninglog = None
                             package.set_status("ERROR")
                         _clear_mismatch(package.pkgid)
@@ -313,13 +312,13 @@ def daemon(config: str) -> None:
                         mirror.sync.start(package)
                 except Exception as e:
                     # A single package failing must not crash the whole daemon.
-                    mirror.log.error(f"Package {package.pkgid} loop iteration failed: {e}")
+                    mirror.log.error(f"Package {package.pkgid} loop iteration failed: {e}", exc_info=mirror.debug)
 
             time.sleep(1)
         mirror.log.info("Master Daemon stopping...")
         _cleanup_daemon(socket_server, pid_file, sock_path_file)
         sys.exit(0)
     except Exception as e:
-        mirror.log.error(f"Daemon failed: {e}")
+        mirror.log.error(f"Daemon failed: {e}", exc_info=mirror.debug)
         _cleanup_daemon(socket_server, pid_file, sock_path_file)
         sys.exit(1)

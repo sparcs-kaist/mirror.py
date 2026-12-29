@@ -4,8 +4,9 @@ Verifies that transient is_syncing/is_worker_running mismatches are not
 immediately escalated to ERROR or SYNC, and that persistent mismatches are
 escalated only after MISMATCH_GRACE_SECONDS, with an under-lock re-check.
 """
-import time
+
 import sys
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,14 +16,14 @@ import mirror.sync
 from mirror.command.daemon import (
     MISMATCH_GRACE_SECONDS,
     SETUP_GRACE_SECONDS,
-    daemon,
     _mismatch_first_seen,
+    daemon,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures (mirror patterns from test_daemon_setup_grace.py)
 # ---------------------------------------------------------------------------
+
 
 def _make_syncing_pkg(pkgid: str, timestamp_ms: float) -> MagicMock:
     """Build a Package stub in SYNC status.
@@ -89,10 +90,8 @@ def _run_daemon_n_iterations(n: int, extra_patches: list) -> None:
 # Tests
 # ---------------------------------------------------------------------------
 
-def test_first_branch_grace_skips_transient_mismatch(
-    daemon_master_server,
-    daemon_dependencies,
-):
+
+def test_first_branch_grace_skips_transient_mismatch(daemon_master_server, daemon_dependencies):
     """status=SYNC, worker has no job, only one iteration → set_status NOT called.
 
     The mismatch is observed for the first time (first_seen == now, delta == 0),
@@ -114,10 +113,7 @@ def test_first_branch_grace_skips_transient_mismatch(
     pkg.set_status.assert_not_called()
 
 
-def test_first_branch_error_after_persistent_mismatch(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_first_branch_error_after_persistent_mismatch(daemon_master_server, daemon_dependencies):
     """status=SYNC, worker absent, mismatch persists > MISMATCH_GRACE_SECONDS → ERROR.
 
     Two iterations: the first records first_seen, the second fires after the
@@ -131,7 +127,7 @@ def test_first_branch_error_after_persistent_mismatch(
 
     base_time = time.time()
     time_values = [
-        base_time,                               # iteration 1: note_mismatch
+        base_time,  # iteration 1: note_mismatch
         base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (branch check)
         base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (sync_age)
     ]
@@ -164,10 +160,7 @@ def test_first_branch_error_after_persistent_mismatch(
     pkg.set_status.assert_called_once_with("ERROR")
 
 
-def test_first_branch_skip_when_status_flipped_under_lock(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_first_branch_skip_when_status_flipped_under_lock(daemon_master_server, daemon_dependencies):
     """Persistent mismatch, but is_syncing() returns False under the lock → set_status NOT called.
 
     Simulates the race where on_sync_done flips status to ACTIVE between the
@@ -205,7 +198,7 @@ def test_first_branch_skip_when_status_flipped_under_lock(
 
     base_time = time.time()
     time_values = [
-        base_time,                               # iteration 1: note_mismatch
+        base_time,  # iteration 1: note_mismatch
         base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (branch check)
         base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (sync_age)
     ]
@@ -239,10 +232,7 @@ def test_first_branch_skip_when_status_flipped_under_lock(
     assert lock_owned_during_recheck == [True]
 
 
-def test_preparing_package_is_not_treated_as_worker_orphan(
-    daemon_master_server,
-    daemon_dependencies,
-) -> None:
+def test_preparing_package_is_not_treated_as_worker_orphan(daemon_master_server, daemon_dependencies) -> None:
     """A launch still preparing may legitimately have no worker job yet."""
     _mismatch_first_seen.clear()
     pkgid = "mismatch-preparing"
@@ -275,11 +265,7 @@ def test_preparing_package_is_not_treated_as_worker_orphan(
         {"status": "unexpected"},
     ],
 )
-def test_syncing_package_preserves_state_when_worker_state_is_unknown(
-    daemon_master_server,
-    daemon_dependencies,
-    progress_result,
-):
+def test_syncing_package_preserves_state_when_worker_state_is_unknown(daemon_master_server, daemon_dependencies, progress_result):
     """RPC failures and malformed replies must not be treated as job absence."""
     _mismatch_first_seen.clear()
     pkgid = "mismatch-worker-unknown"
@@ -306,10 +292,7 @@ def test_syncing_package_preserves_state_when_worker_state_is_unknown(
     pkg.set_status.assert_not_called()
 
 
-def test_disabled_syncing_package_still_runs_watchdog(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_disabled_syncing_package_still_runs_watchdog(daemon_master_server, daemon_dependencies):
     """Disabling a running sync must not bypass reconciliation or watchdog."""
     _mismatch_first_seen.clear()
     pkgid = "disabled-worker-running"
@@ -333,10 +316,7 @@ def test_disabled_syncing_package_still_runs_watchdog(
     pkg.set_status.assert_not_called()
 
 
-def test_disabled_syncing_package_reconciles_explicit_absence(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_disabled_syncing_package_reconciles_explicit_absence(daemon_master_server, daemon_dependencies):
     """A disabled stale SYNC package must still transition when the job is absent."""
     _mismatch_first_seen.clear()
     pkgid = "disabled-worker-absent"
@@ -360,10 +340,7 @@ def test_disabled_syncing_package_reconciles_explicit_absence(
     pkg.set_status.assert_called_once_with("ERROR")
 
 
-def test_idle_disabled_package_skips_worker_reconciliation_and_scheduling(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_idle_disabled_package_skips_worker_reconciliation_and_scheduling(daemon_master_server, daemon_dependencies):
     """Disabled packages without an active sync remain excluded from scheduling."""
     pkgid = "disabled-idle"
     pkg = _make_active_pkg(pkgid)
@@ -385,10 +362,7 @@ def test_idle_disabled_package_skips_worker_reconciliation_and_scheduling(
     sync_start.assert_not_called()
 
 
-def test_elif_branch_grace_skips_transient(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_elif_branch_grace_skips_transient(daemon_master_server, daemon_dependencies):
     """status=ACTIVE, worker has a job, one iteration → set_status NOT called.
 
     The mismatch is first observed, delta == 0 < MISMATCH_GRACE_SECONDS, so
@@ -408,10 +382,7 @@ def test_elif_branch_grace_skips_transient(
     pkg.set_status.assert_not_called()
 
 
-def test_elif_branch_sets_sync_after_persistence(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_elif_branch_sets_sync_after_persistence(daemon_master_server, daemon_dependencies):
     """status=ACTIVE, worker has a job, mismatch persists > MISMATCH_GRACE_SECONDS → SYNC.
 
     Two iterations: the first records first_seen, the second fires after the
@@ -424,7 +395,7 @@ def test_elif_branch_sets_sync_after_persistence(
 
     base_time = time.time()
     time_values = [
-        base_time,                               # iteration 1: note_mismatch
+        base_time,  # iteration 1: note_mismatch
         base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (branch check)
     ]
     time_index = [0]

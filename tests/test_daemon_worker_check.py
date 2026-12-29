@@ -8,7 +8,6 @@ import pytest
 import mirror
 from mirror.config.reload_controller import reload_controller
 
-
 daemon_mod = importlib.import_module("mirror.command.daemon")
 
 
@@ -72,9 +71,7 @@ def daemon_runtime(monkeypatch, tmp_path):
         ),
     ],
 )
-def test_daemon_reports_worker_state_and_cleans_up(
-    daemon_runtime, monkeypatch, worker_running, level, message
-):
+def test_daemon_reports_worker_state_and_cleans_up(daemon_runtime, monkeypatch, worker_running, level, message):
     monkeypatch.setattr(
         mirror.socket.worker,
         "is_worker_running",
