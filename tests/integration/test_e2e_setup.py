@@ -52,13 +52,14 @@ def _start_systemd_container(image: str) -> str:
             ["docker", "exec", name, "systemctl", "is-system-running"],
             capture_output=True,
             text=True,
+            check=False,
         )
         state = result.stdout.strip()
         if state in {"running", "degraded"}:
             return name
         time.sleep(0.5)
 
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
     raise TimeoutError(f"systemd in {name} did not reach running state in 30s")
 
 
@@ -77,12 +78,13 @@ def _exec(name: str, script: str) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
 
 
 def _stop_container(name: str) -> None:
     """Force-remove a container, ignoring errors."""
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
 
 @pytest.fixture

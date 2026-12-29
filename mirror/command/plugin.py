@@ -84,16 +84,16 @@ def create_cmd(plugin: str, config_path: str, force: bool) -> None:
     try:
         _bootstrap_config(Path(config_path))
     except FileNotFoundError as exc:
-        print_formatted_text(FormattedText([
-            ("class:error", f"[ERROR] Config file not found: {exc}")
-        ]))
+        print_formatted_text(
+            FormattedText([("class:error", f"[ERROR] Config file not found: {exc}")])
+        )
         sys.exit(1)
     except json.JSONDecodeError as exc:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to parse config file: {exc}")
         ]))
         sys.exit(1)
-    except Exception as exc:
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to load config: {exc}")
         ]))
@@ -111,12 +111,12 @@ def create_cmd(plugin: str, config_path: str, force: bool) -> None:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to create config for '{plugin}': {exc}")
         ]))
-        sys.exit(1)
+        raise SystemExit(1) from exc
 
     if result.created:
-        print_formatted_text(FormattedText([
-            ("class:success", f"[OK] Created config at {result.path}")
-        ]))
+        print_formatted_text(
+            FormattedText([("class:success", f"[OK] Created config at {result.path}")])
+        )
     else:
         print_formatted_text(FormattedText([
             ("class:warning", f"[SKIP] Config already exists at {result.path} (use --force to overwrite)")

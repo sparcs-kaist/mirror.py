@@ -26,7 +26,6 @@ import pytest
 
 from .helpers import make_minimal_config
 
-
 COMPOSE_NETWORK = "mirror_integration_default"
 
 
@@ -47,6 +46,7 @@ def _wait_until_systemd_running(name: str, timeout: float = 30) -> None:
             ["docker", "exec", name, "systemctl", "is-system-running"],
             capture_output=True,
             text=True,
+            check=False,
         )
         last = result.stdout.strip()
         if last in {"running", "degraded"}:
@@ -112,7 +112,7 @@ def operator_container(setup_test_image: str, docker_services, tmp_path_factory)
         )
         yield name, host_tmp
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
 
 @pytest.mark.integration

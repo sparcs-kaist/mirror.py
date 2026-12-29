@@ -197,7 +197,7 @@ def _install_bash_completion() -> None:
             os.fchmod(temporary.fileno(), 0o644)
         temporary_path.replace(_BASH_COMPLETION_PATH)
         print_formatted_text(f"Bash completion installed at {_BASH_COMPLETION_PATH}.")
-    except Exception as error:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
         print_formatted_text(f"Warning: Bash completion installation failed: {error}")
     finally:
         if temporary_path is not None:

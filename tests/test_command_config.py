@@ -7,8 +7,8 @@ from click.testing import CliRunner
 from prompt_toolkit.formatted_text import fragment_list_to_text
 
 import mirror
-import mirror.socket.master as master
 from mirror.command.config import config_group
+from mirror.socket import master
 
 
 @pytest.fixture

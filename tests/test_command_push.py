@@ -1,10 +1,12 @@
 """Tests for mirror.command.push"""
+
 import importlib
 
 import pytest
 
-push_mod = importlib.import_module("mirror.command.push")
 from mirror.command.push import push
+
+push_mod = importlib.import_module("mirror.command.push")
 
 
 @pytest.fixture(autouse=True)

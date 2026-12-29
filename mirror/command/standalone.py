@@ -6,17 +6,19 @@ import socket
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING
 
 import click
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.shortcuts import print_formatted_text
 
+if TYPE_CHECKING:
+    import mirror.structure
 
 _PATH_REQUIRED_SYNC_TYPES = {"rsync", "ubuntu", "jigdo"}
 
 
-def _validate_required_sync_paths(synctype: str, src: Optional[str], dst: Optional[str]) -> None:
+def _validate_required_sync_paths(synctype: str, src: str | None, dst: str | None) -> None:
     """Reject missing source or destination paths for destructive sync methods."""
     if synctype not in _PATH_REQUIRED_SYNC_TYPES:
         return
@@ -26,7 +28,7 @@ def _validate_required_sync_paths(synctype: str, src: Optional[str], dst: Option
         raise click.UsageError(f"{synctype} requires a non-empty --dst")
 
 
-def _coerce_scalar(value: str):
+def _coerce_scalar(value: str) -> bool | int | str:
     """Coerce a string value to bool, int, or str.
 
     Converts "true"/"false" (case-insensitive) to bool, optional-leading-minus
@@ -43,13 +45,13 @@ def _coerce_scalar(value: str):
     if value.lower() == "false":
         return False
     # Optional leading minus, then all digits.
-    stripped = value[1:] if value.startswith("-") else value
+    stripped = value.removeprefix("-")
     if stripped.isdigit():
         return int(value)
     return value
 
 
-def _parse_options(option: tuple, options_json: Optional[str]) -> dict:
+def _parse_options(option: tuple, options_json: str | None) -> dict:
     """Parse -o key=value entries and optional JSON override into an options dict.
 
     Each entry in option must contain "=". Entries of the form "key[]=value" always
@@ -77,7 +79,7 @@ def _parse_options(option: tuple, options_json: Optional[str]) -> dict:
             raise click.UsageError(f"-o entry must be 'key=value' or 'key[]=value', got: {entry!r}")
         eq_pos = entry.index("=")
         raw_key = entry[:eq_pos]
-        raw_val = entry[eq_pos + 1:]
+        raw_val = entry[eq_pos + 1 :]
 
         if raw_key.endswith("[]"):
             key = raw_key[:-2]
@@ -110,7 +112,7 @@ def _create_temporary_directory(prefix: str) -> Path:
     return Path(context.with_resource(tempfile.TemporaryDirectory(prefix=prefix)))
 
 
-def _resolve_state_dir(state_dir: Optional[str]) -> Path:
+def _resolve_state_dir(state_dir: str | None) -> Path:
     """Resolve the directory to use for ephemeral sync state (e.g. ftpsync temp tree).
 
     If state_dir is given, use it (creating it if needed); raises if not writable.
@@ -139,7 +141,7 @@ def _resolve_state_dir(state_dir: Optional[str]) -> Path:
     return _create_temporary_directory(prefix="mirror_standalone_")
 
 
-def _build_minimal_config():
+def _build_minimal_config() -> "mirror.structure.Config":
     """Build a minimal Config instance without any file IO.
 
     All required Config fields are populated with safe defaults suitable for
@@ -177,7 +179,7 @@ def _print_error(message: str) -> None:
     """
     try:
         print_formatted_text(FormattedText([("class:error", message)]))
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         print(message, file=sys.stderr)
 
 
@@ -209,27 +211,15 @@ def _print_error(message: str) -> None:
     help="Ad-hoc package ID used internally (default: standalone).",
 )
 @click.option("--state-dir", default=None, help="Directory for ephemeral sync state.")
-def standalone(
-    synctype: str,
-    src: Optional[str],
-    dst: Optional[str],
-    option: tuple,
-    options_json: Optional[str],
-    uid: Optional[int],
-    gid: Optional[int],
-    nice: int,
-    config: Optional[str],
-    pkgid: str,
-    state_dir: Optional[str],
-) -> None:
+def standalone(synctype: str, src: str | None, dst: str | None, option: tuple, options_json: str | None, uid: int | None, gid: int | None, nice: int, config: str | None, pkgid: str, state_dir: str | None) -> None:
     """Run a single sync directly without the daemon.
 
     SYNCTYPE is the sync method to use (e.g. rsync, ftpsync, lftp, local).
     """
     import mirror
+    import mirror.plugin
     import mirror.structure
     import mirror.sync
-    import mirror.plugin
 
     # 1. Validate synctype.
     if synctype not in mirror.sync.methods:
@@ -280,6 +270,7 @@ def standalone(
     try:
         record.execute(package, mirror.log, "standalone")
     except Exception as exc:
+        mirror.log.debug("Standalone plug-in %s failed", synctype, exc_info=True)
         _print_error(f"[ERROR] standalone {synctype} failed: {exc}")
 
     result = mirror.sync.get_standalone_result(pkgid)

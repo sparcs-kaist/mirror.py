@@ -1,16 +1,18 @@
 """Tests for mirror.command.setup provisioning logic."""
+
+import importlib
 import json
 import os
 import stat
-import types
-import importlib
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
 from click import ClickException
 from click.testing import CliRunner
+
 from mirror.__main__ import main
 
 setup_mod = importlib.import_module("mirror.command.setup")
@@ -407,10 +409,10 @@ def test_systemd_unit_files_declare_worker_ordering(monkeypatch, tmp_path):
 
     after_targets = set()
     for line in after_lines:
-        after_targets.update(line[len("After="):].split())
+        after_targets.update(line[len("After=") :].split())
     wants_targets = set()
     for line in wants_lines:
-        wants_targets.update(line[len("Wants="):].split())
+        wants_targets.update(line[len("Wants=") :].split())
 
     assert "mirror-worker.service" in after_targets, after_targets
     assert "mirror-worker.service" in wants_targets, wants_targets
@@ -519,8 +521,8 @@ def test_generated_completion_in_bash(monkeypatch, tmp_path, words, index, expec
     subprocess.run(['bash', '-n', str(path)], check=True)
     result = subprocess.run(
         ['bash', '--noprofile', '--norc', '-c',
-         'source "$1"; read -ra COMP_WORDS <<< "$2"; COMP_CWORD=$3; '
-         '_mirror_completion mirror; printf "%s\\n" "${COMPREPLY[@]}"',
+         ('source "$1"; read -ra COMP_WORDS <<< "$2"; COMP_CWORD=$3; '
+         '_mirror_completion mirror; printf "%s\\n" "${COMPREPLY[@]}"'),
          'completion-test', str(path), words, str(index)],
         env=env, capture_output=True, text=True, check=True,
     )

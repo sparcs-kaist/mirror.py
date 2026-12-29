@@ -5,17 +5,17 @@ Covers:
 - standalone path does NOT call save_stat_data or generate_and_save_web_status
 - on_sync_done short-circuit does not call Package.set_status
 """
+
 from unittest.mock import MagicMock
 
 import pytest
 
 import mirror
 import mirror.config
-import mirror.sync
 import mirror.socket.worker as worker_module
-from mirror.sync import set_standalone_mode, get_standalone_result
+import mirror.sync
+from mirror.sync import get_standalone_result, set_standalone_mode
 from mirror.sync.local import execute as execute_local
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -57,6 +57,7 @@ def packages_with_pkg(monkeypatch, fake_package):
 # ---------------------------------------------------------------------------
 # Test: execute_command standalone branch — happy path
 # ---------------------------------------------------------------------------
+
 
 def test_execute_command_standalone_returns_finished_status(monkeypatch):
     """In standalone mode, execute_command must return status='finished' with the correct rc."""
@@ -127,10 +128,9 @@ def test_execute_command_standalone_failure_rc(monkeypatch):
 # Test: get_standalone_result populated by on_sync_done short-circuit
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("success,code", [(True, 0), (False, 3)])
-def test_standalone_records_result_without_daemon_writes(
-    monkeypatch, packages_with_pkg, fake_package, success, code,
-):
+def test_standalone_records_result_without_daemon_writes(monkeypatch, packages_with_pkg, fake_package, success, code):
     set_standalone_mode(True)
     monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
     save_stat = MagicMock()
@@ -175,6 +175,7 @@ def test_set_standalone_mode_true_clears_stale_results(monkeypatch, packages_wit
 # Test: execute_command standalone branch calls run_foreground with correct args
 # ---------------------------------------------------------------------------
 
+
 def test_execute_command_standalone_passes_log_path(monkeypatch, tmp_path):
     """execute_command in standalone mode must pass log_path as a Path to run_foreground."""
     set_standalone_mode(True)
@@ -198,6 +199,7 @@ def test_execute_command_standalone_passes_log_path(monkeypatch, tmp_path):
     )
 
     from pathlib import Path
+
     assert captured["log_path"] == Path(log_file)
 
 
@@ -227,6 +229,7 @@ def test_execute_command_standalone_no_log_path_passes_none(monkeypatch):
 # ---------------------------------------------------------------------------
 # Test: non-standalone path is not affected
 # ---------------------------------------------------------------------------
+
 
 def test_non_standalone_execute_command_requires_uid_gid():
     """With standalone mode off, execute_command must still require uid and gid."""

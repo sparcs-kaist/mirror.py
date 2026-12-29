@@ -1,5 +1,3 @@
-
-
 def crontab(user: str, config: str) -> None:
     """Generate crontab entries for the mirror daemon.
 
@@ -7,4 +5,3 @@ def crontab(user: str, config: str) -> None:
         user(str): System user to run the cron job as.
         config(str): Path to the mirror configuration file.
     """
-    pass

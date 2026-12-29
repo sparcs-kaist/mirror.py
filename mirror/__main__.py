@@ -2,23 +2,24 @@ import click
 
 import mirror
 import mirror.command
-
 from mirror import __version__
 from mirror.command.config import config_group
-from mirror.command.worker_execute import worker_execute_group
 from mirror.command.plugin import plugin_group
 from mirror.command.standalone import standalone
+from mirror.command.worker_execute import worker_execute_group
+
 
 @click.version_option(prog_name="mirror", version=__version__)
 @click.group()
 def main() -> None:
     """Mirror.py is a tool for mirroring files and directories to a remote server."""
-    pass
+
 
 @main.command("setup")
 def setup() -> None:
     """Setup the mirror environment."""
     mirror.command.setup()
+
 
 @main.command("crontab")
 @click.option("-u", "--user", default="root", help="User to run the cron job as.")
@@ -32,6 +33,7 @@ def crontab(user: str, config: str) -> None:
     """
     mirror.command.crontab(user, config)
 
+
 @main.command("daemon")
 @click.option("--config", default="/etc/mirror/config.json", help="Path to the config file.")
 def daemon(config: str) -> None:
@@ -42,6 +44,7 @@ def daemon(config: str) -> None:
     """
     mirror.command.daemon(config)
 
+
 @main.command("worker")
 @click.option("--config", default="/etc/mirror/config.json", help="Path to the config file.")
 def worker_cmd(config: str) -> None:
@@ -51,6 +54,7 @@ def worker_cmd(config: str) -> None:
         config(str): Path to the config file.
     """
     mirror.command.worker(config)
+
 
 @main.command("push")
 @click.argument("packageid")
@@ -63,6 +67,7 @@ def push(packageid: str, config: str) -> None:
         config(str): Path to the config file.
     """
     mirror.command.push(packageid, config)
+
 
 @main.command("tui")
 @click.option("--socket", "socket_path", default=None,

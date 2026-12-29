@@ -10,7 +10,11 @@ from click.testing import CliRunner
 
 import mirror.sync
 from mirror.__main__ import main
-from mirror.command.standalone import _parse_options, _resolve_state_dir, _build_minimal_config
+from mirror.command.standalone import (
+    _build_minimal_config,
+    _parse_options,
+    _resolve_state_dir,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +92,7 @@ class TestParseOptions:
     def test_missing_equals_raises(self):
         """An entry with no '=' must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="key=value"):
             _parse_options(("badentry",), None)
 
@@ -106,12 +111,14 @@ class TestParseOptions:
     def test_options_json_not_object_raises(self):
         """options_json that is not a JSON object must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="JSON object"):
             _parse_options((), json.dumps([1, 2, 3]))
 
     def test_options_json_invalid_json_raises(self):
         """Malformed options_json must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="not valid JSON"):
             _parse_options((), "{bad json}")
 
@@ -148,6 +155,7 @@ class TestResolveStateDir:
     def test_explicit_unwritable_raises(self, tmp_path):
         """A non-writable explicit dir raises click.UsageError."""
         import click
+
         locked = tmp_path / "locked"
         locked.mkdir()
         locked.chmod(0o555)
@@ -160,6 +168,7 @@ class TestResolveStateDir:
     def test_falls_back_to_tempdir_when_default_unwritable(self, tmp_path, monkeypatch):
         """Falls back to mkdtemp when the default mirror.STATE_PATH is unwritable."""
         import mirror
+
         locked = tmp_path / "locked_state"
         locked.mkdir()
         locked.chmod(0o555)
@@ -176,6 +185,7 @@ class TestResolveStateDir:
     def test_uses_default_when_writable(self, tmp_path, monkeypatch):
         """Uses mirror.STATE_PATH when it exists and is writable."""
         import mirror
+
         writable = tmp_path / "writable_state"
         writable.mkdir()
         monkeypatch.setattr(mirror, "STATE_PATH", writable)
@@ -246,9 +256,7 @@ class TestStandaloneCliHelp:
             (("--src", "rsync://example.invalid/archive"), "--dst"),
         ],
     )
-    def test_destructive_sync_requires_source_and_destination(
-        self, synctype, arguments, missing_option
-    ):
+    def test_destructive_sync_requires_source_and_destination(self, synctype, arguments, missing_option):
         """Destructive standalone syncs must reject missing paths before dispatch."""
         runner = CliRunner()
         result = runner.invoke(main, ["standalone", synctype, *arguments])
@@ -283,7 +291,6 @@ class TestStandaloneCliHelp:
         calls = []
 
         def fake_execute(package, log, trigger):
-            import mirror.sync
             mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
             calls.append((package.pkgid, trigger))
 
@@ -307,9 +314,7 @@ class TestStandaloneCliHelp:
         assert calls, "execute was never called"
 
     @pytest.mark.parametrize("raise_during_execute", [False, True])
-    def test_owned_temporary_directories_are_cleaned(
-        self, monkeypatch, tmp_path, raise_during_execute
-    ):
+    def test_owned_temporary_directories_are_cleaned(self, monkeypatch, tmp_path, raise_during_execute):
         """Standalone-owned config and state directories must not outlive the run."""
         import mirror
         import mirror.sync
@@ -337,9 +342,7 @@ class TestStandaloneCliHelp:
         assert not observed["config"].exists()
         assert not observed["state"].exists()
 
-    def test_owned_config_directory_is_cleaned_when_state_setup_fails(
-        self, monkeypatch, tmp_path
-    ):
+    def test_owned_config_directory_is_cleaned_when_state_setup_fails(self, monkeypatch, tmp_path):
         """An initialization failure after config creation must still clean its tempdir."""
         import importlib
 
@@ -422,6 +425,7 @@ class TestStandaloneIntegration:
     def test_rsync_local_path_copies_files_exits_0(self, tmp_path):
         """rsync synctype with a local-path source copies files and exits 0."""
         import shutil
+
         if shutil.which("rsync") is None:
             pytest.skip("rsync binary not available")
 
