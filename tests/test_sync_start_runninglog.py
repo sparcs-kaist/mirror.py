@@ -1,4 +1,5 @@
 """Tests for runninglog population and cleanup in mirror.sync.start()."""
+
 import logging
 import threading
 from unittest.mock import MagicMock, patch
@@ -79,10 +80,10 @@ def test_start_failure_clears_runninglog():
          patch("mirror.logger.get", return_value=MagicMock(handlers=[])), \
          patch("mirror.logger.close_logger", return_value=None), \
          patch("mirror.config.save_stat_data"), \
-         patch.object(mirror, "sync", sync_mod):
-        with patch.object(mirror.plugin, "get_record", return_value=None):
-            with pytest.raises(RuntimeError):
-                start(pkg)
+         patch.object(mirror, "sync", sync_mod), \
+         patch.object(mirror.plugin, "get_record", return_value=None), \
+         pytest.raises(RuntimeError):
+        start(pkg)
 
     assert pkg.statusinfo.runninglog is None
     assert pkg.status == "ERROR"

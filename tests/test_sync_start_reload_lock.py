@@ -1,4 +1,5 @@
 """Tests that start() acquires _reload_state_lock around set_status calls."""
+
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -148,9 +149,9 @@ def test_thread_start_failure_clears_preparing_marker() -> None:
          patch("mirror.logger.get_log_path", return_value=None), \
          patch("mirror.logger.get", return_value=pkg_logger), \
          patch.dict("mirror.plugin._registry", {"rsync": MagicMock()}, clear=False), \
-         patch.object(mirror, "sync", sync_mod):
-        with pytest.raises(RuntimeError, match="thread start failed"):
-            start(pkg)
+         patch.object(mirror, "sync", sync_mod), \
+         pytest.raises(RuntimeError, match="thread start failed"):
+        start(pkg)
 
     assert not sync_mod.is_preparing(pkg.pkgid)
     assert pkg.status == "ERROR"

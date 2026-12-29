@@ -1,12 +1,12 @@
 """Sync start race rejection + leak-free cleanup on early failure."""
+
 import threading
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-import mirror
-from mirror.sync import start
 import mirror.sync as sync_mod
+from mirror.sync import start
 
 pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
 
@@ -38,6 +38,7 @@ def test_concurrent_start_rejects_second_call():
         release_event.wait(timeout=5.0)
 
     import mirror.plugin
+
     fake_record = MagicMock()
     fake_record.execute = MagicMock(side_effect=block_execute)
     fake_record.on_sync_done = None
@@ -74,6 +75,7 @@ def test_status_error_when_execute_raises_immediately():
 
     pkg.set_status.side_effect = set_status
     import mirror.plugin
+
     fake_record = MagicMock()
     fake_record.execute = MagicMock(side_effect=RuntimeError("boom"))
     fake_record.on_sync_done = None

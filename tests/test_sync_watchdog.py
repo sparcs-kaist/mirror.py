@@ -1,4 +1,5 @@
 """Tests for the watchdog pure helper and idempotency registry in mirror.sync."""
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,13 +15,13 @@ from mirror.sync import (
     should_kill_for_max_runtime,
 )
 
-
 pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
 
 
 # ---------------------------------------------------------------------------
 # should_kill_for_max_runtime
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     ("uptime", "max_runtime_seconds", "expected"),
@@ -33,17 +34,14 @@ pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
         (120.0, -5, False),
     ],
 )
-def test_should_kill_for_max_runtime_boundaries(
-    uptime: float | None,
-    max_runtime_seconds: int,
-    expected: bool,
-) -> None:
+def test_should_kill_for_max_runtime_boundaries(uptime: float | None, max_runtime_seconds: int, expected: bool) -> None:
     assert should_kill_for_max_runtime(uptime, max_runtime_seconds) is expected
 
 
 # ---------------------------------------------------------------------------
 # mark_watchdog_fired / release_watchdog_fired
 # ---------------------------------------------------------------------------
+
 
 def test_mark_watchdog_fired_first_call_returns_true():
     assert mark_watchdog_fired("p") is True
@@ -68,6 +66,7 @@ def test_release_watchdog_fired_nonexistent_is_noop():
 # ---------------------------------------------------------------------------
 # on_sync_done clears _watchdog_fired
 # ---------------------------------------------------------------------------
+
 
 def _make_pkg(pkgid: str = "testpkg") -> MagicMock:
     pkg = MagicMock()

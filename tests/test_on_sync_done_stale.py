@@ -6,6 +6,7 @@ a lost notification, or a duplicate notification is delivered), a late
 completion must NOT overwrite the resolved status, close the logger, or update
 lastsync. It must only drop the in-flight bookkeeping so the next sync is clean.
 """
+
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,7 +15,7 @@ import mirror
 import mirror.logger
 import mirror.structure
 import mirror.sync
-from mirror.sync import on_sync_done, _extra_args, _watchdog_fired, _start_lock
+from mirror.sync import _extra_args, _start_lock, _watchdog_fired, on_sync_done
 
 pytestmark = pytest.mark.usefixtures(
     "clean_sync_state",

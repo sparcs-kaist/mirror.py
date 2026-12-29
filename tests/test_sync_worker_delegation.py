@@ -1,19 +1,18 @@
-
-import unittest
-from unittest.mock import MagicMock, patch
-import os
-import sys
 import logging
+import os
 import subprocess
+import sys
 import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 # Set PYTHONPATH
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import mirror
-import mirror.sync
 import mirror.structure
+import mirror.sync
 
 
 def test_bandersnatch_cli_loads_with_installed_dependencies():
@@ -23,6 +22,7 @@ def test_bandersnatch_cli_loads_with_installed_dependencies():
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert "mirror" in result.stdout
@@ -33,6 +33,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         # Resync mirror submodule attributes with sys.modules in case a prior
         # test replaced them (e.g. test_socket.py's _load_module pattern)
         import mirror.socket
+
         sync_module = patch.object(mirror, "sync", sys.modules["mirror.sync"])
         sync_module.start()
         self.addCleanup(sync_module.stop)
@@ -81,7 +82,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         self.ftp_pkg.settings.options = {
             "email": "admin@example.com",
             "hub": "false",
-            "path": "/debian"
+            "path": "/debian",
         }
         self.ftp_pkg.status = "ACTIVE"
         self.ftp_pkg.syncrate = 3600
@@ -98,6 +99,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
 
         # 2. Execute rsync sync
         import mirror.sync.rsync as rsync_module
+
         rsync_module.execute(self.rsync_pkg, mock_logger)
 
         # 3. Verify
@@ -181,6 +183,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
 
         # 2. Execute ftpsync sync
         import mirror.sync.ftpsync as ftpsync_module
+
         ftpsync_module.execute(self.ftp_pkg, mock_logger)
 
         # 3. Verify
@@ -215,6 +218,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
         mock_execute_command.return_value = {"status": "started", "job_pid": 789}
 
         import mirror.sync.ftpsync as ftpsync_module
+
         try:
             ftpsync_module.execute(self.ftp_pkg, mock_logger)
         finally:
@@ -239,6 +243,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
             mock_logger = MagicMock(handlers=[handler])
             try:
                 import mirror.sync.lftp as lftp_module
+
                 lftp_module.execute(pkg, mock_logger)
             finally:
                 handler.close()
@@ -274,6 +279,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
             mock_logger = MagicMock(handlers=[handler])
             try:
                 import mirror.sync.bandersnatch as bandersnatch_module
+
                 bandersnatch_module.execute(pkg, mock_logger)
             finally:
                 handler.close()
@@ -329,6 +335,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
     def test_rsync_ffts_uptodate_routes_through_on_sync_done(self):
         """When FFTS reports up-to-date, rsync.execute must call on_sync_done, not execute_command."""
         from unittest.mock import patch
+
         from mirror.sync import rsync as rsync_mod
 
         pkg = MagicMock()
@@ -395,6 +402,7 @@ class TestRsyncOptions(unittest.TestCase):
 
     def _call_rsync(self, **kwargs):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         return rsync(logger, "pkg", "rsync://example.org/mod", Path("/srv/dst"), "", "", **kwargs)
 
@@ -468,24 +476,28 @@ class TestRsyncOptions(unittest.TestCase):
 
     def test_option_include_blocked_flag_e_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_include="e")
 
     def test_option_include_dash_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_include="-")
 
     def test_option_include_space_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_include=" ")
 
     def test_option_include_non_string_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_include=42)
@@ -494,18 +506,21 @@ class TestRsyncOptions(unittest.TestCase):
 
     def test_option_exclude_dash_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_exclude="-")
 
     def test_option_exclude_space_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_exclude=" ")
 
     def test_option_exclude_non_string_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_exclude=["S"])
@@ -514,21 +529,25 @@ class TestRsyncOptions(unittest.TestCase):
 
     def test_excludes_not_list_raises(self):
         from mirror.sync.rsync import _validate_excludes
+
         with self.assertRaises(ValueError):
             _validate_excludes("not-a-list")
 
     def test_excludes_non_string_item_raises(self):
         from mirror.sync.rsync import _validate_excludes
+
         with self.assertRaises(ValueError):
             _validate_excludes([123])
 
     def test_excludes_control_char_raises(self):
         from mirror.sync.rsync import _validate_excludes
+
         with self.assertRaises(ValueError):
             _validate_excludes(["foo\nbar"])
 
     def test_excludes_nul_raises(self):
         from mirror.sync.rsync import _validate_excludes
+
         with self.assertRaises(ValueError):
             _validate_excludes(["foo\x00bar"])
 
@@ -554,6 +573,7 @@ class TestRsyncOptions(unittest.TestCase):
         mock_execute_command.return_value = {}
 
         import mirror.sync.rsync as rsync_module
+
         with patch.object(mirror, "conf", MagicMock(uid=1234, gid=5678), create=True):
             rsync_module.execute(pkg, pkg_logger)
 
@@ -565,6 +585,7 @@ class TestRsyncOptions(unittest.TestCase):
     @patch('mirror.socket.worker.execute_command')
     def test_execute_invalid_option_include_calls_on_sync_done(self, mock_execute_command):
         import mirror.sync.rsync as rsync_module
+
         pkg = MagicMock()
         pkg.pkgid = "rsync-invalid-test"
         pkg.name = "Invalid Option Test"
@@ -591,18 +612,21 @@ class TestRsyncOptions(unittest.TestCase):
 
     def test_option_include_del_char_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_include="\x7f")
 
     def test_option_exclude_del_char_raises(self):
         from mirror.sync.rsync import rsync
+
         logger = self._make_logger()
         with self.assertRaises(ValueError):
             rsync(logger, "p", "s", Path("d"), "", "", option_exclude="\x7f")
 
     def test_excludes_del_char_raises(self):
         from mirror.sync.rsync import _validate_excludes
+
         with self.assertRaises(ValueError):
             _validate_excludes(["foo\x7fbar"])
 
@@ -611,6 +635,7 @@ class TestRsyncOptions(unittest.TestCase):
     def _run_execute_with_options(self, options):
         """Run rsync.execute with the given options dict and capture on_sync_done."""
         import mirror.sync.rsync as rsync_module
+
         pkg = MagicMock()
         pkg.pkgid = "rsync-execpath-test"
         pkg.name = "Exec Path Test"
@@ -661,6 +686,7 @@ class TestFtpsyncInfoTrigger(unittest.TestCase):
 class TestFtpsyncTriggerDelegation(unittest.TestCase):
     def setUp(self):
         import mirror.socket
+
         sync_module = patch.object(mirror, "sync", sys.modules["mirror.sync"])
         sync_module.start()
         self.addCleanup(sync_module.stop)
@@ -695,6 +721,7 @@ class TestFtpsyncTriggerDelegation(unittest.TestCase):
         mock_execute_command.return_value = {"status": "started", "job_pid": 789}
 
         import mirror.sync.ftpsync as ftpsync_module
+
         ftpsync_module.execute(self.ftp_pkg, mock_logger, trigger)
 
         return mock_execute_command.call_args[1]["commandline"]

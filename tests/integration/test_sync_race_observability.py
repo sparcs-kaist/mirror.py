@@ -19,7 +19,6 @@ from .helpers import (
     wait_for_slow_rsync_gate,
 )
 
-
 # ---------------------------------------------------------------------------
 # Module constants
 # ---------------------------------------------------------------------------
@@ -57,7 +56,7 @@ def _read_master_log_slice(mirror_stack, before: str) -> str:
     """Require a continuous observation window even with non-ASCII log entries."""
     after = _read_master_log(mirror_stack)
     assert after.startswith(before), "Master log was truncated or replaced"
-    return after[len(before):]
+    return after[len(before) :]
 
 
 def _assert_no_race_lines(slice_text: str) -> None:

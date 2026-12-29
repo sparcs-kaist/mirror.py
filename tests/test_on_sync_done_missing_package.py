@@ -1,4 +1,5 @@
 """Tests for the resilient mirror.sync.on_sync_done path when pkgid is unknown."""
+
 import time
 from unittest.mock import MagicMock
 
@@ -9,7 +10,7 @@ import mirror.config
 import mirror.logger
 import mirror.structure
 import mirror.sync
-from mirror.sync import on_sync_done, _extra_args, _watchdog_fired, _start_lock
+from mirror.sync import _extra_args, _start_lock, _watchdog_fired, on_sync_done
 
 pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
 
@@ -27,6 +28,7 @@ def empty_packages(monkeypatch):
 # Test 1: unknown pkgid does not raise
 # ---------------------------------------------------------------------------
 
+
 def test_on_sync_done_with_unknown_pkgid_does_not_raise(empty_packages, monkeypatch):
     """on_sync_done with a pkgid absent from mirror.packages must not raise."""
     monkeypatch.setattr(mirror.logger, "get", lambda name: None)
@@ -38,6 +40,7 @@ def test_on_sync_done_with_unknown_pkgid_does_not_raise(empty_packages, monkeypa
 # ---------------------------------------------------------------------------
 # Test 2: unknown pkgid clears _extra_args / _watchdog_fired
 # ---------------------------------------------------------------------------
+
 
 def test_on_sync_done_unknown_pkgid_clears_extra_args_and_watchdog(empty_packages, monkeypatch):
     """on_sync_done for an unknown pkg clears _extra_args and _watchdog_fired."""
@@ -57,6 +60,7 @@ def test_on_sync_done_unknown_pkgid_clears_extra_args_and_watchdog(empty_package
 # ---------------------------------------------------------------------------
 # Test 3: unknown pkgid closes the logger (no handlers afterwards)
 # ---------------------------------------------------------------------------
+
 
 def test_on_sync_done_unknown_pkgid_closes_logger(empty_packages, tmp_path, monkeypatch):
     """on_sync_done for unknown pkg closes the associated per-package logger."""
@@ -91,6 +95,7 @@ def test_on_sync_done_unknown_pkgid_closes_logger(empty_packages, tmp_path, monk
 # ---------------------------------------------------------------------------
 # Test 4: unknown pkgid does NOT call save_stat_data
 # ---------------------------------------------------------------------------
+
 
 def test_on_sync_done_unknown_pkgid_does_not_call_save_stat_data(empty_packages, monkeypatch):
     """on_sync_done for unknown pkg must not call save_stat_data (no resurrection)."""

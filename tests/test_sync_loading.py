@@ -1,4 +1,5 @@
 """Verify packaged sync entry points match the runtime built-ins."""
+
 from importlib.metadata import distribution
 
 import pytest

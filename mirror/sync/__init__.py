@@ -1,13 +1,12 @@
 import mirror
-import mirror.structure
 import mirror.logger
+import mirror.structure
 
-import time
 import logging
 import threading
-
+import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Optional
 from threading import Thread
 
 methods = []
@@ -32,11 +31,12 @@ def is_preparing(pkgid: str) -> bool:
     with _start_lock:
         return pkgid in _preparing
 
+
 # Standalone mode: when True, on_sync_done short-circuits to avoid any
 # stat/web/status persistence, and execute_command runs in-process instead
 # of delegating to the worker socket.
 _standalone_mode: bool = False
-_standalone_result: dict[str, tuple[bool, Optional[int]]] = {}
+_standalone_result: dict[str, tuple[bool, int | None]] = {}
 
 
 def validate_sync_paths(method: str, src: str, dst: str | Path) -> tuple[str, Path]:
@@ -80,7 +80,7 @@ def set_standalone_mode(enabled: bool) -> None:
         _standalone_result.clear()
 
 
-def get_standalone_result(pkgid: str) -> Optional[tuple[bool, Optional[int]]]:
+def get_standalone_result(pkgid: str) -> tuple[bool, int | None] | None:
     """Return the recorded standalone sync result for a package, if any.
 
     Args:
@@ -103,7 +103,9 @@ def get_module(method: str) -> Callable:
         module(Callable): The loaded sync module object.
     """
     import mirror.sync
+
     return getattr(mirror.sync, method)
+
 
 def _validate_extra_args(extra_args: dict[str, str]) -> dict[str, str]:
     """Validate caller-supplied SSH metadata for subprocess env use.
@@ -121,9 +123,9 @@ def _validate_extra_args(extra_args: dict[str, str]) -> dict[str, str]:
     clean: dict[str, str] = {}
     for k, v in extra_args.items():
         if not isinstance(k, str):
-            raise ValueError(f"extra_args key must be str, got {type(k)!r}")
+            raise mirror.ConfigurationError(f"extra_args key must be str, got {type(k)!r}")
         if not isinstance(v, str):
-            raise ValueError(f"extra_args value for key {k!r} must be str, got {type(v)!r}")
+            raise mirror.ConfigurationError(f"extra_args value for key {k!r} must be str, got {type(v)!r}")
         if not k:
             raise ValueError("extra_args key must not be empty")
         if "=" in k:
@@ -165,7 +167,7 @@ def release_watchdog_fired(pkgid: str) -> None:
         _watchdog_fired.discard(pkgid)
 
 
-def should_kill_for_max_runtime(uptime: Optional[float], max_runtime_seconds: int) -> bool:
+def should_kill_for_max_runtime(uptime: float | None, max_runtime_seconds: int) -> bool:
     """Decide whether the watchdog should kill a sync for exceeding max_runtime.
 
     Args:
@@ -184,7 +186,7 @@ def should_kill_for_max_runtime(uptime: Optional[float], max_runtime_seconds: in
     return uptime > max_runtime_seconds
 
 
-def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args: Optional[dict[str, str]] = None) -> None:
+def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args: dict[str, str] | None = None) -> None:
     """Start sync for a package.
 
     Rejects if a sync for the same pkgid is already in progress.
@@ -203,9 +205,9 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
         ValueError: If sync method is unknown or extra_args is invalid.
         RuntimeError: If a sync for this pkgid is already in progress.
     """
-    import mirror.sync
-    import mirror.logger
     import mirror.config
+    import mirror.logger
+    import mirror.sync
 
     method = package.synctype
     if method not in methods:
@@ -216,50 +218,49 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
 
     pkgid = package.pkgid
     registered_extra_args = False
-    with mirror.config._reload_state_lock:
-        with _start_lock:
-            # The already-in-progress rejection must stay OUTSIDE the cleanup
-            # try below (must not flip the live sync to ERROR or touch its state).
-            if package.is_syncing():
-                raise RuntimeError(f"Package {pkgid} sync already in progress")
-            # Evict stale state from a previous sync BEFORE anything can fail,
-            # preserving the pre-restructure guarantee that even a failed start
-            # never leaves stale _extra_args / _watchdog_fired behind. Must stay
-            # below the is_syncing() check (must not touch a live sync's state).
-            _extra_args.pop(pkgid, None)
-            _watchdog_fired.discard(pkgid)
-            start_time = time.time()
-            try:
-                # Create the per-sync logger and record its path BEFORE
-                # set_status("SYNC"): the MASTER.PACKAGE_STATUS_UPDATE.POST
-                # listener runs asynchronously and snapshots the package for
-                # status.json / stat.json / plug-in outputs, so runninglog must
-                # already be assigned when the event fires. create_logger must
-                # NOT move above the is_syncing() check: it closes and replaces
-                # the handlers of an in-flight sync's logger.
-                pkg_logger = mirror.logger.create_logger(pkgid, start_time)
-                log_path = mirror.logger.get_log_path(pkg_logger)
-                if log_path is not None:
-                    package.statusinfo.runninglog = str(log_path)
-                package.set_status("SYNC")
-            except Exception:
-                lg = mirror.logger.get(pkgid)
-                if lg and lg.handlers:
-                    try:
-                        mirror.logger.close_logger(lg)
-                    except Exception as exc:
-                        mirror.log.error(f"start({pkgid}): close_logger failed: {exc}")
-                package.statusinfo.runninglog = None
-                if package.status == "ERROR":
-                    package.set_status("ERROR", new_attempt=True)
-                else:
-                    package.set_status("ERROR")
-                raise
-            launch = object()
-            _preparing[pkgid] = launch
-            if clean:
-                _extra_args[pkgid] = clean
-                registered_extra_args = True
+    with mirror.config._reload_state_lock, _start_lock:
+        # The already-in-progress rejection must stay OUTSIDE the cleanup
+        # try below (must not flip the live sync to ERROR or touch its state).
+        if package.is_syncing():
+            raise RuntimeError(f"Package {pkgid} sync already in progress")
+        # Evict stale state from a previous sync BEFORE anything can fail,
+        # preserving the pre-restructure guarantee that even a failed start
+        # never leaves stale _extra_args / _watchdog_fired behind. Must stay
+        # below the is_syncing() check (must not touch a live sync's state).
+        _extra_args.pop(pkgid, None)
+        _watchdog_fired.discard(pkgid)
+        start_time = time.time()
+        try:
+            # Create the per-sync logger and record its path BEFORE
+            # set_status("SYNC"): the MASTER.PACKAGE_STATUS_UPDATE.POST
+            # listener runs asynchronously and snapshots the package for
+            # status.json / stat.json / plug-in outputs, so runninglog must
+            # already be assigned when the event fires. create_logger must
+            # NOT move above the is_syncing() check: it closes and replaces
+            # the handlers of an in-flight sync's logger.
+            pkg_logger = mirror.logger.create_logger(pkgid, start_time)
+            log_path = mirror.logger.get_log_path(pkg_logger)
+            if log_path is not None:
+                package.statusinfo.runninglog = str(log_path)
+            package.set_status("SYNC")
+        except Exception:
+            lg = mirror.logger.get(pkgid)
+            if lg and lg.handlers:
+                try:
+                    mirror.logger.close_logger(lg)
+                except Exception as exc:
+                    mirror.log.error(f"start({pkgid}): close_logger failed: {exc}", exc_info=mirror.debug)
+            package.statusinfo.runninglog = None
+            if package.status == "ERROR":
+                package.set_status("ERROR", new_attempt=True)
+            else:
+                package.set_status("ERROR")
+            raise
+        launch = object()
+        _preparing[pkgid] = launch
+        if clean:
+            _extra_args[pkgid] = clean
+            registered_extra_args = True
 
     started = False
     try:
@@ -271,6 +272,7 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
         pkg_logger.info(f"Trigger: {trigger}")
 
         import mirror.plugin
+
         sync_record = mirror.plugin.get_record(method)
         if sync_record is None or sync_record.execute is None:
             raise RuntimeError(f"Sync plug-in '{method}' has no execute callable")
@@ -279,13 +281,16 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
             try:
                 sync_record.execute(package, pkg_logger, trigger)
             except Exception as exc:
-                pkg_logger.error(f"Unhandled exception in sync runner for {pkgid}: {exc}")
+                pkg_logger.error(f"Unhandled exception in sync runner for {pkgid}: {exc}", exc_info=mirror.debug)
                 # If execute() failed before worker delegation, on_sync_done
                 # will not be called by the worker; ensure cleanup here too.
                 try:
                     on_sync_done(pkgid, success=False, returncode=None)
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    pkg_logger.error(
+                        f"Completion cleanup failed for {pkgid}: {cleanup_error}",
+                        exc_info=mirror.debug,
+                    )
             finally:
                 # Belt-and-suspenders: guarantee cleanup even if on_sync_done
                 # itself raised (discard/pop are idempotent).
@@ -300,20 +305,20 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
         started = True
     finally:
         if not started:
-            with mirror.config._reload_state_lock:
-                with _start_lock:
-                    _preparing.pop(pkgid, None)
-                    pkg_logger = mirror.logger.get(pkgid)
-                    if pkg_logger and pkg_logger.handlers:
-                        try:
-                            mirror.logger.close_logger(pkg_logger)
-                        except Exception as exc:
-                            mirror.log.error(f"start({pkgid}): close_logger failed: {exc}")
-                    package.statusinfo.runninglog = None
-                    package.set_status("ERROR")
-                    if registered_extra_args:
-                        _extra_args.pop(pkgid, None)
-                    _watchdog_fired.discard(pkgid)
+            with mirror.config._reload_state_lock, _start_lock:
+                _preparing.pop(pkgid, None)
+                pkg_logger = mirror.logger.get(pkgid)
+                if pkg_logger and pkg_logger.handlers:
+                    try:
+                        mirror.logger.close_logger(pkg_logger)
+                    except Exception as exc:
+                        mirror.log.error(f"start({pkgid}): close_logger failed: {exc}", exc_info=mirror.debug)
+                package.statusinfo.runninglog = None
+                package.set_status("ERROR")
+                if registered_extra_args:
+                    _extra_args.pop(pkgid, None)
+                _watchdog_fired.discard(pkgid)
+
 
 def get_extra_args(pkgid: str) -> dict[str, str]:
     """Return a shallow copy of the extra_args registered for an in-flight sync, or empty.
@@ -328,7 +333,7 @@ def get_extra_args(pkgid: str) -> dict[str, str]:
         return dict(_extra_args.get(pkgid, {}))
 
 
-def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
+def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
     """Handle sync completion: log result, call per-module hook, update package status.
 
     Args:
@@ -336,20 +341,21 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
         success(bool): Whether the sync succeeded.
         returncode(int, optional): Process return code, or None if unavailable.
     """
-    import mirror.sync
     import mirror.config
+    import mirror.sync
 
     if _standalone_mode:
         _standalone_result[pkgid] = (success, returncode)
         try:
             package = mirror.packages.get(pkgid)
             import mirror.plugin
+
             record = mirror.plugin.get_record(package.synctype) if package else None
             hook = getattr(record, "on_sync_done", None) if record else None
             if hook and package:
                 hook(package, mirror.log, success, returncode)
         except Exception as exc:
-            mirror.log.warning("standalone on_sync_done cleanup failed: %s" % exc)
+            mirror.log.warning(f"standalone on_sync_done cleanup failed: {exc}", exc_info=mirror.debug)
         return
 
     with mirror.config._reload_state_lock:
@@ -361,7 +367,7 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
                 mirror.logger.reattach_logger(
                     pkglogger, Path(package.statusinfo.runninglog), pkgid
                 )
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
                 mirror.log.warning(f"on_sync_done({pkgid}): reattach failed: {exc}")
 
         if package is None:
@@ -377,7 +383,7 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
                 try:
                     mirror.logger.close_logger(pkglogger)
                 except Exception as exc:
-                    mirror.log.error(f"on_sync_done({pkgid}): close_logger failed: {exc}")
+                    mirror.log.error(f"on_sync_done({pkgid}): close_logger failed: {exc}", exc_info=mirror.debug)
             with _start_lock:
                 _extra_args.pop(pkgid, None)
                 _watchdog_fired.discard(pkgid)
@@ -408,13 +414,14 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
 
         # Call plugin-specific on_sync_done if defined
         import mirror.plugin
+
         sync_record = mirror.plugin.get_record(package.synctype)
         on_done_hook = getattr(sync_record, "on_sync_done", None) if sync_record else None
         if on_done_hook is not None:
             try:
                 on_done_hook(package, pkglogger, success, returncode)
             except Exception as e:
-                pkglogger.error(f"Plugin on_sync_done failed: {e}")
+                pkglogger.error(f"Plugin on_sync_done failed: {e}", exc_info=mirror.debug)
 
         # close_logger compresses the file (when gzip is enabled) and returns the
         # final on-disk path. We must record THAT path in stat.json, not the
@@ -431,4 +438,3 @@ def on_sync_done(pkgid: str, success: bool, returncode: Optional[int]) -> None:
 
 def execute(package: "mirror.structure.Package", logger: logging.Logger, trigger: str = "auto") -> None:
     """Module-level execute placeholder; sync modules override this."""
-    ...
