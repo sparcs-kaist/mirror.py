@@ -16,7 +16,6 @@ from .helpers import (
     write_container_config,
 )
 
-
 PACKAGE_ID = "apt-mirror2-test"
 FIXTURE_CONTAINER = "apt-fixture"
 FIXTURE_PATH = Path(__file__).parent / "docker" / "apt-fixture"
@@ -50,12 +49,7 @@ def _corrupt_payload(relative: str) -> None:
     run_fixture_python(FIXTURE_CONTAINER, script, relative)
 
 
-def _wait_for_completion(
-    mirror_stack: Any,
-    previous_lastsync: float,
-    expected_status: str,
-    timeout: float = 150,
-) -> float:
+def _wait_for_completion(mirror_stack: Any, previous_lastsync: float, expected_status: str, timeout: float = 150) -> float:
     """Wait for a new apt-mirror2 completion with the expected status."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -203,9 +197,7 @@ def test_source_enabled_and_source_only_flat_repositories(mirror_stack: Any) -> 
 
 
 @pytest.mark.integration
-def test_repository_key_isolation_failure_preserves_existing_mirror(
-    mirror_stack: Any,
-) -> None:
+def test_repository_key_isolation_failure_preserves_existing_mirror(mirror_stack: Any) -> None:
     """A repository cannot validate metadata with another entry's key."""
     destination = mirror_stack.publish_dir / PACKAGE_ID
     preserved = destination / "ubuntu2604/x86_64/Packages"
@@ -245,9 +237,7 @@ def test_repository_key_isolation_failure_preserves_existing_mirror(
 
 
 @pytest.mark.integration
-def test_payload_hash_failure_skips_metadata_publish_and_cleanup(
-    mirror_stack: Any,
-) -> None:
+def test_payload_hash_failure_skips_metadata_publish_and_cleanup(mirror_stack: Any) -> None:
     """A bad payload hash fails without publishing metadata or cleaning old files."""
     destination = mirror_stack.publish_dir / PACKAGE_ID / "ubuntu2604/x86_64"
     previous_packages = (destination / "Packages").read_bytes()
@@ -272,16 +262,14 @@ def test_payload_hash_failure_skips_metadata_publish_and_cleanup(
     _replace_fixture("v2")
     mirror_stack.trigger_sync(PACKAGE_ID)
     _wait_for_completion(mirror_stack, failed_lastsync, "ACTIVE")
-    assert (destination / "pool/ubuntu2604-2.0_amd64.deb").read_bytes() == _fixture_bytes(
-        "v2", "ubuntu2604/pool/ubuntu2604-2.0_amd64.deb"
-    )
+    assert (
+        destination / "pool/ubuntu2604-2.0_amd64.deb"
+    ).read_bytes() == _fixture_bytes("v2", "ubuntu2604/pool/ubuntu2604-2.0_amd64.deb")
     assert not previous_payload.exists()
 
 
 @pytest.mark.integration
-def test_ftp_conventional_repository_auto_discovery_and_release_fallback(
-    mirror_stack: Any,
-) -> None:
+def test_ftp_conventional_repository_auto_discovery_and_release_fallback(mirror_stack: Any) -> None:
     """FTP discovery resolves dists, components, and arches using Release.gpg."""
     options = {
         "source": False,

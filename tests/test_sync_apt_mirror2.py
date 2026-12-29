@@ -226,9 +226,7 @@ def test_render_config_uses_unlimited_rate_and_source_only(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("returncode", [0, 7])
-def test_run_payload_cleans_private_config_on_success_and_nonzero_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int
-) -> None:
+def test_run_payload_cleans_private_config_on_success_and_nonzero_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
     payload = _worker_payload(tmp_path)
     resolved = _resolved_repository()
     monkeypatch.setattr(
@@ -256,9 +254,7 @@ def test_run_payload_cleans_private_config_on_success_and_nonzero_exit(
     assert mirror.sync.apt_mirror2._ACTIVE_PROCESS is None
 
 
-def test_run_payload_cleans_private_config_when_process_start_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_payload_cleans_private_config_when_process_start_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _worker_payload(tmp_path)
     resolved = _resolved_repository()
     monkeypatch.setattr(
@@ -287,11 +283,7 @@ def test_run_payload_cleans_private_config_when_process_start_fails(
     [RuntimeError("wait failed"), SystemExit(128 + signal.SIGTERM)],
     ids=["wait-exception", "handled-termination"],
 )
-def test_run_payload_cleans_private_config_when_wait_is_interrupted(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    wait_error: BaseException,
-) -> None:
+def test_run_payload_cleans_private_config_when_wait_is_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_error: BaseException) -> None:
     payload = _worker_payload(tmp_path)
     resolved = _resolved_repository()
     process = MagicMock()
@@ -314,9 +306,7 @@ def test_run_payload_cleans_private_config_when_wait_is_interrupted(
     assert mirror.sync.apt_mirror2._ACTIVE_PROCESS is None
 
 
-def test_run_payload_rejects_existing_destination_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_payload_rejects_existing_destination_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     destination = tmp_path / "mirror"
@@ -350,9 +340,7 @@ def test_terminate_child_escalates_after_two_seconds(monkeypatch: pytest.MonkeyP
     assert process.wait.call_args_list[0].kwargs == {"timeout": 2}
 
 
-def test_terminate_child_exits_after_graceful_termination(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_terminate_child_exits_after_graceful_termination(monkeypatch: pytest.MonkeyPatch) -> None:
     process = MagicMock()
     process.wait.return_value = 0
     monkeypatch.setattr(mirror.sync.apt_mirror2, "_ACTIVE_PROCESS", process)

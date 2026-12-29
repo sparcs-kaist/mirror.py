@@ -19,9 +19,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from collections.abc import Callable
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,15 +99,7 @@ class _ListingParser(html.parser.HTMLParser):
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        request: urllib.request.Request,
-        file_pointer: object,
-        code: int,
-        message: str,
-        headers: object,
-        new_url: str,
-    ) -> urllib.request.Request | None:
+    def redirect_request(self, request: urllib.request.Request, file_pointer: object, code: int, message: str, headers: object, new_url: str) -> urllib.request.Request | None:
         old = urllib.parse.urlsplit(request.full_url)
         new = urllib.parse.urlsplit(new_url)
         if new.scheme not in {"http", "https"}:
@@ -123,7 +115,6 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def setup(path: Path, package: mirror.structure.Package) -> None:
     """Prepare the sync environment (no-op for apt-mirror2)."""
-    pass
 
 
 def _get_log_path(logger: logging.Logger) -> str | None:
@@ -133,11 +124,7 @@ def _get_log_path(logger: logging.Logger) -> str | None:
     return None
 
 
-def execute(
-    package: mirror.structure.Package,
-    logger: logging.Logger,
-    trigger: str = "auto",
-) -> None:
+def execute(package: mirror.structure.Package, logger: logging.Logger, trigger: str = "auto") -> None:
     """Validate and delegate an apt-mirror2 job to the worker.
 
     Args:
@@ -168,13 +155,13 @@ def execute(
             log_path=_get_log_path(logger),
         )
     except Exception as error:
-        logger.error(f"Sync for {package.pkgid} failed: {error}")
+        logger.error(f"Sync for {package.pkgid} failed: {error}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
 def _reject_control(value: str, label: str) -> str:
     if not isinstance(value, str):
-        raise ValueError(f"apt-mirror2 {label}: must be a string")
+        raise mirror.ConfigurationError(f"apt-mirror2 {label}: must be a string")
     if not value or any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise ValueError(f"apt-mirror2 {label}: must be non-empty and contain no controls")
     return value
@@ -182,7 +169,7 @@ def _reject_control(value: str, label: str) -> str:
 
 def _validate_url(value: object) -> str:
     if not isinstance(value, str):
-        raise ValueError("apt-mirror2 src: must be a string")
+        raise mirror.ConfigurationError("apt-mirror2 src: must be a string")
     src = _reject_control(value, "src")
     if any(character.isspace() for character in src) or any(
         character in src for character in ("$", "#")
@@ -196,7 +183,7 @@ def _validate_url(value: object) -> str:
     if not parsed.hostname or parsed.query or parsed.fragment:
         raise ValueError("apt-mirror2 src: host is required; query and fragment are forbidden")
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as error:
         raise ValueError("apt-mirror2 src: invalid port") from error
     decoded_path = urllib.parse.unquote(parsed.path)
@@ -223,7 +210,7 @@ def _canonical_url(src: str) -> str:
 
 def _validate_global_dst(value: object) -> str:
     if not isinstance(value, str):
-        raise ValueError("apt-mirror2 dst: must be a string")
+        raise mirror.ConfigurationError("apt-mirror2 dst: must be a string")
     dst = _reject_control(value, "dst")
     path = Path(dst)
     forbidden = any(character.isspace() or character in "$#" for character in dst)
@@ -236,7 +223,7 @@ def _validate_global_dst(value: object) -> str:
 
 def _validate_relative_dst(value: object) -> str:
     if not isinstance(value, str):
-        raise ValueError("apt-mirror2 config dst: must be a string")
+        raise mirror.ConfigurationError("apt-mirror2 config dst: must be a string")
     dst = _reject_control(value, "config dst")
     if any(character.isspace() or character in "$#" for character in dst) or "\\" in dst:
         raise ValueError(
@@ -252,18 +239,13 @@ def _validate_relative_dst(value: object) -> str:
     return path.as_posix().rstrip("/")
 
 
-def _parse_selection(
-    value: object,
-    label: str,
-    pattern: re.Pattern[str],
-    allow_flat: bool = False,
-) -> tuple[str, ...]:
+def _parse_selection(value: object, label: str, pattern: re.Pattern[str], allow_flat: bool = False) -> tuple[str, ...]:
     if isinstance(value, str):
         values = value.split(",")
     elif isinstance(value, list):
         values = value
     else:
-        raise ValueError(f"apt-mirror2 {label}: must be a string or list of strings")
+        raise mirror.ConfigurationError(f"apt-mirror2 {label}: must be a string or list of strings")
     if not values:
         raise ValueError(f"apt-mirror2 {label}: must not be empty")
     result: list[str] = []
@@ -316,7 +298,7 @@ def _keyrings(value: object, check_gpg: bool) -> tuple[str, ...]:
     result: list[str] = []
     for item in values:
         if not isinstance(item, str):
-            raise ValueError("apt-mirror2 keyring: entries must be strings")
+            raise mirror.ConfigurationError("apt-mirror2 keyring: entries must be strings")
         path = _reject_control(item, "keyring")
         forbidden = any(character.isspace() or character in "$#,[]=" for character in path)
         if not Path(path).is_absolute() or forbidden:
@@ -334,7 +316,7 @@ def _validate_rate(value: object) -> str | None:
     if value is None:
         return None
     if isinstance(value, bool):
-        raise ValueError("apt-mirror2 limit_rate: must be a positive size")
+        raise mirror.ConfigurationError("apt-mirror2 limit_rate: must be a positive size")
     if isinstance(value, int):
         if value <= 0:
             raise ValueError("apt-mirror2 limit_rate: must be positive")
@@ -347,73 +329,86 @@ def _validate_rate(value: object) -> str | None:
 def _validate_paths_do_not_overlap(destinations: list[str]) -> None:
     paths = [PurePosixPath(item) for item in destinations]
     for index, path in enumerate(paths):
-        for other in paths[index + 1:]:
+        for other in paths[index + 1 :]:
             if path == other or path in other.parents or other in path.parents:
                 raise ValueError("apt-mirror2 config dst paths must not overlap")
 
 
-def _build_payload(global_dst: object, options: object) -> dict[str, object]:
+def _validate_payload_options(options: object) -> tuple[list[object], bool, int, str | None]:
+    """Validate top-level apt-mirror2 options and return normalized values."""
     if not isinstance(options, dict):
-        raise ValueError("apt-mirror2 options must be an object")
+        raise mirror.ConfigurationError("apt-mirror2 options must be an object")
     allowed = {"config", "source", "nthreads", "limit_rate"}
     unknown = set(options) - allowed
     if unknown:
         raise ValueError(f"apt-mirror2 unknown options: {sorted(unknown)}")
     config = options.get("config")
-    if not isinstance(config, list) or not config:
+    if not isinstance(config, list):
+        raise mirror.ConfigurationError("apt-mirror2 options.config must be a non-empty list")
+    if not config:
         raise ValueError("apt-mirror2 options.config must be a non-empty list")
     source_default = options.get("source", False)
     if not isinstance(source_default, bool):
-        raise ValueError("apt-mirror2 source must be boolean")
+        raise mirror.ConfigurationError("apt-mirror2 source must be boolean")
     nthreads = options.get("nthreads", 8)
-    if isinstance(nthreads, bool) or not isinstance(nthreads, int) or nthreads <= 0:
+    if isinstance(nthreads, bool) or not isinstance(nthreads, int):
+        raise mirror.ConfigurationError("apt-mirror2 nthreads must be a positive integer")
+    if nthreads <= 0:
         raise ValueError("apt-mirror2 nthreads must be a positive integer")
-    limit_rate = _validate_rate(options.get("limit_rate"))
+    return config, source_default, nthreads, _validate_rate(options.get("limit_rate"))
+
+
+def _build_repository_payload(raw: object, source_default: bool) -> dict[str, object]:
+    """Validate and normalize one apt-mirror2 repository entry."""
+    if not isinstance(raw, dict):
+        raise mirror.ConfigurationError("apt-mirror2 config entries must be objects")
+    allowed = {
+        "src", "dst", "dist", "section", "arch", "source", "check_gpg", "keyring"
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError(f"apt-mirror2 unknown config options: {sorted(unknown)}")
+    item_source = raw.get("source", source_default)
+    check_gpg = raw.get("check_gpg", True)
+    if not isinstance(item_source, bool) or not isinstance(check_gpg, bool):
+        raise mirror.ConfigurationError("apt-mirror2 source and check_gpg must be boolean")
+    repository: dict[str, object] = {
+        "src": _validate_url(raw.get("src")),
+        "dst": _validate_relative_dst(raw.get("dst")),
+        "source": item_source,
+        "check_gpg": check_gpg,
+        "keyring": list(_keyrings(raw.get("keyring"), check_gpg)),
+    }
+    if "dist" in raw:
+        repository["dist"] = list(_parse_selection(raw["dist"], "dist", _DIST_RE, True))
+    if "section" in raw:
+        sections = _parse_selection(raw["section"], "section", _SECTION_RE)
+        if not all(_safe_component(section) for section in sections):
+            raise ValueError("apt-mirror2 section: path traversal is forbidden")
+        repository["section"] = list(sections)
+    if "arch" in raw:
+        arches = _parse_selection(raw["arch"], "arch", _ARCH_RE)
+        if "source" in arches:
+            raise ValueError("apt-mirror2 arch: use source=true instead of the source token")
+        repository["arch"] = list(arches)
+    return repository
+
+
+def _build_payload(global_dst: object, options: object) -> dict[str, object]:
+    config, source_default, nthreads, limit_rate = _validate_payload_options(options)
 
     repositories: list[dict[str, object]] = []
     sources: set[str] = set()
     destinations: list[str] = []
-    allowed_item = {
-        "src", "dst", "dist", "section", "arch", "source", "check_gpg", "keyring"
-    }
     for raw in config:
-        if not isinstance(raw, dict):
-            raise ValueError("apt-mirror2 config entries must be objects")
-        unknown_item = set(raw) - allowed_item
-        if unknown_item:
-            raise ValueError(f"apt-mirror2 unknown config options: {sorted(unknown_item)}")
-        src = _validate_url(raw.get("src"))
+        repository = _build_repository_payload(raw, source_default)
+        src = str(repository["src"])
         normalized_src = _canonical_url(src)
         if normalized_src in sources:
             raise ValueError("apt-mirror2 config src values must be unique")
         sources.add(normalized_src)
-        repository_dst = _validate_relative_dst(raw.get("dst"))
+        repository_dst = str(repository["dst"])
         destinations.append(repository_dst)
-        item_source = raw.get("source", source_default)
-        check_gpg = raw.get("check_gpg", True)
-        if not isinstance(item_source, bool) or not isinstance(check_gpg, bool):
-            raise ValueError("apt-mirror2 source and check_gpg must be boolean")
-        repository: dict[str, object] = {
-            "src": src,
-            "dst": repository_dst,
-            "source": item_source,
-            "check_gpg": check_gpg,
-            "keyring": list(_keyrings(raw.get("keyring"), check_gpg)),
-        }
-        if "dist" in raw:
-            repository["dist"] = list(_parse_selection(raw["dist"], "dist", _DIST_RE, True))
-        if "section" in raw:
-            sections = _parse_selection(raw["section"], "section", _SECTION_RE)
-            if not all(_safe_component(section) for section in sections):
-                raise ValueError("apt-mirror2 section: path traversal is forbidden")
-            repository["section"] = list(sections)
-        if "arch" in raw:
-            arches = _parse_selection(raw["arch"], "arch", _ARCH_RE)
-            if "source" in arches:
-                raise ValueError(
-                    "apt-mirror2 arch: use source=true instead of the source token"
-                )
-            repository["arch"] = list(arches)
         repositories.append(repository)
     _validate_paths_do_not_overlap(destinations)
     return {
@@ -566,18 +561,13 @@ def _http_list_distributions(request: RepositoryRequest) -> tuple[str, ...]:
             continue
         if not target_path.startswith(base_path):
             continue
-        remainder = target_path[len(base_path):].strip("/")
+        remainder = target_path[len(base_path) :].strip("/")
         if "/" not in remainder and _DIST_RE.fullmatch(remainder):
             names.add(remainder)
     return tuple(sorted(names))
 
 
-def _stream_ftp_listing(
-    ftp: ftplib.FTP,
-    path: str,
-    request: RepositoryRequest,
-    consume: Callable[[str, dict[str, str]], None],
-) -> None:
+def _stream_ftp_listing(ftp: ftplib.FTP, path: str, request: RepositoryRequest, consume: Callable[[str, dict[str, str]], None]) -> None:
     entry_count = 0
 
     def consume_mlsd_line(line: str) -> None:
@@ -616,12 +606,7 @@ def _stream_ftp_listing(
     _receive_ftp_listing(ftp, f"NLST {path}", request, consume_nlst_line)
 
 
-def _receive_ftp_listing(
-    ftp: ftplib.FTP,
-    command: str,
-    request: RepositoryRequest,
-    consume_line: Callable[[str], None],
-) -> None:
+def _receive_ftp_listing(ftp: ftplib.FTP, command: str, request: RepositoryRequest, consume_line: Callable[[str], None]) -> None:
     connection = ftp.transfercmd(command)
     buffer = bytearray()
     received = 0
@@ -751,11 +736,7 @@ def _extract_inrelease(data: bytes) -> bytes:
     raise AptMirrorError("repository InRelease has no signature")
 
 
-def _verify_release(
-    request: RepositoryRequest,
-    release: bytes,
-    signature: bytes | None,
-) -> bytes:
+def _verify_release(request: RepositoryRequest, release: bytes, signature: bytes | None) -> bytes:
     if not request.check_gpg:
         return _extract_inrelease(release) if signature is None else release
     for keyring in request.keyrings:
@@ -909,94 +890,52 @@ def _validate_destination_paths(destination: Path, repositories: list[dict[str, 
         resolved_paths.append(resolved)
 
 
-def resolve_repository(raw: dict[str, object], global_dst: Path) -> ResolvedRepository:
-    """Resolve omitted selections for one repository config item.
-
-    Args:
-        raw(dict): Validated repository payload.
-        global_dst(Path): Package destination used by the shrink guard.
-
-    Returns:
-        repository(ResolvedRepository): Native apt-mirror2 selections.
-    """
-    request = _request_from_dict(raw)
-    explicit_dist = request.dist is not None
-    dist = request.dist
-    flat = bool(dist and any(item.endswith("/") for item in dist))
-    if flat and dist and not all(item.endswith("/") for item in dist):
-        raise AptMirrorError("flat and normal distributions cannot be mixed")
-
-    flat_metadata: list[ReleaseMetadata] = []
-    if dist is None:
-        root_metadata = None
-        scheme = urllib.parse.urlsplit(request.src).scheme
-        should_probe_root = scheme != "ftp" or _ftp_root_has_release(request)
-        if should_probe_root:
+def _resolve_flat_repository(request: RepositoryRequest, dist: tuple[str, ...], flat_metadata: list[ReleaseMetadata]) -> ResolvedRepository:
+    """Check that all selected flat directories expose compatible index types."""
+    if request.section is not None or request.arch is not None:
+        raise AptMirrorError("flat repositories do not accept section or arch")
+    if not flat_metadata:
+        for directory in dist:
+            prefix = directory.rstrip("/")
+            if prefix == ".":
+                prefix = ""
             try:
-                root_metadata = _parse_release("./", _read_release(request, ""))
-            except ResourceMissing:
-                root_metadata = None
-        if root_metadata is not None and _root_is_flat(root_metadata, request.source):
-            dist = ("./",)
-            flat = True
-            flat_metadata = [root_metadata]
-        else:
-            dist = _list_distributions(request)
-
-    if flat:
-        if request.section is not None or request.arch is not None:
-            raise AptMirrorError("flat repositories do not accept section or arch")
-        if not flat_metadata:
-            for directory in dist:
-                prefix = directory.rstrip("/")
-                if prefix == ".":
-                    prefix = ""
-                try:
-                    data = _read_release(request, prefix)
-                except ResourceMissing as error:
-                    raise AptMirrorError(
-                        "apt-mirror2 v16 requires Release metadata even when "
-                        "check_gpg is false"
-                    ) from error
-                flat_metadata.append(_parse_release(directory, data))
-        index_types = [_flat_index_types(item) for item in flat_metadata]
-        binary_values = {item[0] for item in index_types}
-        source_values = {item[1] for item in index_types}
-        if len(binary_values) > 1 or (request.source and len(source_values) > 1):
-            raise AptMirrorError(
-                "selected flat directories must expose the same binary and source index types"
-            )
-        flat_binaries = binary_values == {True}
-        has_sources = source_values == {True}
-        if not flat_binaries and not (request.source and has_sources):
-            raise AptMirrorError("flat Release metadata has no requested package indexes")
-        if request.source and flat_binaries and not has_sources:
-            raise AptMirrorError("flat Release metadata has no Sources index")
-        return ResolvedRepository(
-            src=request.src,
-            dst=request.dst,
-            dist=dist,
-            section=(),
-            arch=("all",) if flat_binaries else (),
-            source=request.source,
-            binaries=flat_binaries,
-            flat=True,
-            check_gpg=request.check_gpg,
-            keyrings=request.keyrings,
+                data = _read_release(request, prefix)
+            except ResourceMissing as error:
+                raise AptMirrorError(
+                    "apt-mirror2 v16 requires Release metadata even when "
+                    "check_gpg is false"
+                ) from error
+            flat_metadata.append(_parse_release(directory, data))
+    index_types = [_flat_index_types(item) for item in flat_metadata]
+    binary_values = {item[0] for item in index_types}
+    source_values = {item[1] for item in index_types}
+    if len(binary_values) > 1 or (request.source and len(source_values) > 1):
+        raise AptMirrorError(
+            "selected flat directories must expose the same binary and source index types"
         )
+    flat_binaries = binary_values == {True}
+    has_sources = source_values == {True}
+    if not flat_binaries and not (request.source and has_sources):
+        raise AptMirrorError("flat Release metadata has no requested package indexes")
+    if request.source and flat_binaries and not has_sources:
+        raise AptMirrorError("flat Release metadata has no Sources index")
+    return ResolvedRepository(
+        src=request.src,
+        dst=request.dst,
+        dist=dist,
+        section=(),
+        arch=("all",) if flat_binaries else (),
+        source=request.source,
+        binaries=flat_binaries,
+        flat=True,
+        check_gpg=request.check_gpg,
+        keyrings=request.keyrings,
+    )
 
-    metadata: list[ReleaseMetadata] = []
-    for name in dist:
-        try:
-            metadata.append(_parse_release(name, _read_release(request, f"dists/{name}")))
-        except ResourceMissing:
-            if explicit_dist:
-                raise AptMirrorError(f"distribution {name} has no Release metadata")
-    if not metadata:
-        raise AptMirrorError("no valid distributions found")
-    valid_dist = tuple(item.dist for item in metadata)
-    if not explicit_dist:
-        _guard_distribution_shrink(global_dst / request.dst, valid_dist)
+
+def _resolve_archive_indexes(request: RepositoryRequest, metadata: list[ReleaseMetadata], valid_dist: tuple[str, ...]) -> ResolvedRepository:
+    """Resolve components and architectures from the selected archive metadata."""
     sections = request.section
     if sections is None:
         missing_components = [item.dist for item in metadata if not item.components]
@@ -1053,6 +992,61 @@ def resolve_repository(raw: dict[str, object], global_dst: Path) -> ResolvedRepo
     )
 
 
+def _probe_root_release(request: RepositoryRequest) -> ReleaseMetadata | None:
+    """Probe a potential flat repository before listing named distributions."""
+    if urllib.parse.urlsplit(request.src).scheme == "ftp" and not _ftp_root_has_release(request):
+        return None
+    try:
+        return _parse_release("./", _read_release(request, ""))
+    except ResourceMissing:
+        return None
+
+
+def resolve_repository(raw: dict[str, object], global_dst: Path) -> ResolvedRepository:
+    """Resolve omitted selections for one repository config item.
+
+    Args:
+        raw(dict): Validated repository payload.
+        global_dst(Path): Package destination used by the shrink guard.
+
+    Returns:
+        repository(ResolvedRepository): Native apt-mirror2 selections.
+    """
+    request = _request_from_dict(raw)
+    explicit_dist = request.dist is not None
+    dist = request.dist
+    flat = bool(dist and any(item.endswith("/") for item in dist))
+    if flat and dist and not all(item.endswith("/") for item in dist):
+        raise AptMirrorError("flat and normal distributions cannot be mixed")
+
+    flat_metadata: list[ReleaseMetadata] = []
+    if dist is None:
+        root_metadata = _probe_root_release(request)
+        if root_metadata is not None and _root_is_flat(root_metadata, request.source):
+            dist = ("./",)
+            flat = True
+            flat_metadata = [root_metadata]
+        else:
+            dist = _list_distributions(request)
+
+    if flat:
+        return _resolve_flat_repository(request, dist, flat_metadata)
+
+    metadata: list[ReleaseMetadata] = []
+    for name in dist:
+        try:
+            metadata.append(_parse_release(name, _read_release(request, f"dists/{name}")))
+        except ResourceMissing:
+            if explicit_dist:
+                raise AptMirrorError(f"distribution {name} has no Release metadata")
+    if not metadata:
+        raise AptMirrorError("no valid distributions found")
+    valid_dist = tuple(item.dist for item in metadata)
+    if not explicit_dist:
+        _guard_distribution_shrink(global_dst / request.dst, valid_dist)
+    return _resolve_archive_indexes(request, metadata, valid_dist)
+
+
 def _build_source_options(repository: ResolvedRepository, include_arch: bool) -> str:
     options: list[str] = []
     if include_arch:
@@ -1062,11 +1056,7 @@ def _build_source_options(repository: ResolvedRepository, include_arch: bool) ->
     return f"[{' '.join(options)}] " if options else ""
 
 
-def render_config(
-    payload: dict[str, object],
-    repositories: list[ResolvedRepository],
-    runtime: Path,
-) -> str:
+def render_config(payload: dict[str, object], repositories: list[ResolvedRepository], runtime: Path) -> str:
     """Render an isolated apt-mirror2 configuration.
 
     Args:
@@ -1117,7 +1107,6 @@ def render_config(
 
 
 def _terminate_child(signum: int, frame: object) -> None:
-    global _ACTIVE_PROCESS
     del frame
     if _ACTIVE_PROCESS is not None:
         _ACTIVE_PROCESS.terminate()
