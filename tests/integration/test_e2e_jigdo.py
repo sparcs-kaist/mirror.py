@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-
 _FIXTURE_ROOT = "/tmp/mirror-jigdo-e2e"
 _VERSION = "1.0"
 _ARCH = "amd64"
@@ -82,9 +81,7 @@ ln -s {_VERSION} "$root/cdimage/current"
 
 
 @pytest.mark.integration
-def test_jigdo_standalone_reconstructs_all_three_dvds(
-    mirror_stack, jigdo_fixture
-):
+def test_jigdo_standalone_reconstructs_all_three_dvds(mirror_stack, jigdo_fixture):
     """Standalone sync reconstructs DVD 1-3 and preserves them on a second run."""
     destination = "/srv/publish/jigdo-standalone"
     first = _run_standalone(
@@ -109,9 +106,7 @@ def test_jigdo_standalone_reconstructs_all_three_dvds(
 
 
 @pytest.mark.integration
-def test_jigdo_daemon_reports_success_and_failed_reconstruction(
-    mirror_stack, jigdo_fixture
-):
+def test_jigdo_daemon_reports_success_and_failed_reconstruction(mirror_stack, jigdo_fixture):
     """Daemon records ACTIVE on success and ERROR without replacing trace on failure."""
     package_id = "jigdo-test"
     destination = "/srv/publish/jigdo-daemon"
@@ -240,6 +235,7 @@ def _write_config(config: dict) -> None:
         ["docker", "exec", "-i", "mirror", "tee", "/etc/mirror/config.json"],
         input=json.dumps(config, indent=2).encode(),
         capture_output=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
 

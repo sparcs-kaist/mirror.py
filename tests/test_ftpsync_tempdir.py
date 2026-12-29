@@ -1,4 +1,5 @@
 """ftpsync work directories survive Master restarts and are cleaned on completion."""
+
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -130,6 +131,7 @@ def test_apply_owner_recursive_covers_whole_tree(monkeypatch, tmp_path):
 
     seen = []
     import mirror.logger.handler as handler_mod
+
     monkeypatch.setattr(
         handler_mod, "apply_configured_owner", lambda p: seen.append(Path(p))
     )

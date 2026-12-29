@@ -1,19 +1,20 @@
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 import mirror.toolbox
-import os
-import time
+
 import logging
+import os
 import subprocess
+import time
 from pathlib import Path
 
 _DEFAULT_RSYNC_FLAGS = "vrltDH"
 _SAFE_RSYNC_FLAGS = "vrlptDHaznhPxWENcimub"
 
 
-def _validate_flag_option(value, name: str, whitelist: str | None = None) -> str:
+def _validate_flag_option(value: object, name: str, whitelist: str | None = None) -> str:
     """Validate an rsync flag option string (option_exclude or option_include).
 
     Args:
@@ -25,7 +26,7 @@ def _validate_flag_option(value, name: str, whitelist: str | None = None) -> str
         value(str): The validated value unchanged.
     """
     if not isinstance(value, str):
-        raise ValueError(f"Invalid rsync {name}: must be a string")
+        raise mirror.ConfigurationError(f"Invalid rsync {name}: must be a string")
     for c in value:
         if c == "-" or c.isspace() or ord(c) < 32 or ord(c) == 127:
             raise ValueError(f"Invalid rsync {name}: disallowed character {c!r}")
@@ -34,7 +35,7 @@ def _validate_flag_option(value, name: str, whitelist: str | None = None) -> str
     return value
 
 
-def _validate_excludes(value) -> list[str]:
+def _validate_excludes(value: object) -> list[str]:
     """Validate a list of rsync --exclude patterns.
 
     Args:
@@ -44,10 +45,10 @@ def _validate_excludes(value) -> list[str]:
         excludes(list[str]): Copy of the validated list.
     """
     if not isinstance(value, list):
-        raise ValueError("Invalid rsync exclude option: must be a list")
+        raise mirror.ConfigurationError("Invalid rsync exclude option: must be a list")
     for item in value:
         if not isinstance(item, str):
-            raise ValueError("Invalid rsync exclude option: each item must be a string")
+            raise mirror.ConfigurationError("Invalid rsync exclude option: each item must be a string")
         if any(ord(c) < 32 or ord(c) == 127 for c in item):
             raise ValueError("Invalid rsync exclude option: item contains control characters")
     return list(value)
@@ -55,7 +56,7 @@ def _validate_excludes(value) -> list[str]:
 
 def setup(path: Path, package: mirror.structure.Package) -> None:
     """Prepare the sync environment (no-op for rsync)."""
-    pass
+
 
 def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigger: str = "auto") -> None:
     """Run rsync sync for the given package.
@@ -81,11 +82,10 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
         excludes = package.settings.options.get("exclude", [])
 
         # 2. FFTS Check
-        if ffts_val:
-            if not check_ffts_update(package, pkg_logger):
-                pkg_logger.info("FFTS check: Up to date. Skipping sync.")
-                mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
-                return
+        if ffts_val and not check_ffts_update(package, pkg_logger):
+            pkg_logger.info("FFTS check: Up to date. Skipping sync.")
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+            return
 
         # 3. Prepare command and env
         command, env = rsync(
@@ -122,20 +122,11 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
         pkg_logger.error(e)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
     except Exception as e:
-        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}")
+        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
-def rsync(
-    logger: logging.Logger,
-    pkgid: str,
-    src: str,
-    dst: Path,
-    user: str,
-    password: str,
-    option_exclude: str = "",
-    option_include: str = "",
-    excludes: list[str] | None = None,
-) -> tuple[list[str], dict[str, str]]:
+
+def rsync(logger: logging.Logger, pkgid: str, src: str, dst: Path, user: str, password: str, option_exclude: str = "", option_include: str = "", excludes: list[str] | None = None) -> tuple[list[str], dict[str, str]]:
     """Build the rsync command list and environment dictionary.
 
     Args:
@@ -231,6 +222,7 @@ def check_ffts_update(package: mirror.structure.Package, pkg_logger: logging.Log
             capture_output=True,
             text=True,
             timeout=process_timeout,
+            check=False,
         )
 
         if result.returncode == 0:
@@ -245,17 +237,18 @@ def check_ffts_update(package: mirror.structure.Package, pkg_logger: logging.Log
             # Assume update needed on error to avoid skipping a required sync
             return True
 
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError) as e:
         pkg_logger.error(f"FFTS check for {package.pkgid} failed: {e}")
         # Assume update needed on error to avoid skipping a required sync
         return True
 
 
-def plugin():
+def plugin() -> "mirror.plugin.PluginRecord":
     """Entry-point factory for the rsync plug-in.
 
     Returns:
         record(mirror.plugin.PluginRecord): Sync plug-in record exposing execute and on_sync_done.
     """
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="rsync", execute=execute)

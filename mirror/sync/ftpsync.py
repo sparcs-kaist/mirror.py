@@ -1,39 +1,35 @@
 import mirror
-import mirror.structure
-import mirror.socket.worker
-import mirror.sync
 import mirror.logger
+import mirror.socket.worker
+import mirror.structure
+import mirror.sync
 
-from tempfile import mkdtemp
-from base64 import b64decode
-from hashlib import sha256
-from pathlib import Path
-import subprocess
+import datetime
 import logging
-import shutil
-import shlex
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
-import uuid
-import datetime
 import urllib.parse
+import uuid
+from base64 import b64decode
+from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
+from tempfile import mkdtemp
 
 ARCHVSYNC_REPO = "https://salsa.debian.org/mirror-team/archvsync.git"
 
 _ftpsync_handles: dict[str, Path] = {}
 
+
 def setup(path: Path, package: mirror.structure.Package) -> None:
     """Prepare the sync environment (no-op for ftpsync top-level setup)."""
-    pass
 
-def setup_ftpsync(
-    path: Path,
-    package: mirror.structure.Package,
-    log_dir: Path | None = None,
-    log_name: str | None = None,
-    logger: logging.Logger | None = None,
-) -> None:
+
+def setup_ftpsync(path: Path, package: mirror.structure.Package, log_dir: Path | None = None, log_name: str | None = None, logger: logging.Logger | None = None) -> None:
     """Set up archvsync binary and ftpsync.conf in a temporary directory.
 
     Args:
@@ -94,6 +90,7 @@ def _apply_owner_recursive(root: Path) -> None:
         base = Path(dirpath)
         for name in dirnames + filenames:
             apply_configured_owner(base / name)
+
 
 def _workdir_prefix(pkgid: str) -> str:
     """Return the stable per-package prefix used for ftpsync work directories."""
@@ -197,14 +194,14 @@ def execute(package: mirror.structure.Package, logger: logging.Logger, trigger: 
         )
 
     except Exception as e:
-        logger.error(f"ftpsync for {package.pkgid} failed: {e}")
+        logger.error(f"ftpsync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         # Clean up temp dir; on_sync_done won't be called on this path because
         # the worker job was never created.
         cleanup_workdirs(package.pkgid, logger)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
-def on_sync_done(package: mirror.structure.Package, logger: logging.Logger, success: bool, returncode) -> None:
+def on_sync_done(package: mirror.structure.Package, logger: logging.Logger, success: bool, returncode: int | None) -> None:
     """Clean up ftpsync temporary directory after sync completes.
 
     Args:
@@ -240,6 +237,7 @@ def _check_git() -> bool:
     """Return True if git is available on PATH."""
     return shutil.which("git") is not None
 
+
 def _clone_archvsync(path: Path) -> bool:
     """Clone the archvsync repository into path/archvsync.
 
@@ -253,11 +251,13 @@ def _clone_archvsync(path: Path) -> bool:
         result = subprocess.run(
             ["git", "clone", "--depth", "1", ARCHVSYNC_REPO, str(path / "archvsync")],
             capture_output=True,
-            timeout=60
+            timeout=60,
+            check=False,
         )
         return result.returncode == 0
     except (subprocess.TimeoutExpired, subprocess.SubprocessError):
         return False
+
 
 def _extract_archvsync(path: Path) -> bool:
     """Materialize the bundled archvsync ftpsync script into path.
@@ -293,6 +293,7 @@ def _extract_archvsync(path: Path) -> bool:
         logger.warning("archvsync extraction failed: %s", exc)
         return False
 
+
 def _split_rsync_src(src: str, opts: dict) -> tuple[str, str]:
     """Split an rsync source into the RSYNC_HOST and RSYNC_PATH ftpsync expects.
 
@@ -323,11 +324,7 @@ def _split_rsync_src(src: str, opts: dict) -> tuple[str, str]:
     return src, explicit_path
 
 
-def _config(
-    package: mirror.structure.Package,
-    log_dir: Path | None = None,
-    log_name: str | None = None,
-) -> str:
+def _config(package: mirror.structure.Package, log_dir: Path | None = None, log_name: str | None = None) -> str:
     """Build ftpsync.conf content with shell-safe quoting.
 
     Args:
@@ -338,7 +335,7 @@ def _config(
     """
     opts = package.settings.options
 
-    def _q(key: str, value) -> str:
+    def _q(key: str, value: object) -> str:
         s = str(value)
         if "\n" in s or "\r" in s:
             raise ValueError(f"ftpsync option {key} must not contain newlines")
@@ -371,32 +368,27 @@ def _config(
     email = opts.get('email')
     if email:
         lines.append(f"MAILTO={_q('email', email)}")
-    # INFO_* and ARCH_* default from the global settings.ftpsync block;
-    # per-package options override on a per-key basis; emitted only when non-empty.
-    gftp = mirror.conf.ftpsync
-    maintainer = opts.get('maintainer', gftp.maintainer)
-    if maintainer:
-        lines.append(f"INFO_MAINTAINER={_q('maintainer', maintainer)}")
-    sponsor = opts.get('sponsor', gftp.sponsor)
-    if sponsor:
-        lines.append(f"INFO_SPONSOR={_q('sponsor', sponsor)}")
-    country = opts.get('country', gftp.country)
-    if country:
-        lines.append(f"INFO_COUNTRY={_q('country', country)}")
-    location = opts.get('location', gftp.location)
-    if location:
-        lines.append(f"INFO_LOCATION={_q('location', location)}")
-    throughput = opts.get('throughput', gftp.throughput)
-    if throughput:
-        lines.append(f"INFO_THROUGHPUT={_q('throughput', throughput)}")
-    arch_include = opts.get('arch_include', gftp.include)
-    if arch_include:
-        lines.append(f"ARCH_INCLUDE={_q('arch_include', arch_include)}")
-    arch_exclude = opts.get('arch_exclude', gftp.exclude)
-    if arch_exclude:
-        lines.append(f"ARCH_EXCLUDE={_q('arch_exclude', arch_exclude)}")
+    _append_mirror_info(lines, opts, _q)
     lines.append(f"LOGDIR={_q('logdir', log_dir or opts.get('logdir', mirror.conf.logfolder))}")
     return "\n".join(lines) + "\n"
+
+
+def _append_mirror_info(lines: list[str], options: dict, quote: Callable[[str, object], str]) -> None:
+    """Append non-empty global or package-specific mirror metadata."""
+    global_settings = mirror.conf.ftpsync
+    values = (
+        ("INFO_MAINTAINER", "maintainer", global_settings.maintainer),
+        ("INFO_SPONSOR", "sponsor", global_settings.sponsor),
+        ("INFO_COUNTRY", "country", global_settings.country),
+        ("INFO_LOCATION", "location", global_settings.location),
+        ("INFO_THROUGHPUT", "throughput", global_settings.throughput),
+        ("ARCH_INCLUDE", "arch_include", global_settings.include),
+        ("ARCH_EXCLUDE", "arch_exclude", global_settings.exclude),
+    )
+    for config_key, option_key, default in values:
+        value = options.get(option_key, default)
+        if value:
+            lines.append(f"{config_key}={quote(option_key, value)}")
 
 
 def _safe_name(value: str) -> str:
@@ -434,12 +426,7 @@ def _prepare_log_path(path: Path) -> None:
     apply_configured_owner(path)
 
 
-def _log_helper_command(
-    package_log_path: Path,
-    prelude_log_path: Path,
-    ftpsync_log_dir: Path,
-    ftpsync_log_name: str,
-) -> list[str]:
+def _log_helper_command(package_log_path: Path, prelude_log_path: Path, ftpsync_log_dir: Path, ftpsync_log_name: str) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -457,7 +444,8 @@ def _log_helper_command(
     ]
 
 
-def plugin():
+def plugin() -> "mirror.plugin.PluginRecord":
     """Entry-point factory for the ftpsync plug-in."""
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="ftpsync", execute=execute, on_sync_done=on_sync_done)

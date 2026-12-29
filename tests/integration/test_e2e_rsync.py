@@ -45,7 +45,7 @@ def test_ffts_short_circuit_when_unchanged(mirror_stack):
 
     logs = mirror_stack.read_package_log_dir("rsync-test")
     assert logs, "No package log files found for rsync-test"
-    latest_log = sorted(logs)[-1]
+    latest_log = max(logs)
     log_text = latest_log.read_text(errors="replace") if latest_log.suffix != ".gz" else _read_gz(latest_log)
     assert "FFTS check: Up to date." in log_text, (
         f"Expected 'FFTS check: Up to date.' in latest log {latest_log}, got:\n{log_text[-2000:]}"
@@ -82,7 +82,7 @@ def test_ffts_changed_triggers_full_sync(mirror_stack):
 
         logs = mirror_stack.read_package_log_dir("rsync-test")
         assert logs, "No package log files found for rsync-test"
-        latest_log = sorted(logs)[-1]
+        latest_log = max(logs)
         log_text = latest_log.read_text(errors="replace") if latest_log.suffix != ".gz" else _read_gz(latest_log)
         assert "FFTS check: Update needed." in log_text, (
             f"Expected 'FFTS check: Update needed.' in latest log {latest_log}, got:\n{log_text[-2000:]}"
@@ -131,5 +131,6 @@ def _wait_for_new_sync(mirror_stack, pkgid: str, prev_lastsync: float, timeout: 
 def _read_gz(path: Path) -> str:
     """Read a gzip-compressed log file as text."""
     import gzip
+
     with gzip.open(path, "rt", errors="replace") as fh:
         return fh.read()

@@ -1,13 +1,9 @@
 """Tests for jigdo plugin registration and CLI command."""
 
-import mirror
-import mirror.sync
-
 import pytest
 from click.testing import CliRunner
 
 from mirror.command.worker_execute import worker_execute_group
-
 
 pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 
@@ -15,6 +11,7 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 # ---------------------------------------------------------------------------
 # CLI tests
 # ---------------------------------------------------------------------------
+
 
 def test_jigdo_command_help_lists_supported_options():
     """worker-execute jigdo --help must describe the command and its options."""
@@ -97,11 +94,7 @@ def test_jigdo_command_default_excludes_and_includes(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("option", ["--jigdo-include", "--jigdo-exclude"])
-def test_jigdo_command_rejects_repeated_image_filter(
-    option,
-    monkeypatch,
-    tmp_path,
-):
+def test_jigdo_command_rejects_repeated_image_filter(option, monkeypatch, tmp_path):
     """Each image filter option may be specified at most once."""
     called = False
 

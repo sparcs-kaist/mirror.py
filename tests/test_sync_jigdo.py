@@ -14,8 +14,8 @@ from unittest.mock import MagicMock
 import pytest
 
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 from mirror.sync.jigdo import (
     JIGDO_DEFAULT_TIMEOUT,
@@ -33,7 +33,6 @@ from mirror.sync.jigdo import (
     write_trace_file,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -46,12 +45,7 @@ def standalone_hostname(monkeypatch):
     monkeypatch.setattr("mirror.sync.jigdo.socket.getfqdn", lambda: "mirror.example")
 
 
-def _make_package(
-    pkgid: str = "jigdo",
-    src: str = "rsync://mirror.example.com/debian-cd/",
-    dst: str = "/srv/mirror/debian-cd",
-    options: dict = None,
-) -> mirror.structure.Package:
+def _make_package(pkgid: str = "jigdo", src: str = "rsync://mirror.example.com/debian-cd/", dst: str = "/srv/mirror/debian-cd", options: dict | None = None) -> mirror.structure.Package:
     """Build a minimal Package for jigdo sync tests."""
     settings = mirror.structure.PackageSettings(
         hidden=False,
@@ -92,16 +86,7 @@ def _make_fake_runner(returncode: int = 0):
     return runner
 
 
-def _write_jigdo_set(
-    base: Path,
-    *,
-    version: str = "v",
-    arch: str = "amd64",
-    set_name: str = "dvd",
-    image_names: tuple[str, ...] = ("debian-v-amd64-DVD-1.iso",),
-    create_images: bool = True,
-    compressed_jigdo: bool = False,
-) -> None:
+def _write_jigdo_set(base: Path, *, version: str = "v", arch: str = "amd64", set_name: str = "dvd", image_names: tuple[str, ...] = ("debian-v-amd64-DVD-1.iso",), create_images: bool = True, compressed_jigdo: bool = False) -> None:
     jigdo_dir = base / version / arch / f"jigdo-{set_name}"
     image_dir = base / version / arch / f"iso-{set_name}"
     jigdo_dir.mkdir(parents=True, exist_ok=True)
@@ -215,9 +200,7 @@ def test_build_final_rsync_command_protects_generated_images_before_includes():
 @pytest.mark.parametrize(
     "builder", (build_template_rsync_command, build_final_rsync_command)
 )
-def test_rsync_commands_preserve_custom_trace_from_delete_and_overwrite(
-    tmp_path, builder
-):
+def test_rsync_commands_preserve_custom_trace_from_delete_and_overwrite(tmp_path, builder):
     src = tmp_path / "src"
     dst = tmp_path / "dst"
     src.mkdir()

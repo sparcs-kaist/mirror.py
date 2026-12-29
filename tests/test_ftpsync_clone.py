@@ -25,6 +25,7 @@ def _network_available() -> bool:
             ["git", "ls-remote", ftpsync_mod.ARCHVSYNC_REPO],
             capture_output=True,
             timeout=30,
+            check=False,
         )
         return result.returncode == 0
     except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
