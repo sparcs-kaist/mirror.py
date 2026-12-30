@@ -155,10 +155,13 @@ def test_default_config_matches_python_loader_and_is_valid(tmp_path, monkeypatch
         (("settings", "logger", "level"), "VERBOSE"),
         (("settings", "logger", "packagelevel"), "VERBOSE"),
         (("settings", "logger", "format"), "plain text"),
+        (("settings", "logger", "format"), "%(message)d"),
+        (("settings", "logger", "format"), "%(created)x"),
         (("settings", "logger", "packageformat"), "plain text"),
         (("settings", "logger", "fileformat", "filename"), ""),
         (("settings", "logger", "fileformat", "base"), ""),
         (("settings", "logger", "fileformat", "folder"), "{unknown}"),
+        (("settings", "logger", "fileformat", "filename"), "{year:04d}.log"),
         (("settings", "logger", "fileformat", "filename"), "{packageid}"),
         (("settings", "logger", "packagefileformat", "filename"), "{unknown}.log"),
         (("settings", "logger", "packageformat"), "{unknown} %(message)s"),
@@ -180,15 +183,21 @@ def test_editor_and_runtime_reject_invalid_logger_settings(tmp_path, monkeypatch
         mirror.config.load(config_path)
 
 
-def test_editor_and_runtime_accept_python_logger_formats(tmp_path, monkeypatch):
+@pytest.mark.parametrize("log_format", [
+    "",
+    "%(created).2f %(levelno)04x %(message)s",
+    "%(levelno)04X %(created).2F %(msecs)E %(relativeCreated)G",
+    "%%(message)s",
+])
+def test_editor_and_runtime_accept_python_logger_formats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_format: str) -> None:
     config = _default_config()
     config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
     logger = config["settings"]["logger"]
     logger["level"] = "FATAL"
     logger["packagelevel"] = "WARN"
-    logger["format"] = ""
+    logger["format"] = log_format
     logger["packageformat"] = (
-        "{{literal}} [{package!r:>10}] %(levelname)-8s %(message)r"
+        "{{literal}} [{package!r:>10}] %%(escaped)s %(levelname)-8s %(message)r"
     )
 
     assert _run_schema("schema.validateConfig(payload)", config) == []
@@ -196,10 +205,19 @@ def test_editor_and_runtime_accept_python_logger_formats(tmp_path, monkeypatch):
     mirror.config.load(config_path)
 
 
-def test_editor_and_runtime_reject_identical_state_paths(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("statfile", "statusfile"),
+    [
+        ("state.json", "state.json"),
+        ("state.json", "./archive/../state.json"),
+        ("nested/state.json", "nested//./other/../state.json"),
+    ],
+)
+def test_editor_and_runtime_reject_identical_state_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statfile: str, statusfile: str) -> None:
     config = _default_config()
     config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
-    config["settings"]["statusfile"] = config["settings"]["statfile"]
+    config["settings"]["statfile"] = str(tmp_path / statfile)
+    config["settings"]["statusfile"] = f"{tmp_path}/{statusfile}"
 
     errors = [
         issue for issue in _run_schema("schema.validateConfig(payload)", config)

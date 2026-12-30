@@ -52,7 +52,14 @@ const LOG_RECORD_FIELDS = new Set([
   "threadName",
 ]);
 
-const LOG_FORMAT_FIELD = /%\((\w+)\)[#0+ -]*(?:\d+)?(?:\.\d+)?[diouxefgcrsa]/g;
+const FLOAT_LOG_RECORD_FIELDS = new Set([
+  "created",
+  "msecs",
+  "relativeCreated",
+]);
+const INTEGER_LOG_RECORD_FIELDS = new Set(["levelno", "lineno", "process"]);
+
+const LOG_FORMAT_FIELD = /%\((\w+)\)[#0+ -]*(?:\d+)?(?:\.\d+)?([diouxXefgEFGcrsa])/g;
 
 const stringList = (description) => ({
   type: "array",
@@ -593,15 +600,24 @@ function validDuration(value) {
 function validLoggerFormat(value) {
   if (value === "") return true;
 
-  let matched = false;
+  // Python validates the raw template before expanding escaped percent signs.
+  if (value.search(LOG_FORMAT_FIELD) === -1) return false;
+  const format = value.replaceAll("%%", "");
   let cursor = 0;
-  for (const match of value.matchAll(LOG_FORMAT_FIELD)) {
-    if (value.slice(cursor, match.index).replaceAll("%%", "").includes("%")) return false;
-    if (!LOG_RECORD_FIELDS.has(match[1])) return false;
-    matched = true;
+  for (const match of format.matchAll(LOG_FORMAT_FIELD)) {
+    if (format.slice(cursor, match.index).includes("%")) return false;
+    const [, field, type] = match;
+    const conversion = type.toLowerCase();
+    if (!LOG_RECORD_FIELDS.has(field)) return false;
+    if (!"sra".includes(conversion)) {
+      const numeric = FLOAT_LOG_RECORD_FIELDS.has(field) && "diuefg".includes(conversion);
+      const integer = INTEGER_LOG_RECORD_FIELDS.has(field);
+      const thread = field === "thread" && conversion !== "c";
+      if (!numeric && !integer && !thread) return false;
+    }
     cursor = match.index + match[0].length;
   }
-  return matched && !value.slice(cursor).replaceAll("%%", "").includes("%");
+  return !format.slice(cursor).includes("%");
 }
 
 const LOG_PATH_FIELDS = new Set([
@@ -612,9 +628,26 @@ const LOG_PACKAGE_FIELDS = new Set(["package", "packageid"]);
 function hasValidLogFields(template, fields) {
   // Split out escaped braces before checking named Python format fields.
   const literal = template.replaceAll("{{", "").replaceAll("}}", "");
-  const rest = literal.replace(/\{(\w+)(?:![ars])?(?::[^{}]*)?\}/g,
-    (field, name) => fields.has(name) ? "" : field);
+  const rest = literal.replace(/\{(\w+)(?:![ars])?(?::([^{}]*))?\}/g,
+    (field, name, spec = "") => (
+      fields.has(name) && /^(?:.[<^>]|[<^>])?\d*(?:\.\d+)?s?$/.test(spec) ? "" : field
+    ));
   return !/[{}]/.test(rest);
+}
+
+function normalizeLinuxPath(path) {
+  const absolute = path.startsWith("/");
+  const parts = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (parts.length && parts.at(-1) !== "..") parts.pop();
+      else if (!absolute) parts.push(part);
+    } else {
+      parts.push(part);
+    }
+  }
+  return absolute ? `/${parts.join("/")}` : parts.join("/") || ".";
 }
 
 function validateLoggerSettings(settings, issues) {
@@ -780,7 +813,7 @@ export function validateConfig(value) {
     if (
       typeof value.settings.statfile === "string"
       && typeof value.settings.statusfile === "string"
-      && value.settings.statfile === value.settings.statusfile
+      && normalizeLinuxPath(value.settings.statfile) === normalizeLinuxPath(value.settings.statusfile)
     ) {
       issues.push({
         path: ["settings", "statusfile"],

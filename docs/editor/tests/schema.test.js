@@ -57,6 +57,9 @@ test('runtime-invalid logger levels, formats, and filenames are rejected', () =>
     [['level'], 'VERBOSE'],
     [['packagelevel'], 'VERBOSE'],
     [['format'], 'plain text'],
+    [['format'], '%(message)d'],
+    [['format'], '%(created)x'],
+    [['format'], '%(thread)c'],
     [['packageformat'], 'plain text'],
     [['fileformat', 'filename'], ''],
     [['packagefileformat', 'filename'], ''],
@@ -64,6 +67,7 @@ test('runtime-invalid logger levels, formats, and filenames are rejected', () =>
     [['fileformat', 'base'], ''],
     [['fileformat', 'filename'], '{packageid}'],
     [['fileformat', 'folder'], '{unknown}'],
+    [['fileformat', 'filename'], '{year:04d}.log'],
     [['packagefileformat', 'filename'], '{package}.log'],
   ];
 
@@ -85,9 +89,13 @@ test('Python-valid logger aliases and formats remain accepted', () => {
   config.settings.logger.level = 'FATAL';
   config.settings.logger.packagelevel = 'WARN';
   config.settings.logger.format = '';
-  config.settings.logger.packageformat = '{{literal}} [{package!r:>10}] %(levelname)-8s %(message)r';
+  config.settings.logger.packageformat = '{{literal}} [{package!r:>10}] %%(escaped)s %(levelname)-8s %(message)r';
 
   assert.deepEqual(validateConfig(config), []);
+  for (const format of ['%(created).2f %(levelno)04x %(message)s', '%(levelno)04X %(created).2F %(msecs)E %(relativeCreated)G', '%%(message)s']) {
+    config.settings.logger.format = format;
+    assert.deepEqual(validateConfig(config), []);
+  }
 });
 
 test('taskName log field warns about older Python runtimes', () => {
@@ -99,15 +107,29 @@ test('taskName log field warns about older Python runtimes', () => {
   assert.match(issues[0].message, /Python 3.12/);
 });
 
-test('runtime state output paths must be distinct', () => {
-  const config = createDefaultConfig();
-  config.settings.statusfile = config.settings.statfile;
+test('runtime state output paths must be lexically distinct', () => {
+  for (const [statfile, statusfile] of [
+    ['/tmp/state.json', '/tmp/state.json'],
+    ['/tmp/state.json', '/tmp//./archive/../state.json'],
+    ['state/stat.json', 'state/./archive/../stat.json'],
+  ]) {
+    const config = createDefaultConfig();
+    config.settings.statfile = statfile;
+    config.settings.statusfile = statusfile;
 
-  assert.ok(validateConfig(config).some((issue) => (
-    issue.severity === 'error'
-    && issue.path.join('.') === 'settings.statusfile'
-    && issue.message.includes('distinct')
-  )));
+    assert.ok(validateConfig(config).some((issue) => (
+      issue.severity === 'error'
+      && issue.path.join('.') === 'settings.statusfile'
+      && issue.message.includes('distinct')
+    )));
+  }
+
+  const config = createDefaultConfig();
+  config.settings.statfile = '/tmp/state.json';
+  config.settings.statusfile = 'tmp/state.json';
+  assert.equal(validateConfig(config).some((issue) => (
+    issue.path.join('.') === 'settings.statusfile'
+  )), false);
 });
 
 test('blank package IDs cannot select every worker job', () => {
