@@ -1,9 +1,11 @@
 """Concurrent _jobs access is thread-safe."""
 
 import os
+import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -159,3 +161,53 @@ def test_stop_kills_descendants_after_group_leader_exits(tmp_path: Path, leader_
     assert not job.is_running
     time.sleep(0.9)
     assert not survived.exists()
+
+
+def test_finished_group_ignores_zombie_only_members(finished_job_factory: Callable[[str], process.Job]) -> None:
+    """A zombie alone in the process group must not keep a job active."""
+    job = finished_job_factory("zombie")
+    # Leave a real group member unreaped until after the completion notification.
+    with subprocess.Popen(["true"], start_new_session=True) as zombie:
+        result = os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+        assert result.si_pid == zombie.pid
+        job._process_group_id = os.getpgid(zombie.pid)
+        os.killpg(job._process_group_id, 0)
+        with patch("mirror.socket.worker.send_finished_notification") as notify:
+            process.prune_finished()
+            process.prune_finished()
+        notify.assert_called_once_with(job.id, True, 0)
+        assert process.get(job.id) is None
+        assert not job.is_running
+
+
+def test_group_scan_ignores_unrelated_and_vanished_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unrelated = tmp_path / "10"
+    unrelated.mkdir()
+    (unrelated / "stat").mkdir()
+    zombie = tmp_path / "20"
+    zombie.mkdir()
+    (zombie / "stat").write_bytes(b"20 (worker ) \xff (name)) Z 1 77 77 0")
+    (tmp_path / "30").mkdir()
+
+    monkeypatch.setattr(process, "_PROC_ROOT", tmp_path)
+    monkeypatch.setattr(process.os, "getpgid", lambda pid: 88 if pid == 10 else 77)
+
+    assert process._process_group_has_only_zombies(77)
+
+
+@pytest.mark.parametrize("state", ["live", "unreadable", "reused"])
+def test_group_scan_requires_all_members_to_be_zombies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    (tmp_path / "20").mkdir()
+    (tmp_path / "20" / "stat").write_bytes(b"20 (zombie) Z 1 77 77 0")
+    (tmp_path / "30").mkdir()
+    stat = tmp_path / "30" / "stat"
+    if state == "unreadable":
+        stat.mkdir()
+    elif state == "reused":
+        stat.write_bytes(b"30 (other) Z 1 88 88 0")
+    else:
+        stat.write_bytes(b"30 (running) S 1 77 77 0")
+    monkeypatch.setattr(process, "_PROC_ROOT", tmp_path)
+    monkeypatch.setattr(process.os, "getpgid", lambda pid: 77)
+
+    assert not process._process_group_has_only_zombies(77)

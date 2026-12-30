@@ -23,6 +23,35 @@ HELPER_DRAIN_TIMEOUT = 5.0
 
 # Seconds to wait for log helper to terminate before sending SIGKILL.
 FOREGROUND_HELPER_KILL_TIMEOUT = 5.0
+_PROC_ROOT = Path("/proc")
+
+
+def _process_group_has_only_zombies(pgid: int) -> bool:
+    """Confirm zombie-only membership after the group leader has exited."""
+    found_zombie = False
+    try:
+        for entry in _PROC_ROOT.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.getpgid(int(entry.name)) != pgid:
+                    continue
+                stat = (entry / "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                # A process can exit between enumeration and reading its state.
+                continue
+
+            # The command may contain parentheses and non-UTF-8 bytes. Recheck
+            # the group in case the PID was reused between getpgid and read.
+            _, details = stat.rsplit(b")", 1)
+            state, _, group, *_ = details.split(maxsplit=3)
+            if int(group) != pgid or state not in {b"X", b"Z"}:
+                return False
+            found_zombie = True
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not inspect process group %s: %s", pgid, exc)
+        return False
+    return found_zombie
 
 
 def _should_clear_groups(uid: Optional[int], gid: Optional[int]) -> bool:
@@ -291,14 +320,26 @@ class Job:
 
     def _group_exists_locked(self) -> bool:
         """Forget a finished group so subsequent stops cannot target a recycled ID."""
-        if self._process_group_id is None:
+        pgid = self._process_group_id
+        if pgid is None:
             return False
+        if self.process is not None and self.process.poll() is None:
+            return True
         try:
-            os.killpg(self._process_group_id, 0)
+            os.killpg(pgid, 0)
         except ProcessLookupError:
             self._process_group_id = None
             return False
-        return True
+        except OSError:
+            # Permission and transient kernel errors cannot prove completion.
+            return True
+
+        # Recheck for children forked while their parent was exiting during the scan.
+        for _ in range(2):
+            if not _process_group_has_only_zombies(pgid):
+                return True
+        self._process_group_id = None
+        return False
 
     def _stop_process_group_locked(self, timeout: float) -> None:
         """Terminate the group even if its leader has already exited."""
@@ -309,7 +350,6 @@ class Job:
             os.killpg(pgid, signal.SIGTERM)
             deadline = time.monotonic() + timeout
             while self._group_exists_locked():
-                self.process.poll()
                 if time.monotonic() >= deadline:
                     os.killpg(pgid, signal.SIGKILL)
                     break
