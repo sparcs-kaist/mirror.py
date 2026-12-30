@@ -449,7 +449,7 @@ def _apply_reload() -> dict:
     try:
         _validate_state_paths(config_path, STAT_DATA_PATH, STATUS_PATH)
         mirror.structure.Config.load_from_dict(sanitized_dict)
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
         return {
             "status": "error",
             "error": f"config validation failed: {exc}",
@@ -473,7 +473,7 @@ def _apply_reload() -> dict:
     # in-memory. This must happen BEFORE any state mutation.
     try:
         candidates = _validate_candidate_packages(sanitized_dict)
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
         return {
             "status": "error",
             "error": f"config validation failed: {exc}",

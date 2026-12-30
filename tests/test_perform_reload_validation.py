@@ -70,6 +70,22 @@ def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory
         mirror.sync._watchdog_fired.clear()
 
 
+def test_stat_read_failure_preserves_live_configuration(val_env: dict) -> None:
+    """A state file read error must fail validation before the reload mutates state."""
+    packages = mirror.packages
+    conf = mirror.conf
+    stat_path = val_env["stat_path"]
+    stat_path.unlink()
+    stat_path.mkdir()
+
+    result = mirror.config._perform_reload()
+
+    assert result["status"] == "error"
+    assert str(stat_path) in result["error"]
+    assert mirror.packages is packages
+    assert mirror.conf is conf
+
+
 # ---------------------------------------------------------------------------
 # Test 1: malformed JSON → error, no state change
 # ---------------------------------------------------------------------------
