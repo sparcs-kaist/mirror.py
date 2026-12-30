@@ -583,7 +583,7 @@ def packages_from_rpc(payload: dict) -> list[Package]:
     for raw in payload.get("packages", []):
         try:
             result.append(_fallback_package_from_dict(raw))
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
             continue
     return result
 
@@ -1938,7 +1938,7 @@ class MirrorTUI:
                 try:
                     info = await asyncio.to_thread(client.get_runtime_info)
                     self._apply_runtime_info(info)
-                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                except (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
                     state._set_toast("class:warning", f"Runtime info unavailable: {exc}")
             return True
         except (OSError, RuntimeError, TypeError, ValueError) as exc:

@@ -430,6 +430,11 @@ class TestPackagesFromRpc:
         result = packages_from_rpc({"packages": []})
         assert result == []
 
+    def test_overflowing_timestamp_does_not_hide_other_packages(self) -> None:
+        payload = self._build_payload("valid")
+        payload["packages"].insert(0, {"id": "bad", "timestamp": 10**400})
+        assert [pkg.pkgid for pkg in packages_from_rpc(payload)] == ["valid"]
+
     def test_unknown_synctype_falls_back_instead_of_dropping(self):
         # A package whose synctype is not in mirror.sync.methods should still
         # appear in the result (via _fallback_package_from_dict) rather than
