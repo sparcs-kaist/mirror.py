@@ -4,26 +4,39 @@ import time
 from mirror import event
 
 
-def test_event_system():
+def test_event_system() -> None:
+    """Public dispatch returns before completion and respects off on the next post."""
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
     results = []
 
-    def on_sync_finished(package_id, status):
+    def on_sync_finished(package_id: str, status: str) -> None:
+        started.set()
+        release.wait(timeout=5)
         results.append((package_id, status))
 
-    @event.listener("test_event")
-    def on_test_event(msg):
-        results.append(msg)
+    @event.listener("sync_finished", priority=100)
+    def mark_finished(package_id: str, status: str) -> None:
+        finished.set()
 
     event.on("sync_finished", on_sync_finished)
     try:
-        event.post_event("sync_finished", "pkg_123", status="success", wait=True)
-        event.post_event("test_event", "hello world", wait=True)
+        event.post_event("sync_finished", "pkg_123", status="success")
+        assert started.wait(timeout=2)
+        assert not finished.is_set()
+        release.set()
+        assert finished.wait(timeout=2)
+
         event.off("sync_finished", on_sync_finished)
-        event.post_event("sync_finished", "pkg_456", status="fail", wait=True)
-        assert results == [("pkg_123", "success"), "hello world"]
+        finished.clear()
+        event.post_event("sync_finished", "pkg_456", status="fail")
+        assert finished.wait(timeout=2)
+        assert results == [("pkg_123", "success")]
     finally:
+        release.set()
         event.off("sync_finished", on_sync_finished)
-        event.off("test_event", on_test_event)
+        event.off("sync_finished", mark_finished)
 
 
 def test_post_event_passes_payload_positional_args():
