@@ -68,6 +68,9 @@ test('runtime-invalid logger levels, formats, and filenames are rejected', () =>
     [['fileformat', 'filename'], '{packageid}'],
     [['fileformat', 'folder'], '{unknown}'],
     [['fileformat', 'filename'], '{year:04d}.log'],
+    [['fileformat', 'filename'], '{packageid:s}'],
+    [['fileformat', 'filename'], '{packageid!s}'],
+    [['fileformat', 'filename'], '{year:.0}'],
     [['packagefileformat', 'filename'], '{package}.log'],
   ];
 
@@ -96,6 +99,18 @@ test('Python-valid logger aliases and formats remain accepted', () => {
     config.settings.logger.format = format;
     assert.deepEqual(validateConfig(config), []);
   }
+});
+
+test('log filenames use the correct package ID and field index bounds', () => {
+  const config = createDefaultConfig();
+  config.settings.logger.fileformat.filename = '{year[0]}.log';
+  config.settings.logger.packagefileformat.filename = '{packageid[0]}.log';
+
+  assert.deepEqual(validateConfig(config), []);
+  config.settings.logger.fileformat.filename = '{packageid[0]}.log';
+  assert.ok(validateConfig(config).some((issue) => (
+    issue.path.join('.') === 'settings.logger.fileformat.filename' && issue.severity === 'error'
+  )));
 });
 
 test('taskName log field warns about older Python runtimes', () => {

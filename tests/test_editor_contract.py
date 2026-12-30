@@ -163,6 +163,11 @@ def test_default_config_matches_python_loader_and_is_valid(tmp_path, monkeypatch
         (("settings", "logger", "fileformat", "folder"), "{unknown}"),
         (("settings", "logger", "fileformat", "filename"), "{year:04d}.log"),
         (("settings", "logger", "fileformat", "filename"), "{packageid}"),
+        (("settings", "logger", "fileformat", "filename"), "{packageid:s}"),
+        (("settings", "logger", "fileformat", "filename"), "{packageid!s}"),
+        (("settings", "logger", "fileformat", "filename"), "{year:.0}"),
+        (("settings", "logger", "fileformat", "filename"), "{year[4]}.log"),
+        (("settings", "logger", "fileformat", "filename"), "{packageid!r:.0s}{year:.0}"),
         (("settings", "logger", "packagefileformat", "filename"), "{unknown}.log"),
         (("settings", "logger", "packageformat"), "{unknown} %(message)s"),
     ],
@@ -199,6 +204,17 @@ def test_editor_and_runtime_accept_python_logger_formats(tmp_path: Path, monkeyp
     logger["packageformat"] = (
         "{{literal}} [{package!r:>10}] %%(escaped)s %(levelname)-8s %(message)r"
     )
+
+    assert _run_schema("schema.validateConfig(payload)", config) == []
+    config_path.write_text(json.dumps(config))
+    mirror.config.load(config_path)
+
+
+@pytest.mark.parametrize("filename", ["{year[0]}.log", "{{{year[3]}}}", "{packageid!r}", "{year:1.0s}"])
+def test_editor_and_runtime_accept_log_filenames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
+    config = _default_config()
+    config_path = _prepare_runtime_config(config, tmp_path, monkeypatch)
+    config["settings"]["logger"]["fileformat"]["filename"] = filename
 
     assert _run_schema("schema.validateConfig(payload)", config) == []
     config_path.write_text(json.dumps(config))

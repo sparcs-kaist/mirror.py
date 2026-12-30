@@ -620,19 +620,40 @@ function validLoggerFormat(value) {
   return !format.slice(cursor).includes("%");
 }
 
-const LOG_PATH_FIELDS = new Set([
-  "year", "month", "day", "hour", "minute", "second", "microsecond", "packageid",
-]);
-const LOG_PACKAGE_FIELDS = new Set(["package", "packageid"]);
+// Match the sample strings used by the Python logger's configuration checks.
+const LOG_PATH_VALUES = {
+  year: "2000", month: "01", day: "02", hour: "03", minute: "04", second: "05",
+  microsecond: "006000", packageid: "",
+};
+const LOG_PACKAGE_PATH_VALUES = { ...LOG_PATH_VALUES, packageid: "package" };
+const LOG_PACKAGE_VALUES = { package: "package", packageid: "package" };
 
-function hasValidLogFields(template, fields) {
-  // Split out escaped braces before checking named Python format fields.
-  const literal = template.replaceAll("{{", "").replaceAll("}}", "");
-  const rest = literal.replace(/\{(\w+)(?:![ars])?(?::([^{}]*))?\}/g,
-    (field, name, spec = "") => (
-      fields.has(name) && /^(?:.[<^>]|[<^>])?\d*(?:\.\d+)?s?$/.test(spec) ? "" : field
-    ));
-  return !/[{}]/.test(rest);
+function validLogTemplate(template, values, requireNonempty = false) {
+  let nonempty = false;
+  // Distinguish escaped braces, replacement fields, literal text and unmatched braces.
+  for (const [token, field] of template.matchAll(/\{\{|\}\}|\{([^{}]*)\}|[^{}]+|[{}]/g)) {
+    if (token === "{" || token === "}") return false;
+    if (field === undefined) {
+      nonempty = true;
+      continue;
+    }
+    const match = /^(\w+)((?:\[\d+\])*)(?:!([ars]))?(?::(.*))?$/.exec(field);
+    if (!match || !Object.hasOwn(values, match[1])) return false;
+    const [, name, indices, conversion, spec = ""] = match;
+    let value = values[name];
+    for (const [, index] of indices.matchAll(/\[(\d+)\]/g)) {
+      value = value[Number(index)];
+      if (value === undefined) return false;
+    }
+
+    // Check string width and precision without allocating the requested padding.
+    const format = /^(?:.[<^>]|[<^>])?(\d+)?(?:\.(\d+))?s?$/u.exec(spec);
+    if (!format) return false;
+    const [, width, precision] = format;
+    const quoted = conversion === "r" || conversion === "a";
+    nonempty ||= Number(width) > 0 || (Number(precision) !== 0 && (quoted || value.length > 0));
+  }
+  return nonempty || !requireNonempty;
 }
 
 function normalizeLinuxPath(path) {
@@ -658,7 +679,7 @@ function validateLoggerSettings(settings, issues) {
     const value = logger[key];
     if (typeof value !== "string") continue;
     if (!validLoggerFormat(value)
-        || (key === "packageformat" && !hasValidLogFields(value, LOG_PACKAGE_FIELDS))) {
+        || (key === "packageformat" && !validLogTemplate(value, LOG_PACKAGE_VALUES))) {
       issues.push({
         path: ["settings", "logger", key],
         message: "Use a valid Python logging format and supported placeholders.",
@@ -676,13 +697,14 @@ function validateLoggerSettings(settings, issues) {
   for (const key of ["fileformat", "packagefileformat"]) {
     const file = logger[key];
     if (!isObject(file)) continue;
+    const values = key === "fileformat" ? LOG_PATH_VALUES : LOG_PACKAGE_PATH_VALUES;
     for (const field of ["base", "folder", "filename"]) {
       const value = file[field];
       if (typeof value !== "string") continue;
-      const emptyName = field === "filename" && key === "fileformat"
-        && /^(?:\{packageid\})+$/.test(value);
-      if ((field !== "folder" && value === "") || emptyName
-          || (field !== "base" && !hasValidLogFields(value, LOG_PATH_FIELDS))) {
+      const valid = field === "base"
+        ? value !== ""
+        : validLogTemplate(value, values, field === "filename");
+      if (!valid) {
         issues.push({
           path: ["settings", "logger", key, field],
           message: "Use a valid log path with supported time or packageid placeholders.",
