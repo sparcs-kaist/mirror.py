@@ -451,6 +451,43 @@ def test_load_and_reload_apply_stat_extensions(reload_env: dict, monkeypatch: py
         assert info["plugins"]["sample"] == {"source": src}
 
 
+@pytest.mark.parametrize("failure", ["raise", "invalid_type", "not_serializable"])
+def test_failed_transforms_preserve_state_across_restart(reload_env: dict, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Failed in-place edits must not reach either persisted status file."""
+    def transform(payload: dict) -> dict | None:
+        if "packages" in payload:
+            payload["packages"].pop("pkg-one")
+        else:
+            payload["lists"].clear()
+        if failure == "raise":
+            raise ValueError("failed after mutation")
+        if failure == "invalid_type":
+            return None
+        return {"path": Path("invalid")}
+
+    monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", ("broken", transform))
+    monkeypatch.setattr(mirror.plugin, "_web_status_transform_owner", ("broken", transform))
+    monkeypatch.setattr(mirror, "status", {}, raising=False)
+    package = mirror.packages["pkg-one"]
+    package.status = "ERROR"
+    package.statusinfo.errorcount = 7
+    package.lastsync = 1234
+
+    assert mirror.config.reload()["status"] == "ok"
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == ["pkg-one"]
+    assert published["pkg-one"]["errorcount"] == 7
+    assert mirror.status == published
+
+    mirror.config.load(reload_env["config_path"])
+    restored = mirror.packages["pkg-one"]
+    assert restored.status == "ERROR"
+    assert restored.statusinfo.errorcount == 7
+    assert restored.lastsync == 1234
+    saved = json.loads(reload_env["stat_path"].read_text())
+    assert saved["packages"]["pkg-one"]["status"]["statusinfo"]["errorcount"] == 7
+
+
 def test_equivalent_duration_and_omitted_defaults_are_unchanged(reload_env: dict) -> None:
     package = _make_pkg_entry("pkg-one", syncrate="PT60M")
     del package["settings"]["options"]

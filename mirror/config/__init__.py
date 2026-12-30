@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import tempfile
@@ -370,8 +371,6 @@ def _apply_reload() -> dict:
             "error": str (only when status=="error"),
         }
     """
-    import copy
-
     import mirror.socket.worker
     import mirror.structure
     import mirror.sync
@@ -580,6 +579,14 @@ def reload() -> dict:
     return _perform_reload()
 
 
+def _validate_status_result(result: object) -> dict:
+    """Require a JSON object before a plug-in result enters the shared payload."""
+    if not isinstance(result, dict):
+        raise TypeError("Status plug-in must return a dictionary")
+    json.dumps(result, allow_nan=False)
+    return result
+
+
 def _collect_status_fields(package: mirror.structure.Package, hooks: list[tuple[str, Callable]], field: str) -> dict:
     """Isolate optional plug-in fields so one broken hook cannot prevent a state write."""
     extras = {}
@@ -591,6 +598,18 @@ def _collect_status_fields(package: mirror.structure.Package, hooks: list[tuple[
         except Exception as exc:
             mirror.log.warning(f"Status plug-in {plugin_name} {field} failed: {exc}", exc_info=mirror.debug)
     return extras
+
+
+def _apply_status_transform(payload: dict, owner: tuple[str, Callable] | None, channel: str) -> dict:
+    """Keep the original payload if a transform mutates its input and then fails."""
+    if owner is None:
+        return payload
+    plugin_name, transform = owner
+    try:
+        return _validate_status_result(transform(copy.deepcopy(payload)))
+    except Exception as exc:
+        mirror.log.warning(f"{channel} transform from plug-in '{plugin_name}' failed: {exc}", exc_info=mirror.debug)
+        return payload
 
 
 def generate_and_save_web_status() -> None:
@@ -636,14 +655,7 @@ def generate_and_save_web_status() -> None:
             if extras:
                 web_status[pkg_id]["plugins"] = extras
 
-        import mirror.plugin as _plugin
-
-        if _plugin._web_status_transform_owner is not None:
-            plugin_name, transform_fn = _plugin._web_status_transform_owner
-            try:
-                web_status = transform_fn(web_status)
-            except Exception as e:
-                mirror.log.warning(f"Web status transform from plug-in '{plugin_name}' failed: {e}", exc_info=mirror.debug)
+        web_status = _apply_status_transform(web_status, mirror.plugin._web_status_transform_owner, "Web status")
 
         try:
             _atomic_write_json(STATUS_PATH, web_status, mode=0o644)
@@ -672,16 +684,7 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
         "packages": packages_dict,
     }
 
-    import mirror.plugin as _plugin
-
-    if _plugin._stat_transform_owner is not None:
-        plugin_name, transform_fn = _plugin._stat_transform_owner
-        try:
-            full_stat = transform_fn(full_stat)
-        except Exception as e:
-            mirror.log.warning(f"Stat transform from plug-in '{plugin_name}' failed: {e}", exc_info=mirror.debug)
-
-    return full_stat
+    return _apply_status_transform(full_stat, mirror.plugin._stat_transform_owner, "Stat")
 
 
 def save_stat_data() -> None:
