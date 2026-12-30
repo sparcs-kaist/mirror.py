@@ -594,7 +594,7 @@ def _collect_status_fields(package: mirror.structure.Package, hooks: list[tuple[
         try:
             contributed = hook(package)
             if contributed:
-                extras[plugin_name] = contributed
+                extras[plugin_name] = _validate_status_result(contributed)
         except Exception as exc:
             mirror.log.warning(f"Status plug-in {plugin_name} {field} failed: {exc}", exc_info=mirror.debug)
     return extras

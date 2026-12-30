@@ -488,6 +488,27 @@ def test_failed_transforms_preserve_state_across_restart(reload_env: dict, monke
     assert saved["packages"]["pkg-one"]["status"]["statusinfo"]["errorcount"] == 7
 
 
+def test_invalid_extension_does_not_block_startup_or_sibling_fields(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    def invalid(package: mirror.structure.Package) -> dict:
+        return {"nested": [Path(package.settings.dst)]}
+
+    def valid(package: mirror.structure.Package) -> dict:
+        return {"source": package.settings.src}
+
+    hooks = [("broken", invalid), ("sample", valid)]
+    monkeypatch.setattr(mirror.plugin, "_status_stat_hooks", hooks)
+    monkeypatch.setattr(mirror.plugin, "_status_web_hooks", hooks)
+    monkeypatch.setattr(mirror, "status", {}, raising=False)
+    mirror.config.load(reload_env["config_path"])
+
+    saved = json.loads(reload_env["stat_path"].read_text())
+    published = json.loads(reload_env["status_path"].read_text())
+    expected = {"sample": {"source": "rsync://src/a"}}
+    assert saved["packages"]["pkg-one"]["status"]["statusinfo"]["plugins"] == expected
+    assert published["pkg-one"]["plugins"] == expected
+    assert any("broken" in str(call) for call in mirror.log.warning.call_args_list)
+
+
 def test_equivalent_duration_and_omitted_defaults_are_unchanged(reload_env: dict) -> None:
     package = _make_pkg_entry("pkg-one", syncrate="PT60M")
     del package["settings"]["options"]
