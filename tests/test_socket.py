@@ -3,7 +3,6 @@ import os
 import queue
 import socket
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -141,7 +140,7 @@ class TestMasterServer:
             finally:
                 server.stop()
 
-    def test_master_list_packages(self):
+    def test_master_list_packages(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test list_packages command"""
         from unittest.mock import MagicMock
 
@@ -172,8 +171,7 @@ class TestMasterServer:
             mock_packages = MagicMock()
             mock_packages.values.return_value = [pkg]
 
-            original = getattr(mirror, 'packages', None)
-            mirror.packages = mock_packages
+            monkeypatch.setattr(mirror, "packages", mock_packages, raising=False)
 
             server = MasterServer(socket_path)
             server.start()
@@ -204,9 +202,8 @@ class TestMasterServer:
                     assert "rpc-test-secret" not in json.dumps(response)
             finally:
                 server.stop()
-                mirror.packages = original
 
-    def test_master_package_ops(self):
+    def test_master_package_ops(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test package operations (start_sync, stop_sync, get_package)"""
         from unittest.mock import MagicMock
 
@@ -223,21 +220,12 @@ class TestMasterServer:
             mock_packages = MagicMock()
             mock_packages.get.return_value = pkg
 
-            mock_sync = MagicMock()
-            mock_worker = MagicMock()
-            mock_worker.stop_command.return_value = {"status": "stopped"}
+            mock_start = MagicMock()
+            mock_stop = MagicMock(return_value={"status": "stopped"})
 
-            original_packages = getattr(mirror, 'packages', None)
-            original_sync_in_sysmod = sys.modules.get('mirror.sync')
-            original_sync_attr = getattr(mirror, 'sync', None)
-            original_worker_in_sysmod = sys.modules.get('mirror.socket.worker')
-            original_worker_attr = getattr(mirror.socket, 'worker', None)
-
-            mirror.packages = mock_packages
-            sys.modules['mirror.sync'] = mock_sync
-            mirror.sync = mock_sync
-            sys.modules['mirror.socket.worker'] = mock_worker
-            mirror.socket.worker = mock_worker
+            monkeypatch.setattr(mirror, "packages", mock_packages, raising=False)
+            monkeypatch.setattr(mirror.sync, "start", mock_start)
+            monkeypatch.setattr(mirror.socket.worker, "stop_command", mock_stop)
 
             server = MasterServer(socket_path)
             server.start()
@@ -249,7 +237,7 @@ class TestMasterServer:
                     result = client.start_sync("pkg1")
                     assert result["package_id"] == "pkg1"
                     assert result["status"] == "started"
-                    mock_sync.start.assert_called_once()
+                    mock_start.assert_called_once()
 
                     # set syncing state for stop test
                     pkg.is_syncing.return_value = True
@@ -258,30 +246,13 @@ class TestMasterServer:
                     result = client.stop_sync("pkg1")
                     assert result["package_id"] == "pkg1"
                     assert result["status"] == "stopped"
-                    mock_worker.stop_command.assert_called_once_with(job_id="pkg1")
+                    mock_stop.assert_called_once_with(job_id="pkg1")
 
                     # get_package
                     result = client.get_package("pkg1")
                     assert result["id"] == "pkg1"
             finally:
                 server.stop()
-                mirror.packages = original_packages
-                if original_sync_in_sysmod is not None:
-                    sys.modules['mirror.sync'] = original_sync_in_sysmod
-                else:
-                    sys.modules.pop('mirror.sync', None)
-                if original_sync_attr is not None:
-                    mirror.sync = original_sync_attr
-                else:
-                    delattr(mirror, 'sync')
-                if original_worker_in_sysmod is not None:
-                    sys.modules['mirror.socket.worker'] = original_worker_in_sysmod
-                else:
-                    sys.modules.pop('mirror.socket.worker', None)
-                if original_worker_attr is not None:
-                    mirror.socket.worker = original_worker_attr
-                else:
-                    delattr(mirror.socket, 'worker')
 
     @pytest.mark.parametrize(
         "worker_result",
@@ -331,7 +302,7 @@ class TestMasterServer:
         with pytest.raises(ConnectionError, match="worker unavailable"):
             server._handle_stop_sync("pkg1")
 
-    def test_master_get_package_omits_settings(self):
+    def test_master_get_package_omits_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """get_package returns status fields without sync credentials."""
         import mirror
 
@@ -354,8 +325,8 @@ class TestMasterServer:
             )
             pkg.statusinfo.runninglog = "/var/log/mirror/packages/private.log"
 
-            original = getattr(mirror, "packages", None)
-            mirror.packages = type("Packages", (), {"get": lambda self, key: pkg})()
+            packages = type("Packages", (), {"get": lambda self, key: pkg})()
+            monkeypatch.setattr(mirror, "packages", packages, raising=False)
             server = MasterServer(socket_path)
             server.start()
             time.sleep(0.1)
@@ -365,7 +336,6 @@ class TestMasterServer:
                     response = client.get_package("private")
             finally:
                 server.stop()
-                mirror.packages = original
 
             assert response["syncrate"] == "PUSH"
             assert response["status"]["status"] == "ERROR"

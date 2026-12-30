@@ -86,14 +86,24 @@ def socket_env(tmp_path, monkeypatch, make_config):
     monkeypatch.setattr(mirror.config, "SOCKET_PATH", str(tmp_path / "mirror.sock"), raising=False)
     monkeypatch.setattr(mirror, "log", MagicMock(), raising=False)
 
-    mirror.conf = mirror.structure.Config.load_from_dict(initial_cfg)
-    mirror.packages = mirror.structure.Packages(
-        {
-            "pkg-one": {
-                **_make_pkg_entry("pkg-one"),
-                "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        mirror.structure.Config.load_from_dict(initial_cfg),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mirror,
+        "packages",
+        mirror.structure.Packages(
+            {
+                "pkg-one": {
+                    **_make_pkg_entry("pkg-one"),
+                    "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+                }
             }
-        }
+        ),
+        raising=False,
     )
 
     with mirror.sync._start_lock:

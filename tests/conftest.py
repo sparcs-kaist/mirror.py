@@ -171,8 +171,12 @@ def reload_config_factory(reload_settings_factory, reload_package_factory):
 
 @pytest.fixture
 def daemon_master_server():
-    """Patch the master server constructor for daemon unit tests."""
-    with patch("mirror.socket.master.MasterServer") as mock:
+    """Keep daemon unit tests from starting a reconnect thread or retaining the server."""
+    with (
+        patch("mirror.socket.master.MasterServer") as mock,
+        patch("mirror.socket.master._instance", None),
+        patch("mirror.socket.worker.init_instance"),
+    ):
         yield mock
 
 
