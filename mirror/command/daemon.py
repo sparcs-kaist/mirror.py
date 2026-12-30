@@ -232,6 +232,7 @@ def daemon(config: str) -> None:
             for package in mirror.packages.values():
                 try:
                     if package.is_syncing():
+                        started_at = package.timestamp
                         worker_syncing, progress = _get_worker_progress(package.pkgid)
                         if worker_syncing is None or mirror.sync.is_preparing(package.pkgid):
                             _clear_mismatch(package.pkgid)
@@ -249,11 +250,15 @@ def daemon(config: str) -> None:
                         first_seen = _note_mismatch(package.pkgid, now)
                         if now - first_seen < MISMATCH_GRACE_SECONDS:
                             continue
-                        sync_age = now - (package.timestamp / 1000.0)  # timestamp is ms
+                        sync_age = now - (started_at / 1000.0)  # timestamp is ms
                         if sync_age < SETUP_GRACE_SECONDS:
                             continue
                         with mirror.config._reload_state_lock:
-                            if not package.is_syncing():
+                            if (
+                                mirror.packages.get(package.pkgid) is not package
+                                or not package.is_syncing()
+                                or package.timestamp != started_at
+                            ):
                                 _clear_mismatch(package.pkgid)
                                 continue
                             mirror.log.warning(
@@ -272,6 +277,7 @@ def daemon(config: str) -> None:
                                 mirror.log.warning(
                                     f"Log cleanup failed for {package.pkgid}: {exc}", exc_info=mirror.debug
                                 )
+                            mirror.sync.cleanup_orphan(package.pkgid, package.synctype)
                             package.statusinfo.runninglog = None
                             package.set_status("ERROR")
                         _clear_mismatch(package.pkgid)

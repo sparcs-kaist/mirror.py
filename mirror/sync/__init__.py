@@ -333,6 +333,28 @@ def get_extra_args(pkgid: str) -> dict[str, str]:
         return dict(_extra_args.get(pkgid, {}))
 
 
+def cleanup_orphan(pkgid: str, synctype: str | None = None) -> None:
+    """Clean up a lost job under the reload state lock without reporting completion.
+
+    Args:
+        pkgid: Package whose worker job is no longer running.
+        synctype: Original sync method, if the package is still configured.
+
+    Returns:
+        None.
+    """
+    if synctype is None or synctype == "ftpsync":
+        from mirror.sync.ftpsync import cleanup_workdirs
+
+        try:
+            cleanup_workdirs(pkgid, mirror.log)
+        except OSError as exc:
+            mirror.log.warning("Cannot clean up ftpsync directories for %s: %s", pkgid, exc)
+    with _start_lock:
+        _extra_args.pop(pkgid, None)
+        _watchdog_fired.discard(pkgid)
+
+
 def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
     """Handle sync completion: log result, call per-module hook, update package status.
 
@@ -372,9 +394,7 @@ def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
 
         if package is None:
             # A removed job may finish after the reload stop deadline.
-            from mirror.sync.ftpsync import cleanup_workdirs
-
-            cleanup_workdirs(pkgid, mirror.log)
+            cleanup_orphan(pkgid)
             mirror.log.warning(
                 f"on_sync_done({pkgid}): package no longer in config "
                 "(likely removed via reload); cleaning up sync state without status update"
@@ -384,9 +404,6 @@ def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
                     mirror.logger.close_logger(pkglogger)
                 except Exception as exc:
                     mirror.log.error(f"on_sync_done({pkgid}): close_logger failed: {exc}", exc_info=mirror.debug)
-            with _start_lock:
-                _extra_args.pop(pkgid, None)
-                _watchdog_fired.discard(pkgid)
             return
 
         # Stale/duplicate completion: the package already left SYNC. This happens
