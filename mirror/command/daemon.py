@@ -109,12 +109,12 @@ def _watchdog_check(package: mirror.structure.Package, progress: dict | None = N
     )
     try:
         result = mirror.socket.worker.stop_command(job_id=package.pkgid)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+    except Exception as exc:
         # Release the marker so the next iteration can retry. Without this a
         # transient RPC error would leave the package locked out of watchdog
         # retries and stuck in SYNC indefinitely.
         mirror.sync.release_watchdog_fired(package.pkgid)
-        mirror.log.error(f"watchdog: stop_command failed for {package.pkgid}: {exc}")
+        mirror.log.error(f"watchdog: stop_command failed for {package.pkgid}: {exc}", exc_info=mirror.debug)
         return
 
     status = result.get("status") if isinstance(result, dict) else None

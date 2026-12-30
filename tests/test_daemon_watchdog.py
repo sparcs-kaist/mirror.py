@@ -196,7 +196,8 @@ def test_watchdog_under_cap(monkeypatch):
         assert pkgid not in _watchdog_fired
 
 
-def test_watchdog_releases_marker_on_stop_failure(monkeypatch):
+@pytest.mark.parametrize("error", [ConnectionError("transient"), AttributeError("malformed handshake")])
+def test_watchdog_releases_marker_on_stop_failure(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
     """When stop_command raises, the watchdog marker must be released so a retry is possible."""
     pkgid = "pkg-transient"
     _set_max_runtime(monkeypatch, 60)
@@ -210,7 +211,7 @@ def test_watchdog_releases_marker_on_stop_failure(monkeypatch):
     # First call: stop_command raises a transient error.
     monkeypatch.setattr(
         "mirror.socket.worker.stop_command",
-        lambda job_id: (_ for _ in ()).throw(ConnectionError("transient")),
+        MagicMock(side_effect=error),
     )
 
     # Must not raise.
