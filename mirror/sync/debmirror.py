@@ -11,6 +11,7 @@ import logging
 import os
 import posixpath
 import re
+import resource
 import shlex
 import signal
 import subprocess
@@ -469,23 +470,15 @@ def _redact_command(command: list[str]) -> str:
     return " ".join(redacted)
 
 
-# A fresh interpreter applies the file cap before exec, without running Python
-# between fork and exec in a possibly multithreaded parent. Keep the child's PID.
-_LIMITED_EXEC = """
-import os
-import resource
-import signal
-import sys
-
-soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-limit = int(sys.argv[1])
-if soft != resource.RLIM_INFINITY:
-    limit = min(soft, limit)
-resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-os.execvp(sys.argv[2], sys.argv[2:])
-"""
+def _limit_child_file_size() -> None:
+    """Limit files written by metadata subprocesses."""
+    current_soft, current_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = _MAX_METADATA_SIZE
+    if current_soft != resource.RLIM_INFINITY:
+        limit = min(limit, current_soft)
+    if current_hard != resource.RLIM_INFINITY:
+        limit = min(limit, current_hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, current_hard))
 
 
 class _LinkParser(html.parser.HTMLParser):
@@ -760,10 +753,12 @@ def _run_process(command: list[str], timeout: float, stdout: int | None = subpro
     global _ACTIVE_PROCESS
 
     try:
+        # Discovery runs in the dedicated single-threaded helper, never in the daemon.
         _ACTIVE_PROCESS = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC, str(_MAX_METADATA_SIZE), *command],
+            command,
             stdout=stdout,
             stderr=subprocess.DEVNULL,
+            preexec_fn=_limit_child_file_size,
         )
         output, _ = _ACTIVE_PROCESS.communicate(timeout=timeout)
         return subprocess.CompletedProcess(command, _ACTIVE_PROCESS.returncode, output, b"")
@@ -772,7 +767,7 @@ def _run_process(command: list[str], timeout: float, stdout: int | None = subpro
         _ACTIVE_PROCESS.kill()
         _ACTIVE_PROCESS.communicate()
         raise DiscoveryError("repository command timed out") from error
-    except OSError as error:
+    except (OSError, subprocess.SubprocessError) as error:
         raise DiscoveryError("repository command could not run") from error
     finally:
         _ACTIVE_PROCESS = None

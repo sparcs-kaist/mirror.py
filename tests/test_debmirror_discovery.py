@@ -358,6 +358,32 @@ def test_subprocess_file_output_is_limited() -> None:
         assert output.tell() <= discovery._MAX_METADATA_SIZE
 
 
+def test_missing_metadata_executable_reports_launch_failure(tmp_path: Path) -> None:
+    with pytest.raises(discovery.DiscoveryError, match="could not run") as error:
+        discovery._run_process([str(tmp_path / "missing")], 10)
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+    assert discovery._ACTIVE_PROCESS is None
+
+
+def test_metadata_timeout_reaps_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    popen = subprocess.Popen
+    child = None
+
+    def start(*args: object, **kwargs: object) -> subprocess.Popen:
+        nonlocal child
+        child = popen(*args, **kwargs)
+        return child
+
+    monkeypatch.setattr(discovery.subprocess, "Popen", start)
+    with pytest.raises(discovery.DiscoveryError, match="timed out"):
+        discovery._run_process([sys.executable, "-c", "import time; time.sleep(30)"], 0.1)
+    assert child is not None and child.returncode is not None
+    assert child.returncode < 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child.pid, os.WNOHANG)
+    assert discovery._ACTIVE_PROCESS is None
+
+
 def test_distribution_count_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     options = discovery._parse_native_options(_argv(tmp_path))
     monkeypatch.setattr(
