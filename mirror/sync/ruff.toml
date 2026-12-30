@@ -1,6 +1,0 @@
-extend = "../../pyproject.toml"
-
-# Sync modules import mirror before standard-library modules.
-[lint.isort]
-known-first-party = ["mirror"]
-section-order = ["future", "first-party", "standard-library", "third-party", "local-folder"]
