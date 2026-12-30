@@ -107,6 +107,27 @@ def test_load_external_plugins_empty_dict_does_not_crash():
     load_external_plugins({})
 
 
+def test_broken_distribution_metadata_preserves_builtins_and_other_groups(caplog: pytest.LogCaptureFixture) -> None:
+    """A failing metadata provider must not abort startup or skip subsequent groups."""
+    def factory() -> PluginRecord:
+        return sync_plugin(name="other_sync", execute=MagicMock())
+
+    entry = _make_fake_entry_point("other_sync", "mirror.sync", factory)
+
+    def discover(*, group: str) -> list:
+        if group == "mirror.event":
+            raise TypeError("malformed entry_points.txt")
+        return [entry] if group == "mirror.sync" else []
+
+    with patch("mirror.plugin.importlib.metadata.entry_points", side_effect=discover) as query:
+        load_external_plugins({})
+
+    assert "malformed entry_points.txt" in caplog.text
+    assert get_record("rsync") is not None
+    assert get_record("other_sync") is not None
+    assert any(call.kwargs["group"] == "mirror.status" for call in query.call_args_list)
+
+
 def test_disable_builtin_via_config():
     """Setting enabled=False in config removes the built-in from registry and methods."""
     assert "rsync" in mirror.plugin._registry

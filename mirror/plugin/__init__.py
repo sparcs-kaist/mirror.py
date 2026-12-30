@@ -714,8 +714,9 @@ def load_external_plugins(plugin_settings: dict) -> None:
     for group in ("mirror.sync", "mirror.event", "mirror.status"):
         try:
             eps = importlib.metadata.entry_points(group=group)
-        except (AttributeError, ImportError, OSError) as exc:
-            log.warning("Failed to query entry-point group %r: %s", group, exc)
+        except Exception as exc:
+            # Discovery reads metadata from all installed distributions, including unrelated ones.
+            log.warning("Failed to query entry-point group %r: %s", group, exc, exc_info=mirror.debug)
             continue
 
         for ep in eps:
