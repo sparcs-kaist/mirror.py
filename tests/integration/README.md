@@ -140,7 +140,7 @@ The regular `uv run pytest -m integration -v` run includes
 HTTPS access to `registry.npmjs.org`. A failed download fails the test.
 
 Each run samples ten distinct roots from the small candidate lists in
-[`npm_snapshot.py`](npm_snapshot.py). One has transitive dependencies, two
+`tests/integration/npm_snapshot.py`. One has transitive dependencies, two
 are scoped, and seven are other small packages. The collector follows runtime,
 optional and peer dependencies across all published versions. It rejects
 unexpected dependencies and limits the sample to 16 packages, 32 versions per
