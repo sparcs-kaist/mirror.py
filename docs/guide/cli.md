@@ -119,7 +119,14 @@ mirror config reload [--socket PATH] [--timeout SECONDS]
 Ask the running master to reload its configuration. The result reports added,
 removed, and modified packages plus any warnings. Settings that cannot be
 changed safely at runtime remain at their current values and require a daemon
-restart.
+restart. If a package is removed during sync preparation, the master keeps
+tracking it until the job finishes. Removal of a job already handed to the
+worker still requests a stop. A sync method change also waits until the current
+method's completion hook has run. Reload warnings identify deferred changes.
+Reloading again replaces or cancels a pending change for that package.
+After a master restart, the completion hook still uses the original method.
+Only runtime state is saved. Hooks cannot rely on previous connection settings
+being available after restart.
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -192,6 +199,10 @@ command constructs an ad hoc package, dispatches it through the normal sync
 plug-in, and executes delegated subprocesses in the current process. It returns
 zero on success and the subprocess return code, or `1`, on failure. Standalone
 runs do not write daemon `stat.json` or web status data.
+
+For `rsync`, `ubuntu`, and `jigdo`, supply both `--src` and `--dst`.
+These methods can delete files in the destination that are absent from the
+source. Missing or blank paths are rejected before synchronization.
 
 Built-in values of `SYNCTYPE` are `rsync`, `ftpsync`, `lftp`, `bandersnatch`,
 `local`, `ubuntu`, `jigdo`, `debmirror`, and `apt-mirror2`. The standalone

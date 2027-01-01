@@ -1,12 +1,12 @@
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
+
 import logging
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
-
 
 _UNSAFE_LFTP_CHARS = set(";!`'\"$|&<>(){}[]\\*?~#")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -62,7 +62,7 @@ def _parse_lftp_src(src: str) -> tuple[str, str]:
         raise ValueError("Invalid lftp source")
 
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as exc:
         raise ValueError("Invalid lftp source") from exc
 
@@ -95,7 +95,7 @@ def _validate_pattern_list(options: dict, key: str, default: list[str]) -> list[
         return list(default)
     value = options[key]
     if not isinstance(value, list):
-        raise ValueError("Invalid lftp option")
+        raise mirror.ConfigurationError("Invalid lftp option")
     for item in value:
         _quote_lftp_value(item)
     return list(value)
@@ -104,13 +104,13 @@ def _validate_pattern_list(options: dict, key: str, default: list[str]) -> list[
 def _validate_int_option(options: dict, key: str, default: int, minimum: int, maximum: int) -> int:
     value = options.get(key, default)
     if type(value) is not int or value < minimum or value > maximum:
-        raise ValueError("Invalid lftp option")
+        raise mirror.ConfigurationError("Invalid lftp option")
     return value
 
 
 def _validate_lftp_options(options: dict) -> dict:
     if not isinstance(options, dict):
-        raise ValueError("Invalid lftp option")
+        raise mirror.ConfigurationError("Invalid lftp option")
 
     list_options = options.get("list_options")
     if list_options is not None and list_options != "-a":
@@ -118,7 +118,7 @@ def _validate_lftp_options(options: dict) -> dict:
 
     scan_all_first = options.get("scan_all_first", False)
     if not isinstance(scan_all_first, bool):
-        raise ValueError("Invalid lftp option")
+        raise mirror.ConfigurationError("Invalid lftp option")
 
     exclude_x = _validate_pattern_list(options, "exclude_x", _DEFAULT_EXCLUDE_X)
     exclude_X = _validate_pattern_list(options, "exclude_X", _DEFAULT_EXCLUDE_X_UPPER)
@@ -174,7 +174,7 @@ def _build_lftp_script(src: str, dst: str, options: dict) -> str:
     return "; ".join(settings + [" ".join(mirror_args)])
 
 
-def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigger: str = "auto"):
+def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigger: str = "auto") -> None:
     """Run the lftp Sync method (CORE)
 
     Args:
@@ -209,11 +209,12 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
         )
 
     except Exception as e:
-        pkg_logger.error(f"lftp sync for {package.pkgid} failed: {e}")
+        pkg_logger.error(f"lftp sync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
-def plugin():
+def plugin() -> "mirror.plugin.PluginRecord":
     """Entry-point factory for the lftp plug-in."""
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="lftp", execute=execute)

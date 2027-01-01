@@ -69,13 +69,15 @@ class WorkerServer(BaseServer):
         if self.client_count == 0:
             raise ConnectionError("No clients connected to receive notification")
 
-        self.broadcast({
+        delivered = self.broadcast({
             "type": "notification",
             "event": "job_finished",
             "job_id": job_id,
             "success": success,
             "returncode": returncode,
         })
+        if delivered == 0:
+            raise ConnectionError("No clients received completion notification")
 
     def stop(self) -> None:
         """Stop the server and close all existing connections."""

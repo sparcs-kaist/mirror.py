@@ -1,4 +1,5 @@
 """Tests for runninglog clearing and reattach logic in mirror.sync.on_sync_done()."""
+
 import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch

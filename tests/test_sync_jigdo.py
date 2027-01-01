@@ -9,12 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 from mirror.sync.jigdo import (
     JIGDO_DEFAULT_TIMEOUT,
@@ -32,7 +33,6 @@ from mirror.sync.jigdo import (
     write_trace_file,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -45,12 +45,7 @@ def standalone_hostname(monkeypatch):
     monkeypatch.setattr("mirror.sync.jigdo.socket.getfqdn", lambda: "mirror.example")
 
 
-def _make_package(
-    pkgid: str = "jigdo",
-    src: str = "rsync://mirror.example.com/debian-cd/",
-    dst: str = "/srv/mirror/debian-cd",
-    options: dict = None,
-) -> mirror.structure.Package:
+def _make_package(pkgid: str = "jigdo", src: str = "rsync://mirror.example.com/debian-cd/", dst: str = "/srv/mirror/debian-cd", options: dict | None = None) -> mirror.structure.Package:
     """Build a minimal Package for jigdo sync tests."""
     settings = mirror.structure.PackageSettings(
         hidden=False,
@@ -91,16 +86,7 @@ def _make_fake_runner(returncode: int = 0):
     return runner
 
 
-def _write_jigdo_set(
-    base: Path,
-    *,
-    version: str = "v",
-    arch: str = "amd64",
-    set_name: str = "dvd",
-    image_names: tuple[str, ...] = ("debian-v-amd64-DVD-1.iso",),
-    create_images: bool = True,
-    compressed_jigdo: bool = False,
-) -> None:
+def _write_jigdo_set(base: Path, *, version: str = "v", arch: str = "amd64", set_name: str = "dvd", image_names: tuple[str, ...] = ("debian-v-amd64-DVD-1.iso",), create_images: bool = True, compressed_jigdo: bool = False) -> None:
     jigdo_dir = base / version / arch / f"jigdo-{set_name}"
     image_dir = base / version / arch / f"iso-{set_name}"
     jigdo_dir.mkdir(parents=True, exist_ok=True)
@@ -214,9 +200,7 @@ def test_build_final_rsync_command_protects_generated_images_before_includes():
 @pytest.mark.parametrize(
     "builder", (build_template_rsync_command, build_final_rsync_command)
 )
-def test_rsync_commands_preserve_custom_trace_from_delete_and_overwrite(
-    tmp_path, builder
-):
+def test_rsync_commands_preserve_custom_trace_from_delete_and_overwrite(tmp_path, builder):
     src = tmp_path / "src"
     dst = tmp_path / "dst"
     src.mkdir()
@@ -854,6 +838,25 @@ def test_run_standalone_creates_missing_dst(tmp_path):
     assert new_dst.is_dir()
 
 
+@pytest.mark.parametrize(("src", "dst"), [("", Path("/tmp/dst")), ("source", "")])
+def test_run_standalone_rejects_blank_paths_before_rsync(src, dst):
+    """Invalid paths must exit before either destructive rsync phase starts."""
+    calls = []
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_standalone(
+            src,
+            dst,
+            jigdo_file="jigdo-file",
+            debian_mirror="file:/mirror",
+            trace=False,
+            runner=lambda argv, **kwargs: calls.append(argv) or FakeResult(0),
+        )
+
+    assert exc_info.value.code == 1
+    assert calls == []
+
+
 def test_run_standalone_rejects_invalid_ere_before_rsync(tmp_path):
     calls = []
 
@@ -1046,6 +1049,31 @@ def test_execute_missing_required_option(monkeypatch):
     assert len(worker_calls) == 0
     assert len(sync_done_calls) == 1
     assert sync_done_calls[0] == ("jigdo", False, None)
+
+
+@pytest.mark.parametrize(("src", "dst"), [("", "/srv/mirror/jigdo"), ("source", "")])
+def test_execute_rejects_blank_paths_before_worker(monkeypatch, src, dst):
+    """Daemon execution must fail before delegating a destructive command."""
+    worker = MagicMock()
+    done = MagicMock()
+    monkeypatch.setattr("mirror.socket.worker.execute_command", worker)
+    monkeypatch.setattr("mirror.sync.on_sync_done", done)
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        SimpleNamespace(hostname="h", uid=1000, gid=1000),
+        raising=False,
+    )
+    package = _make_package(
+        src=src,
+        dst=dst,
+        options={"jigdo_file": "jigdo-file", "debian_mirror": "file:/mirror"},
+    )
+
+    execute(package, logging.getLogger("blank-jigdo"))
+
+    worker.assert_not_called()
+    done.assert_called_once_with("jigdo", success=False, returncode=None)
 
 
 # ---------------------------------------------------------------------------

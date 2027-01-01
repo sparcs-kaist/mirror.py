@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from mirror.command.daemon import should_auto_sync
 
 
@@ -18,54 +20,36 @@ def make_package(syncrate: int, lastsync: float, status: str) -> MagicMock:
     pkg.syncrate = syncrate
     pkg.lastsync = lastsync
     pkg.status = status
+    pkg.statusinfo.lasterrortime = 0.0
     return pkg
 
 
-def test_push_mode_active_returns_false():
-    """PUSH package (syncrate=-1) with ACTIVE status must never auto-sync."""
-    now = 1000.0
-    pkg = make_package(syncrate=-1, lastsync=0.0, status="ACTIVE")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
+@pytest.mark.parametrize(
+    (
+        "now",
+        "syncrate",
+        "lastsync",
+        "status",
+        "lasterrortime",
+        "errorcontinuetime",
+        "expected",
+    ),
+    [
+        pytest.param(1000.0, -1, 0.0, "ACTIVE", 0.0, 60, False, id="push-active"),
+        pytest.param(10000.0, -1, 0.0, "ERROR", 0.0, 60, False, id="push-error"),
+        pytest.param(1000.0, 0, 0.0, "ACTIVE", 0.0, 60, False, id="manual-active"),
+        pytest.param(10000.0, 0, 0.0, "ERROR", 0.0, 60, False, id="manual-error"),
+        pytest.param(1000.0, 60, 970.0, "ACTIVE", 0.0, 60, False, id="interval-pending"),
+        pytest.param(1000.0, 60, 940.0, "ACTIVE", 0.0, 60, False, id="interval-boundary"),
+        pytest.param(1000.0, 60, 910.0, "ACTIVE", 0.0, 60, True, id="interval-elapsed"),
+        pytest.param(1000.0, 600, 880.0, "ERROR", 0.0, 60, True, id="error-retry-due"),
+        pytest.param(1000.0, 10, 989.0, "ERROR", 0.0, 60, False, id="error-retry-pending"),
+        pytest.param(1000.0, 10, 940.0, "ERROR", 0.0, 60, False, id="error-retry-boundary"),
+        pytest.param(1000.0, 10, 0.0, "ERROR", 989.0, 60, False, id="error-transition-time"),
+    ],
+)
+def test_should_auto_sync_boundaries(now: float, syncrate: int, lastsync: float, status: str, lasterrortime: float, errorcontinuetime: int, expected: bool) -> None:
+    pkg = make_package(syncrate=syncrate, lastsync=lastsync, status=status)
+    pkg.statusinfo.lasterrortime = lasterrortime
 
-
-def test_push_mode_error_past_errorcontinuetime_returns_false():
-    """PUSH package in ERROR state must not auto-retry even when far past errorcontinuetime."""
-    now = 10000.0
-    pkg = make_package(syncrate=-1, lastsync=0.0, status="ERROR")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
-
-
-def test_zero_syncrate_active_returns_false():
-    """syncrate=0 is manual-only and must not auto-sync."""
-    now = 1000.0
-    pkg = make_package(syncrate=0, lastsync=0.0, status="ACTIVE")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
-
-
-def test_zero_syncrate_error_returns_false():
-    """syncrate=0 must not auto-retry even in ERROR state."""
-    now = 10000.0
-    pkg = make_package(syncrate=0, lastsync=0.0, status="ERROR")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
-
-
-def test_syncrate_not_elapsed_returns_false():
-    """Package whose syncrate has not elapsed and is not in ERROR must not sync."""
-    now = 1000.0
-    pkg = make_package(syncrate=60, lastsync=now - 30, status="ACTIVE")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is False
-
-
-def test_syncrate_elapsed_returns_true():
-    """Package whose syncrate has elapsed should be synced."""
-    now = 1000.0
-    pkg = make_package(syncrate=60, lastsync=now - 90, status="ACTIVE")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is True
-
-
-def test_error_retry_within_syncrate_returns_true():
-    """ERROR package past errorcontinuetime but within syncrate should retry."""
-    now = 1000.0
-    # lastsync=now-120 < syncrate=600 but > errorcontinuetime=60
-    pkg = make_package(syncrate=600, lastsync=now - 120, status="ERROR")
-    assert should_auto_sync(pkg, now, errorcontinuetime=60) is True
+    assert should_auto_sync(pkg, now, errorcontinuetime) is expected

@@ -1,14 +1,19 @@
 """Tests for mirror.command.setup provisioning logic."""
+
+import importlib
 import json
 import os
 import stat
-import types
-import importlib
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
+from click import ClickException
+from click.testing import CliRunner
+
+from mirror.__main__ import main
 
 setup_mod = importlib.import_module("mirror.command.setup")
 
@@ -48,7 +53,9 @@ def test_setup_aborts_when_not_root(monkeypatch, tmp_path):
     monkeypatch.setattr(setup_mod.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(setup_mod.platform, "system", lambda: "Linux")
 
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     config_path = tmp_path / "etc/mirror/config.json"
     assert not config_path.exists()
@@ -61,13 +68,26 @@ def test_setup_aborts_when_not_root(monkeypatch, tmp_path):
         assert not d.exists()
 
 
+def test_setup_cli_exits_nonzero_when_not_root(monkeypatch):
+    """The setup command must report a failed precondition to the shell."""
+    monkeypatch.setattr(setup_mod.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(setup_mod.platform, "system", lambda: "Linux")
+
+    result = CliRunner().invoke(main, ["setup"])
+
+    assert result.exit_code == 1
+    assert "platform requirements" in result.output
+
+
 def test_setup_aborts_when_not_linux(monkeypatch, tmp_path):
     _redirect_paths(monkeypatch, tmp_path)
     monkeypatch.setattr(setup_mod, "print_formatted_text", print)
     monkeypatch.setattr(setup_mod.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(setup_mod.os, "geteuid", lambda: 0)
 
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     config_path = tmp_path / "etc/mirror/config.json"
     assert not config_path.exists()
@@ -91,7 +111,9 @@ def test_setup_fails_on_missing_required_binary(monkeypatch, tmp_path, capsys, m
         lambda b: b != missing,
     )
 
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     config_path = tmp_path / "etc/mirror/config.json"
     assert not config_path.exists()
@@ -152,7 +174,9 @@ def test_setup_aborts_before_writes_for_invalid_mirror_path(monkeypatch, tmp_pat
     for name in ["mirror.service", "mirror-worker.service"]:
         (setup_mod._SYSTEMD_PATH / name).write_text("existing unit")
 
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     assert "Setup aborted" in capsys.readouterr().out
     assert not calls
@@ -239,7 +263,9 @@ def test_setup_rejects_non_regular_config(monkeypatch: pytest.MonkeyPatch, tmp_p
     else:
         os.mkfifo(config_path, 0o644)
 
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     assert "An error occurred during setup" in capsys.readouterr().out
     assert not (setup_mod._SYSTEMD_PATH / "mirror.service").exists()
@@ -262,7 +288,9 @@ def test_setup_reports_config_permission_failure(monkeypatch: pytest.MonkeyPatch
         raise PermissionError("cannot protect config")
 
     monkeypatch.setattr(setup_mod.os, "fchmod", fail_chmod)
-    setup_mod.setup()
+    with pytest.raises(ClickException) as exc_info:
+        setup_mod.setup()
+    assert exc_info.value.exit_code == 1
 
     assert "cannot protect config" in capsys.readouterr().out
     assert config_path.read_text() == '{"sentinel": true}'
@@ -381,10 +409,10 @@ def test_systemd_unit_files_declare_worker_ordering(monkeypatch, tmp_path):
 
     after_targets = set()
     for line in after_lines:
-        after_targets.update(line[len("After="):].split())
+        after_targets.update(line[len("After=") :].split())
     wants_targets = set()
     for line in wants_lines:
-        wants_targets.update(line[len("Wants="):].split())
+        wants_targets.update(line[len("Wants=") :].split())
 
     assert "mirror-worker.service" in after_targets, after_targets
     assert "mirror-worker.service" in wants_targets, wants_targets
@@ -493,8 +521,8 @@ def test_generated_completion_in_bash(monkeypatch, tmp_path, words, index, expec
     subprocess.run(['bash', '-n', str(path)], check=True)
     result = subprocess.run(
         ['bash', '--noprofile', '--norc', '-c',
-         'source "$1"; read -ra COMP_WORDS <<< "$2"; COMP_CWORD=$3; '
-         '_mirror_completion mirror; printf "%s\\n" "${COMPREPLY[@]}"',
+         ('source "$1"; read -ra COMP_WORDS <<< "$2"; COMP_CWORD=$3; '
+         '_mirror_completion mirror; printf "%s\\n" "${COMPREPLY[@]}"'),
          'completion-test', str(path), words, str(index)],
         env=env, capture_output=True, text=True, check=True,
     )

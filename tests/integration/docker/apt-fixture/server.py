@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 
 import aioftp
 
-
 DATA_ROOT = Path("/srv/data")
 DENY_LISTING_MARKER = Path("/srv/data/deny-dists-listing")
 PARTIAL_LISTING_MARKER = Path("/srv/data/partial-dists-listing")
@@ -41,7 +40,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         """Suppress routine HTTP access logs from the fixture."""
-        return None
+        return
 
 
 def serve_http() -> None:

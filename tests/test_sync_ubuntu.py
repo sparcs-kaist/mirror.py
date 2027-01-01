@@ -6,31 +6,27 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 from mirror.sync.ubuntu import (
     build_ubuntu_commands,
     execute,
-    write_trace_file,
     run_standalone,
+    write_trace_file,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_package(
-    pkgid: str = "ubuntu",
-    src: str = "rsync://mirror.example.com/ubuntu/",
-    dst: str = "/srv/mirror/ubuntu",
-    options: dict = None,
-) -> mirror.structure.Package:
+
+def _make_package(pkgid: str = "ubuntu", src: str = "rsync://mirror.example.com/ubuntu/", dst: str = "/srv/mirror/ubuntu", options: dict | None = None) -> mirror.structure.Package:
     """Build a minimal Package for ubuntu sync tests."""
     settings = mirror.structure.PackageSettings(
         hidden=False,
@@ -65,6 +61,7 @@ def _install_fake_subprocess_run(monkeypatch, returncode: int = 0):
         return FakeResult(returncode)
 
     import subprocess as _subprocess
+
     monkeypatch.setattr(_subprocess, "run", fake_run)
     return calls
 
@@ -72,6 +69,7 @@ def _install_fake_subprocess_run(monkeypatch, returncode: int = 0):
 # ---------------------------------------------------------------------------
 # 1. build_ubuntu_commands — stage1 excludes
 # ---------------------------------------------------------------------------
+
 
 def test_build_ubuntu_commands_stage1_has_excludes():
     stage1, _ = build_ubuntu_commands("rsync://host/u", Path("/tmp/x"))
@@ -92,6 +90,7 @@ def test_build_ubuntu_commands_stage1_has_excludes():
 # 2. build_ubuntu_commands — stage2 delete flags
 # ---------------------------------------------------------------------------
 
+
 def test_build_ubuntu_commands_stage2_has_delete():
     _, stage2 = build_ubuntu_commands("rsync://host/u", Path("/tmp/x"))
 
@@ -106,6 +105,7 @@ def test_build_ubuntu_commands_stage2_has_delete():
 # ---------------------------------------------------------------------------
 # 3. build_ubuntu_commands — trailing slash on src and dst
 # ---------------------------------------------------------------------------
+
 
 def test_build_ubuntu_commands_trailing_slash():
     stage1, stage2 = build_ubuntu_commands("rsync://host/u", Path("/tmp/x"))
@@ -122,6 +122,7 @@ def test_build_ubuntu_commands_trailing_slash():
 # ---------------------------------------------------------------------------
 # 8. write_trace_file — content and path
 # ---------------------------------------------------------------------------
+
 
 def test_write_trace_file_content_and_path(tmp_path):
     fixed = datetime(2026, 5, 29, 12, 34, 56, tzinfo=timezone.utc)
@@ -142,6 +143,7 @@ def test_write_trace_file_content_and_path(tmp_path):
 # 9. run_standalone — both stages called in order
 # ---------------------------------------------------------------------------
 
+
 def test_run_standalone_both_stages_in_order(tmp_path, monkeypatch):
     calls = _install_fake_subprocess_run(monkeypatch, returncode=0)
     run_standalone(src="rsync://x/u", dst=tmp_path, trace=False)
@@ -161,6 +163,7 @@ def test_run_standalone_both_stages_in_order(tmp_path, monkeypatch):
 # 10. run_standalone — aborts on stage1 failure
 # ---------------------------------------------------------------------------
 
+
 def test_run_standalone_aborts_on_stage1_failure(tmp_path, monkeypatch):
     calls = _install_fake_subprocess_run(monkeypatch, returncode=2)
 
@@ -176,6 +179,7 @@ def test_run_standalone_aborts_on_stage1_failure(tmp_path, monkeypatch):
 # 11. run_standalone — no trace when trace=False
 # ---------------------------------------------------------------------------
 
+
 def test_run_standalone_skip_trace(tmp_path, monkeypatch):
     _install_fake_subprocess_run(monkeypatch, returncode=0)
     run_standalone(src="rsync://x/u", dst=tmp_path, trace=False)
@@ -187,6 +191,7 @@ def test_run_standalone_skip_trace(tmp_path, monkeypatch):
 # 12. run_standalone — creates missing dst
 # ---------------------------------------------------------------------------
 
+
 def test_run_standalone_creates_missing_dst(tmp_path, monkeypatch):
     new_dst = tmp_path / "newdir"
     assert not new_dst.exists()
@@ -197,9 +202,22 @@ def test_run_standalone_creates_missing_dst(tmp_path, monkeypatch):
     assert new_dst.is_dir()
 
 
+@pytest.mark.parametrize(("src", "dst"), [("", Path("/tmp/dst")), ("source", "")])
+def test_run_standalone_rejects_blank_paths_before_rsync(src, dst, monkeypatch):
+    """Invalid paths must exit before either destructive rsync stage starts."""
+    calls = _install_fake_subprocess_run(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_standalone(src=src, dst=dst, trace=False)
+
+    assert exc_info.value.code == 1
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------
 # 13. execute — worker called with /bin/dash oneliner
 # ---------------------------------------------------------------------------
+
 
 def test_execute_delegates_to_worker_execute_cli(monkeypatch):
     """execute() must hand the worker an argv that re-invokes the CLI."""
@@ -240,9 +258,30 @@ def test_execute_delegates_to_worker_execute_cli(monkeypatch):
     assert not any("$(hostname -f)" in str(t) for t in argv)
 
 
+@pytest.mark.parametrize(("src", "dst"), [("", "/srv/mirror/ubuntu"), ("source", "")])
+def test_execute_rejects_blank_paths_before_worker(monkeypatch, src, dst):
+    """Daemon execution must fail before delegating a destructive command."""
+    worker = MagicMock()
+    done = MagicMock()
+    monkeypatch.setattr("mirror.socket.worker.execute_command", worker)
+    monkeypatch.setattr("mirror.sync.on_sync_done", done)
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        SimpleNamespace(hostname="", uid=1000, gid=1000),
+        raising=False,
+    )
+
+    execute(_make_package(src=src, dst=dst), logging.getLogger("blank-ubuntu"))
+
+    worker.assert_not_called()
+    done.assert_called_once_with("ubuntu", success=False, returncode=None)
+
+
 # ---------------------------------------------------------------------------
 # 14. execute — global hostname becomes --trace-hostname
 # ---------------------------------------------------------------------------
+
 
 def test_execute_passes_global_hostname_as_flag(monkeypatch):
     worker_calls = []
@@ -274,6 +313,7 @@ def test_execute_passes_global_hostname_as_flag(monkeypatch):
 # 15. execute — empty global hostname omits --trace-hostname
 # ---------------------------------------------------------------------------
 
+
 def test_execute_omits_trace_hostname_when_global_empty(monkeypatch):
     worker_calls = []
 
@@ -304,6 +344,7 @@ def test_execute_omits_trace_hostname_when_global_empty(monkeypatch):
 # 15b. execute — trace disabled passes --no-trace
 # ---------------------------------------------------------------------------
 
+
 def test_execute_passes_no_trace_flag(monkeypatch):
     worker_calls = []
 
@@ -332,6 +373,7 @@ def test_execute_passes_no_trace_flag(monkeypatch):
 # ---------------------------------------------------------------------------
 # 15c. execute — extra_rsync_args and stage1_excludes forwarded
 # ---------------------------------------------------------------------------
+
 
 def test_execute_passes_extra_rsync_args_and_stage1_excludes(monkeypatch):
     worker_calls = []
@@ -374,6 +416,7 @@ def test_execute_passes_extra_rsync_args_and_stage1_excludes(monkeypatch):
 # 16. execute — user/password passed as env to worker
 # ---------------------------------------------------------------------------
 
+
 def test_execute_passes_user_password_env(monkeypatch):
     worker_calls = []
 
@@ -404,6 +447,7 @@ def test_execute_passes_user_password_env(monkeypatch):
 # 17. trace_path traversal rejection (write_trace_file)
 # ---------------------------------------------------------------------------
 
+
 def test_write_trace_file_rejects_absolute_trace_path(tmp_path):
     with pytest.raises(ValueError, match="must be relative"):
         write_trace_file(
@@ -432,6 +476,7 @@ def test_python_m_mirror_dispatches_cli():
     result = subprocess.run(
         [sys.executable, "-m", "mirror", "--help"],
         capture_output=True, text=True,
+        check=False,
     )
     assert result.returncode == 0
     assert "Usage:" in result.stdout

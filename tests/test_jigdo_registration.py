@@ -1,81 +1,31 @@
 """Tests for jigdo plugin registration and CLI command."""
 
-import mirror
-import mirror.plugin
-import mirror.sync
-
 import pytest
 from click.testing import CliRunner
 
 from mirror.command.worker_execute import worker_execute_group
 
-
 pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
-
-
-# ---------------------------------------------------------------------------
-# Registration tests
-# ---------------------------------------------------------------------------
-
-def test_jigdo_in_sync_methods():
-    """jigdo must appear in mirror.sync.methods after builtin plugins load."""
-    assert "jigdo" in mirror.sync.methods
-
-
-def test_jigdo_in_plugin_registry():
-    """jigdo must appear in mirror.plugin._registry after builtin plugins load."""
-    assert "jigdo" in mirror.plugin._registry
-
-
-def test_jigdo_in_builtin_names():
-    """jigdo must be present in mirror.plugin._BUILTIN_NAMES."""
-    assert "jigdo" in mirror.plugin._BUILTIN_NAMES
-
-
-def test_ubuntu_still_registered():
-    """ubuntu must remain registered alongside jigdo."""
-    assert "ubuntu" in mirror.sync.methods
-    assert "ubuntu" in mirror.plugin._registry
 
 
 # ---------------------------------------------------------------------------
 # CLI tests
 # ---------------------------------------------------------------------------
 
-def test_jigdo_command_help_exits_zero():
-    """worker-execute jigdo --help must exit with code 0."""
+
+def test_jigdo_command_help_lists_supported_options():
+    """worker-execute jigdo --help must describe the command and its options."""
     runner = CliRunner()
     result = runner.invoke(worker_execute_group, ["jigdo", "--help"])
-    assert result.exit_code == 0
-
-
-def test_jigdo_command_help_contains_jigdo():
-    """worker-execute jigdo --help output must mention 'jigdo'."""
-    runner = CliRunner()
-    result = runner.invoke(worker_execute_group, ["jigdo", "--help"])
-    assert "jigdo" in result.output
-
-
-def test_jigdo_command_help_contains_jigdo_file_option():
-    """worker-execute jigdo --help output must list --jigdo-file option."""
-    runner = CliRunner()
-    result = runner.invoke(worker_execute_group, ["jigdo", "--help"])
-    assert "--jigdo-file" in result.output
-
-
-def test_jigdo_command_help_contains_debian_mirror_option():
-    """worker-execute jigdo --help output must list --debian-mirror option."""
-    runner = CliRunner()
-    result = runner.invoke(worker_execute_group, ["jigdo", "--help"])
-    assert "--debian-mirror" in result.output
-
-
-def test_jigdo_command_help_contains_image_filter_options():
-    """worker-execute jigdo --help must list both image filter options."""
-    runner = CliRunner()
-    result = runner.invoke(worker_execute_group, ["jigdo", "--help"])
-    assert "--jigdo-include" in result.output
-    assert "--jigdo-exclude" in result.output
+    assert result.exit_code == 0, result.output
+    for text in (
+        "jigdo",
+        "--jigdo-file",
+        "--debian-mirror",
+        "--jigdo-include",
+        "--jigdo-exclude",
+    ):
+        assert text in result.output
 
 
 def test_jigdo_command_no_args_shows_help():
@@ -144,11 +94,7 @@ def test_jigdo_command_default_excludes_and_includes(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("option", ["--jigdo-include", "--jigdo-exclude"])
-def test_jigdo_command_rejects_repeated_image_filter(
-    option,
-    monkeypatch,
-    tmp_path,
-):
+def test_jigdo_command_rejects_repeated_image_filter(option, monkeypatch, tmp_path):
     """Each image filter option may be specified at most once."""
     called = False
 

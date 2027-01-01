@@ -15,29 +15,34 @@ import stat
 import threading
 import time
 import zlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any
 
 from prompt_toolkit import Application
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText, to_formatted_text
-from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import (
     ConditionalContainer,
-    FloatContainer,
     Float,
+    FloatContainer,
     HSplit,
-    VSplit,
     Layout,
+    VSplit,
     Window,
 )
+from prompt_toolkit.layout.controls import (
+    BufferControl,
+    FormattedTextControl,
+    UIContent,
+)
 from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Frame, TextArea
@@ -47,7 +52,6 @@ from mirror.command.config import _resolve_master_socket
 from mirror.structure import Package, PackageSettings
 from mirror.toolbox import parse_iso_duration
 
-
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
@@ -56,11 +60,7 @@ from mirror.toolbox import parse_iso_duration
 class _WidthAwareFormattedTextControl(FormattedTextControl):
     """Formatted text control whose content factory receives its render width."""
 
-    def __init__(
-        self,
-        text_factory: Callable[[int], FormattedText],
-        **kwargs,
-    ) -> None:
+    def __init__(self, text_factory: Callable[[int], FormattedText], **kwargs: Any) -> None:
         self._render_width = 1
         super().__init__(text=lambda: text_factory(self._render_width), **kwargs)
 
@@ -76,7 +76,7 @@ class _WidthAwareFormattedTextControl(FormattedTextControl):
         self._render_width = max(1, max_available_width)
         return super().preferred_width(max_available_width)
 
-    def create_content(self, width: int, height: Optional[int]) -> UIContent:
+    def create_content(self, width: int, height: int | None) -> UIContent:
         self._render_width = max(1, width)
         return super().create_content(width, height)
 
@@ -112,7 +112,7 @@ def format_datetime(epoch: float) -> str:
     """
     if epoch <= 0:
         return "-"
-    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(epoch, timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def format_started(package: Package, now: float) -> str:
@@ -301,7 +301,7 @@ def _visible_columns(terminal_cols: int) -> tuple[str, ...]:
     return tuple(visible)
 
 
-def _column_widths(visible: tuple[str, ...], available_width: Optional[int]) -> dict[str, int]:
+def _column_widths(visible: tuple[str, ...], available_width: int | None) -> dict[str, int]:
     """Return column widths fitted to the available table pane width."""
     widths = {column: _col_width(column) for column in visible}
     if available_width is None or tuple(visible) != ("PACKAGE", "STATUS"):
@@ -322,10 +322,7 @@ def _column_widths(visible: tuple[str, ...], available_width: Optional[int]) -> 
     return widths
 
 
-def build_table_header(
-    visible: tuple[str, ...] = _ALL_COLUMNS,
-    available_width: Optional[int] = None,
-) -> list[tuple[str, str]]:
+def build_table_header(visible: tuple[str, ...] = _ALL_COLUMNS, available_width: int | None = None) -> list[tuple[str, str]]:
     """Build the column header rows shown above the package table.
 
     Args:
@@ -361,14 +358,7 @@ def _build_status_cell(pkg: Package) -> str:
     return pkg.status
 
 
-def build_table_rows(
-    packages: list[Package],
-    selected: int,
-    now: float,
-    visible: tuple[str, ...] = _ALL_COLUMNS,
-    selected_pkgid: str = "",
-    available_width: Optional[int] = None,
-) -> list[tuple[str, str]]:
+def build_table_rows(packages: list[Package], selected: int, now: float, visible: tuple[str, ...] = _ALL_COLUMNS, selected_pkgid: str = "", available_width: int | None = None) -> list[tuple[str, str]]:
     """Build FormattedText rows for the table control.
 
     Args:
@@ -587,16 +577,18 @@ def packages_from_rpc(payload: dict) -> list[Package]:
     Returns:
         packages(list[Package]): Rehydrated Package instances.
     """
+    if not isinstance(payload, dict):
+        raise TypeError("Invalid package list response")
     result = []
     for raw in payload.get("packages", []):
         try:
             result.append(_fallback_package_from_dict(raw))
-        except Exception:
-            pass
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            continue
     return result
 
 
-def safe_open_log_for_read(path: Path, base: Optional[Path]) -> Optional[int]:
+def safe_open_log_for_read(path: Path, base: Path | None) -> int | None:
     """O_RDONLY|O_NOFOLLOW open with regular-file and base-path checks.
 
     Returns the opened fd, or None on any rejection. base is the package
@@ -641,7 +633,7 @@ def safe_open_log_for_read(path: Path, base: Optional[Path]) -> Optional[int]:
     return fd
 
 
-def latest_completed_log(pkg: Package) -> Optional[Path]:
+def latest_completed_log(pkg: Package) -> Path | None:
     """Return the package's most recent completed (success/error) log path.
 
     Picks whichever of lastsuccesslog / lasterrorlog carries the newer
@@ -672,6 +664,8 @@ LOG_PAGE_LINES = 1000
 LOG_FOLLOW_MAX_LINES = 5000
 LOG_MAX_LOADED_LINES = 50000
 LOG_READ_BLOCK_BYTES = 64 * 1024
+
+
 LOG_MAX_LOADED_BYTES = 8 * 1024 * 1024
 
 
@@ -722,12 +716,11 @@ class _LogReader:
     """
 
     def __init__(self) -> None:
-        self._path: Optional[Path] = None
-        self._base: Optional[Path] = None
+        self._path: Path | None = None
+        self._base: Path | None = None
         self._live = False
-        self._fd: Optional[int] = None
-        self._temporary = None
-        self._source_identity: Optional[tuple[int, int]] = None
+        self._fd: int | None = None
+        self._source_identity: tuple[int, int] | None = None
         self._source_size = 0
         self._data = b""
         self._start = 0
@@ -740,9 +733,7 @@ class _LogReader:
             raise _LogCancelled()
 
     @staticmethod
-    def _read_range(
-        fd: int, start: int, end: int, cancel: "threading.Event"
-    ) -> bytes:
+    def _read_range(fd: int, start: int, end: int, cancel: "threading.Event") -> bytes:
         """Read a caller-bounded byte range in fixed-size chunks."""
         if end <= start:
             return b""
@@ -759,9 +750,7 @@ class _LogReader:
         return bytes(output)
 
     @staticmethod
-    def _align_start(
-        fd: int, start: int, end: int, cancel: "threading.Event"
-    ) -> int:
+    def _align_start(fd: int, start: int, end: int, cancel: "threading.Event") -> int:
         """Advance a byte cap past UTF-8 continuation bytes."""
         original = start
         for _ in range(4):
@@ -776,13 +765,7 @@ class _LogReader:
         return original
 
     @staticmethod
-    def _align_end(
-        fd: int,
-        start: int,
-        end: int,
-        size: int,
-        cancel: "threading.Event",
-    ) -> int:
+    def _align_end(fd: int, start: int, end: int, size: int, cancel: "threading.Event") -> int:
         """Retreat a byte cap to a UTF-8 codepoint boundary."""
         if end >= size:
             return end
@@ -799,9 +782,7 @@ class _LogReader:
         return original
 
     @staticmethod
-    def _backward_start(
-        fd: int, end: int, lines: int, cancel: "threading.Event"
-    ) -> tuple[int, bool]:
+    def _backward_start(fd: int, end: int, lines: int, cancel: "threading.Event") -> tuple[int, bool]:
         """Find a page start, stopping at the raw-byte window limit."""
         if end <= 0:
             return 0, False
@@ -824,9 +805,7 @@ class _LogReader:
         return aligned, lower > 0
 
     @staticmethod
-    def _forward_end(
-        fd: int, start: int, size: int, lines: int, cancel: "threading.Event"
-    ) -> tuple[int, bool]:
+    def _forward_end(fd: int, start: int, size: int, lines: int, cancel: "threading.Event") -> tuple[int, bool]:
         """Find a page end, stopping at the raw-byte window limit."""
         upper = min(size, start + LOG_MAX_LOADED_BYTES)
         pos = start
@@ -853,9 +832,7 @@ class _LogReader:
         return data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
 
     @staticmethod
-    def _trim_front(
-        data: bytes, start: int, max_lines: int
-    ) -> tuple[bytes, int, bool]:
+    def _trim_front(data: bytes, start: int, max_lines: int) -> tuple[bytes, int, bool]:
         """Apply line and byte caps, discarding from the oldest edge."""
         segmented = False
         excess = max(0, _LogReader._line_count(data) - max_lines)
@@ -877,9 +854,7 @@ class _LogReader:
         return data[cut:], start + cut, segmented
 
     @staticmethod
-    def _trim_back(
-        data: bytes, start: int, max_lines: int
-    ) -> tuple[bytes, int, bool]:
+    def _trim_back(data: bytes, start: int, max_lines: int) -> tuple[bytes, int, bool]:
         """Apply line and byte caps, discarding from the newest edge."""
         segmented = False
         if _LogReader._line_count(data) > max_lines:
@@ -901,12 +876,9 @@ class _LogReader:
         return data, start + len(data), segmented
 
     def _close_backing(self) -> None:
-        if self._temporary is not None:
-            self._temporary.close()
-        elif self._fd is not None:
+        if self._fd is not None:
             os.close(self._fd)
         self._fd = None
-        self._temporary = None
 
     def close(self) -> None:
         """Close the current source and discard its paging state."""
@@ -920,16 +892,9 @@ class _LogReader:
         self._end = 0
         self._segmented = False
 
-    def _open(
-        self,
-        path: Path,
-        base: Optional[Path],
-        live: bool,
-        cancel: "threading.Event",
-    ) -> None:
+    def _open(self, path: Path, base: Path | None, live: bool, cancel: "threading.Event") -> None:
         """Open and validate a source, preparing seekable gzip backing."""
         import errno
-        import tempfile
 
         self.close()
         self._cancelled(cancel)
@@ -951,24 +916,23 @@ class _LogReader:
             self._fd = source_fd
             return
 
-        temporary = None
+        source_needs_close = True
         try:
-            temporary = tempfile.TemporaryFile(mode="w+b")
+            import tempfile
+
             with os.fdopen(source_fd, "rb", closefd=True) as raw:
-                with gzip.GzipFile(fileobj=raw, mode="rb") as compressed:
+                source_needs_close = False
+                with tempfile.TemporaryFile(mode="w+b") as temporary, gzip.GzipFile(fileobj=raw, mode="rb") as compressed:
                     while True:
                         self._cancelled(cancel)
                         chunk = compressed.read(LOG_READ_BLOCK_BYTES)
                         if not chunk:
                             break
                         temporary.write(chunk)
-            temporary.flush()
-            self._temporary = temporary
-            self._fd = temporary.fileno()
+                    temporary.flush()
+                    self._fd = os.dup(temporary.fileno())
         except BaseException:
-            if temporary is not None:
-                temporary.close()
-            else:
+            if source_needs_close:
                 os.close(source_fd)
             self.close()
             raise
@@ -1006,34 +970,47 @@ class _LogReader:
         self._end = len(self._data)
         self._segmented = segmented
 
-    def _read_unchecked(
-        self,
-        path: Path,
-        base: Optional[Path],
-        live: bool,
-        action: str,
-        cancel: "threading.Event",
-        following: bool = True,
-    ) -> _LogSnapshot:
+    def _append_log_data(self, end: int, max_lines: int, cancel: threading.Event, segmented: bool = False) -> None:
+        """Append a page or live growth and trim the oldest lines to the window limit."""
+        assert self._fd is not None
+        suffix = self._read_range(self._fd, self._end, end, cancel)
+        self._data, self._start, capped = self._trim_front(self._data + suffix, self._start, max_lines)
+        self._end = self._start + len(self._data)
+        self._segmented = segmented or capped
+
+    def _prepend_log_page(self, max_lines: int, cancel: threading.Event) -> None:
+        """Read one older page and trim excess data from the newer end."""
+        assert self._fd is not None
+        page_start, segmented = self._backward_start(
+            self._fd, self._start, LOG_PAGE_LINES, cancel
+        )
+        prefix = self._read_range(self._fd, page_start, self._start, cancel)
+        if len(prefix) != self._start - page_start:
+            raise OSError("log changed during backward read")
+        merged = prefix + self._data
+        merged, new_end, capped = self._trim_back(
+            merged, page_start, max_lines
+        )
+        self._data = merged
+        self._start = page_start
+        self._end = new_end
+        self._segmented = segmented or capped
+
+    def _read_unchecked(self, path: Path, base: Path | None, live: bool, action: str, cancel: "threading.Event", following: bool = True) -> _LogSnapshot:
         """Read or move the bounded window for ``path``."""
         if action not in {"tail", "start", "up", "down", "poll"}:
             raise ValueError(f"unknown log reader action: {action}")
         self._cancelled(cancel)
 
-        reset = False
-        source_key_changed = (
+        reset = (
             self._fd is None
             or path != self._path
             or base != self._base
             or live != self._live
+            or self._source_changed(path)
         )
-        if source_key_changed:
+        if reset:
             self._open(path, base, live, cancel)
-            reset = True
-        else:
-            if self._source_changed(path):
-                self._open(path, base, live, cancel)
-                reset = True
 
         assert self._fd is not None
         size = os.fstat(self._fd).st_size
@@ -1050,47 +1027,21 @@ class _LogReader:
         elif effective_action == "start":
             self._load_start(size, cancel)
         elif effective_action == "up" and self._start > 0:
-            page_start, segmented = self._backward_start(
-                self._fd, self._start, LOG_PAGE_LINES, cancel
-            )
-            prefix = self._read_range(self._fd, page_start, self._start, cancel)
-            if len(prefix) != self._start - page_start:
-                raise OSError("log changed during backward read")
-            merged = prefix + self._data
-            merged, new_end, capped = self._trim_back(
-                merged, page_start, max_lines
-            )
-            self._data = merged
-            self._start = page_start
-            self._end = new_end
-            self._segmented = segmented or capped
+            self._prepend_log_page(max_lines, cancel)
         elif effective_action == "down" and self._end < size:
-            old_end = self._end
-            page_end, segmented = self._forward_end(
-                self._fd, old_end, size, LOG_PAGE_LINES, cancel
-            )
-            suffix = self._read_range(self._fd, old_end, page_end, cancel)
-            merged, new_start, capped = self._trim_front(
-                self._data + suffix, self._start, max_lines
-            )
-            self._data = merged
-            self._start = new_start
-            self._end = self._start + len(self._data)
-            self._segmented = segmented or capped
+            page_end, segmented = self._forward_end(self._fd, self._end, size, LOG_PAGE_LINES, cancel)
+            self._append_log_data(page_end, max_lines, cancel, segmented)
         elif effective_action == "poll" and live and following and size > self._end:
-            growth = size - self._end
-            if growth > LOG_MAX_LOADED_BYTES:
+            if size - self._end > LOG_MAX_LOADED_BYTES:
                 self._load_tail(size, cancel)
             else:
-                suffix = self._read_range(self._fd, self._end, size, cancel)
-                merged, new_start, capped = self._trim_front(
-                    self._data + suffix, self._start, max_lines
-                )
-                self._data = merged
-                self._start = new_start
-                self._end = self._start + len(self._data)
-                self._segmented = capped
+                self._append_log_data(size, max_lines, cancel)
 
+        return self._snapshot(reset)
+
+    def _snapshot(self, reset: bool) -> _LogSnapshot:
+        """Check for truncation before publishing the current window."""
+        assert self._fd is not None
         size = os.fstat(self._fd).st_size
         if size < self._end:
             raise OSError("log truncated during read")
@@ -1106,15 +1057,7 @@ class _LogReader:
             segmented=self._segmented,
         )
 
-    def read(
-        self,
-        path: Path,
-        base: Optional[Path],
-        live: bool,
-        action: str,
-        cancel: "threading.Event",
-        following: bool = True,
-    ) -> _LogSnapshot:
+    def read(self, path: Path, base: Path | None, live: bool, action: str, cancel: "threading.Event", following: bool = True) -> _LogSnapshot:
         """Read a window, closing the source if reading fails or is cancelled."""
         try:
             return self._read_unchecked(
@@ -1133,9 +1076,10 @@ class _LogReader:
 @dataclass
 class ConfirmDialog:
     """State for the modal confirm dialog."""
-    action: str           # "start" or "stop"
+
+    action: str  # "start" or "stop"
     pkgid: str
-    selected: int = 0     # 0 = Yes, 1 = No
+    selected: int = 0  # 0 = Yes, 1 = No
 
 
 _SORT_CYCLE = ("default", "status", "ago", "pkgid")
@@ -1144,14 +1088,15 @@ _SORT_CYCLE = ("default", "status", "ago", "pkgid")
 @dataclass
 class TUIState:
     """Mutable application state shared between UI and background tasks."""
+
     packages: list[Package] = field(default_factory=list)
     selected: int = 0
     connected: bool = False
-    last_poll_error: Optional[str] = None
-    toast: Optional[tuple[float, str, str]] = None  # (expires_at, class, text)
-    dialog: Optional[ConfirmDialog] = None
+    last_poll_error: str | None = None
+    toast: tuple[float, str, str] | None = None  # (expires_at, class, text)
+    dialog: ConfirmDialog | None = None
     show_log: bool = True
-    log_tail_path: Optional[Path] = None
+    log_tail_path: Path | None = None
     # True while live-tailing a running log; False when showing a static last log
     log_tail_live: bool = False
     # Windowed-loading state (see MirrorTUI log paging methods)
@@ -1183,9 +1128,7 @@ class TUIState:
         """Close the confirm dialog without performing any action."""
         self.dialog = None
 
-    async def confirm_dialog_async(
-        self, client: mirror.socket.master.MasterClient, app: "Application"
-    ) -> None:
+    async def confirm_dialog_async(self, client: mirror.socket.master.MasterClient, app: "Application") -> None:
         """Execute the confirmed action in a thread and flash a toast.
 
         Runs the blocking RPC call in a thread pool via asyncio.to_thread so
@@ -1210,7 +1153,7 @@ class TUIState:
                 "class:success",
                 f"[OK] Manual sync {action}ed for '{pkgid}' -> {status}",
             )
-        except Exception as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._set_toast(
                 "class:error",
                 f"[ERROR] {action} '{pkgid}' failed: {exc}",
@@ -1238,7 +1181,7 @@ class TUIState:
                 "class:success",
                 f"[OK] Manual sync {action}ed for '{pkgid}' -> {status}",
             )
-        except Exception as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._set_toast(
                 "class:error",
                 f"[ERROR] {action} '{pkgid}' failed: {exc}",
@@ -1256,7 +1199,7 @@ class TUIState:
             self.log_more_above = False
             self.log_more_below = False
 
-    def current_package(self) -> Optional[Package]:
+    def current_package(self) -> Package | None:
         """Return the currently selected package, or None if list is empty.
 
         Uses identity-based selection (selected_pkgid) over the visible list.
@@ -1320,34 +1263,29 @@ class MirrorTUI:
         log_base(Path, optional): Package log base directory for safe open.
     """
 
-    def __init__(
-        self,
-        socket_path: str,
-        mirrorname: str = "",
-        log_base: Optional[Path] = None,
-    ) -> None:
+    def __init__(self, socket_path: str, mirrorname: str = "", log_base: Path | None = None) -> None:
         self._socket_path = socket_path
         self._mirrorname = mirrorname
         self._log_base = log_base
         self._daemon_started_at: float = 0.0
         self._localtimezone: str = ""
         self._state = TUIState()
-        self._client: Optional[mirror.socket.master.MasterClient] = None
+        self._client: mirror.socket.master.MasterClient | None = None
         self._log_reader = _LogReader()
         self._log_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mirror-tui-log"
         )
         self._log_cancel = threading.Event()
         self._log_generation = 0
-        self._log_target: Optional[tuple[str, Path, bool, Optional[Path]]] = None
-        self._log_snapshot: Optional[_LogSnapshot] = None
-        self._log_jump: Optional[str] = None
-        self._log_page_position: Optional[int] = None
-        self._log_area: Optional[TextArea] = None
-        self._app: Optional[Application] = None
+        self._log_target: tuple[str, Path, bool, Path | None] | None = None
+        self._log_snapshot: _LogSnapshot | None = None
+        self._log_jump: str | None = None
+        self._log_page_position: int | None = None
+        self._log_area: TextArea | None = None
+        self._app: Application | None = None
         self._filter_buffer = Buffer(name="filter_input")
 
-    def _apply_runtime_info(self, info: Optional[dict]) -> None:
+    def _apply_runtime_info(self, info: dict | None) -> None:
         """Update mirrorname, log_base, daemon_started_at, and localtimezone.
 
         Args:
@@ -1693,14 +1631,14 @@ class MirrorTUI:
                 state.selected_pkgid = new_pkgid
                 self._on_selection_change()
 
-        def restore_filter_focus(event) -> None:
+        def restore_filter_focus(event: KeyPressEvent) -> None:
             control = getattr(self, "_focus_before_filter", self._table_control)
             try:
                 event.app.layout.focus(control)
             except ValueError:
                 event.app.layout.focus(self._table_control)
 
-        def _guard_overlay_navigation(event) -> None:
+        def _guard_overlay_navigation(event: KeyPressEvent) -> None:
             pass
 
         for key in (
@@ -1724,22 +1662,22 @@ class MirrorTUI:
 
         @kb.add("q", filter=no_modal)
         @kb.add("c-c", filter=no_modal)
-        def _quit(event) -> None:
+        def _quit(event: KeyPressEvent) -> None:
             event.app.exit()
 
         @kb.add("j", filter=no_modal & table_focused)
         @kb.add("down", filter=no_modal & table_focused)
-        def _down(event) -> None:
+        def _down(event: KeyPressEvent) -> None:
             change_selection(1)
 
         @kb.add("k", filter=no_modal & table_focused)
         @kb.add("up", filter=no_modal & table_focused)
-        def _up(event) -> None:
+        def _up(event: KeyPressEvent) -> None:
             change_selection(-1)
 
         @kb.add("j", filter=no_modal & log_focused)
         @kb.add("down", filter=no_modal & log_focused)
-        def _log_down(event) -> None:
+        def _log_down(event: KeyPressEvent) -> None:
             document = log_area.buffer.document
             if (
                 document.cursor_position_row >= document.line_count - 1
@@ -1751,7 +1689,7 @@ class MirrorTUI:
 
         @kb.add("k", filter=no_modal & log_focused)
         @kb.add("up", filter=no_modal & log_focused)
-        def _log_up(event) -> None:
+        def _log_up(event: KeyPressEvent) -> None:
             if (
                 log_area.buffer.document.cursor_position_row == 0
                 and state.log_more_above
@@ -1761,7 +1699,7 @@ class MirrorTUI:
                 log_area.buffer.cursor_up(count=1)
 
         @kb.add("pageup", filter=no_modal & log_focused)
-        def _log_page_up(event) -> None:
+        def _log_page_up(event: KeyPressEvent) -> None:
             render_info = log_area.window.render_info
             if (
                 state.log_more_above
@@ -1773,7 +1711,7 @@ class MirrorTUI:
                 scroll_page_up(event)
 
         @kb.add("pagedown", filter=no_modal & log_focused)
-        def _log_page_down(event) -> None:
+        def _log_page_down(event: KeyPressEvent) -> None:
             render_info = log_area.window.render_info
             if (
                 state.log_more_below
@@ -1787,7 +1725,7 @@ class MirrorTUI:
 
         @kb.add("g", filter=no_modal & table_focused)
         @kb.add("home", filter=no_modal & table_focused)
-        def _first(event) -> None:
+        def _first(event: KeyPressEvent) -> None:
             packages = visible_packages(state)
             if packages and packages[0].pkgid != state.selected_pkgid:
                 state.selected_pkgid = packages[0].pkgid
@@ -1795,7 +1733,7 @@ class MirrorTUI:
 
         @kb.add("G", filter=no_modal & table_focused)
         @kb.add("end", filter=no_modal & table_focused)
-        def _last(event) -> None:
+        def _last(event: KeyPressEvent) -> None:
             packages = visible_packages(state)
             if packages and packages[-1].pkgid != state.selected_pkgid:
                 state.selected_pkgid = packages[-1].pkgid
@@ -1803,36 +1741,34 @@ class MirrorTUI:
 
         @kb.add("g", filter=no_modal & log_focused)
         @kb.add("home", filter=no_modal & log_focused)
-        def _log_first(event) -> None:
+        def _log_first(event: KeyPressEvent) -> None:
             self._request_log_jump("start")
 
         @kb.add("G", filter=no_modal & log_focused)
         @kb.add("end", filter=no_modal & log_focused)
-        def _log_last(event) -> None:
+        def _log_last(event: KeyPressEvent) -> None:
             self._request_log_jump("end")
 
         @kb.add("r", filter=no_modal)
-        def _refresh(event) -> None:
+        def _refresh(event: KeyPressEvent) -> None:
             event.app.invalidate()
 
         @kb.add("l", filter=no_modal)
-        def _toggle_log(event) -> None:
+        def _toggle_log(event: KeyPressEvent) -> None:
             state.toggle_log()
             self._on_selection_change()
             if not state.show_log:
                 event.app.layout.focus(self._table_control)
 
         @kb.add("tab", filter=no_modal)
-        def _tab_focus(event) -> None:
-            if not state.show_log:
-                event.app.layout.focus(self._table_control)
-            elif event.app.layout.has_focus(log_area):
+        def _tab_focus(event: KeyPressEvent) -> None:
+            if not state.show_log or event.app.layout.has_focus(log_area):
                 event.app.layout.focus(self._table_control)
             else:
                 event.app.layout.focus(log_area)
 
         @kb.add("s", filter=no_modal)
-        def _sort(event) -> None:
+        def _sort(event: KeyPressEvent) -> None:
             old_pkgid = state.selected_pkgid
             idx = _SORT_CYCLE.index(state.sort_mode)
             state.sort_mode = _SORT_CYCLE[(idx + 1) % len(_SORT_CYCLE)]
@@ -1841,7 +1777,7 @@ class MirrorTUI:
                 self._on_selection_change()
 
         @kb.add("/", filter=no_modal)
-        def _filter_enter(event) -> None:
+        def _filter_enter(event: KeyPressEvent) -> None:
             self._focus_before_filter = event.app.layout.current_control
             state.filter_input_active = True
             self._filter_buffer.set_document(
@@ -1851,33 +1787,33 @@ class MirrorTUI:
             event.app.layout.focus(self._filter_control)
 
         @kb.add("p", filter=no_modal)
-        def _pause(event) -> None:
+        def _pause(event: KeyPressEvent) -> None:
             state.paused = not state.paused
 
         @kb.add("?", filter=~dialog_active & ~filter_active)
-        def _help(event) -> None:
+        def _help(event: KeyPressEvent) -> None:
             state.show_help = not state.show_help
 
         @kb.add("escape", filter=filter_active, eager=True)
-        def _filter_escape(event) -> None:
+        def _filter_escape(event: KeyPressEvent) -> None:
             state.filter_input_active = False
             restore_filter_focus(event)
 
         @kb.add("enter", filter=filter_active)
-        def _filter_accept(event) -> None:
+        def _filter_accept(event: KeyPressEvent) -> None:
             state.filter_input_active = False
             restore_filter_focus(event)
 
         @kb.add("escape", filter=help_active, eager=True)
-        def _help_escape(event) -> None:
+        def _help_escape(event: KeyPressEvent) -> None:
             state.show_help = False
 
         @kb.add("escape", filter=dialog_active, eager=True)
-        def _dialog_escape(event) -> None:
+        def _dialog_escape(event: KeyPressEvent) -> None:
             state.cancel_dialog()
 
         @kb.add("enter", filter=dialog_active)
-        def _dialog_enter(event) -> None:
+        def _dialog_enter(event: KeyPressEvent) -> None:
             if state.dialog is None:
                 return
             if state.dialog.selected == 0:
@@ -1891,15 +1827,15 @@ class MirrorTUI:
                 state.cancel_dialog()
 
         @kb.add("left", filter=dialog_active)
-        def _dialog_left(event) -> None:
+        def _dialog_left(event: KeyPressEvent) -> None:
             state.dialog.selected = 0
 
         @kb.add("right", filter=dialog_active)
-        def _dialog_right(event) -> None:
+        def _dialog_right(event: KeyPressEvent) -> None:
             state.dialog.selected = 1
 
         @kb.add("x", filter=no_modal)
-        def _trigger(event) -> None:
+        def _trigger(event: KeyPressEvent) -> None:
             pkg = state.current_package()
             if pkg is None:
                 return
@@ -1955,17 +1891,31 @@ class MirrorTUI:
             # Let the bounded handshake finish before releasing its socket.
             try:
                 await pending
-            except Exception:
-                pass  # Cancellation owns cleanup regardless of handshake outcome.
+            except (OSError, RuntimeError, TypeError, ValueError):
+                # Cancellation owns cleanup regardless of handshake outcome.
+                self._state.last_poll_error = "Connection cancelled during handshake"
             finally:
                 await asyncio.to_thread(client.disconnect)
             raise
-        except Exception as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._state.last_poll_error = str(exc)
             await asyncio.to_thread(client.disconnect)
             return False
         self._client = client
         return True
+
+    def _update_package_selection(self, payload: dict) -> None:
+        """Refresh the selection and invalidate any stale log window."""
+        state = self._state
+        state.packages = packages_from_rpc(payload)
+        old_selection = state.selected_pkgid
+        state.fix_selection()
+        if old_selection != state.selected_pkgid:
+            self._on_selection_change()
+        # A path or live/static transition also invalidates old content.
+        if self._log_target is not None and self._current_log_target() != self._log_target:
+            self._on_selection_change()
+        state.selected = max(0, min(state.selected, len(state.packages) - 1))
 
     async def _poll_once(self, app: Application, was_connected: bool) -> bool:
         """Poll package state without blocking the terminal event loop."""
@@ -1981,25 +1931,17 @@ class MirrorTUI:
                     return False
                 client = self._client
             payload = await asyncio.to_thread(client.list_packages)
-            state.packages = packages_from_rpc(payload)
-            old_selection = state.selected_pkgid
-            state.fix_selection()
-            if old_selection != state.selected_pkgid:
-                self._on_selection_change()
-            # A path or live/static transition also invalidates old content.
-            if self._log_target is not None and self._current_log_target() != self._log_target:
-                self._on_selection_change()
-            state.selected = max(0, min(state.selected, len(state.packages) - 1))
+            self._update_package_selection(payload)
             state.connected = True
             state.last_poll_error = None
             if (not self._mirrorname and self._log_base is None) or not was_connected:
                 try:
                     info = await asyncio.to_thread(client.get_runtime_info)
                     self._apply_runtime_info(info)
-                except Exception as exc:
+                except (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
                     state._set_toast("class:warning", f"Runtime info unavailable: {exc}")
             return True
-        except Exception as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             state.connected = False
             state.last_poll_error = str(exc)
             if client is not None:
@@ -2016,7 +1958,7 @@ class MirrorTUI:
             app.invalidate()
             await asyncio.sleep(1.0)
 
-    def _current_log_target(self) -> Optional[tuple[str, Path, bool, Optional[Path]]]:
+    def _current_log_target(self) -> tuple[str, Path, bool, Path | None] | None:
         """Identify the package and physical log currently requested by the UI."""
         if not self._state.show_log:
             return None
@@ -2073,9 +2015,7 @@ class MirrorTUI:
                     return "down", False
         return "poll", following
 
-    def _apply_log_snapshot(
-        self, log_area: TextArea, snapshot: "_LogSnapshot", action: str
-    ) -> None:
+    def _apply_log_snapshot(self, log_area: TextArea, snapshot: "_LogSnapshot", action: str) -> None:
         """Install a read result while retaining absolute cursor and viewport anchors."""
         import re
 
@@ -2086,7 +2026,7 @@ class MirrorTUI:
         if previous is not None:
             decoded = previous.data.decode("utf-8", errors="surrogateescape")
             cursor_byte = previous.start + len(
-                decoded[:buf.cursor_position].encode("utf-8", errors="surrogateescape")
+                decoded[: buf.cursor_position].encode("utf-8", errors="surrogateescape")
             )
             view_char = buf.document.translate_row_col_to_index(
                 log_area.window.vertical_scroll, 0
@@ -2236,7 +2176,7 @@ class MirrorTUI:
 # ---------------------------------------------------------------------------
 
 
-def tui(socket_path: Optional[str]) -> None:
+def tui(socket_path: str | None) -> None:
     """Run the real-time mirror status TUI.
 
     Resolves the master socket path and opens the full-screen application.

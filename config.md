@@ -366,10 +366,11 @@ here. `src`/`dst`/`options` are not consumed by this method (still provide
 ### 4.7 `local`
 
 This server is the authoritative master for the data; there is no upstream sync.
-The method only verifies `dst` exists and marks the package ACTIVE.
+The method verifies that `dst` is an existing directory and marks the package
+ACTIVE.
 
 - `src`: ignored (use `""`).
-- `dst`: must already exist on disk.
+- `dst`: must be an existing directory on disk.
 - `syncrate`: typically `""`.
 
 | Option | Type | Description          |
@@ -480,7 +481,7 @@ user provides. Follow these steps:
    - **ubuntu**: trace on/off; extra excludes if any.
    - **jigdo**: `jigdo_file` and `debian_mirror` (both required).
    - **bandersnatch**: note the separate bandersnatch config file is required.
-   - **local**: confirm `dst` exists; `src` empty.
+   - **local**: confirm `dst` is an existing directory; `src` empty.
 
 3. **Apply naming conventions exactly as the user states them.** If the user
    specifies a display spelling (e.g. "represent it as ArchLinux"), use that

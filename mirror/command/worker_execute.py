@@ -6,6 +6,22 @@ from typing import Optional
 import click
 
 
+class _NonEmptyPath(click.Path):
+    """Click path type that rejects empty and whitespace-only values."""
+
+    def convert(self, value, param, ctx):
+        if not isinstance(value, str) or not value.strip():
+            self.fail("path must not be empty", param, ctx)
+        return super().convert(value, param, ctx)
+
+
+def _validate_non_empty_source(src: str) -> str:
+    """Return a non-empty source string or raise a Click usage error."""
+    if not isinstance(src, str) or not src.strip():
+        raise click.UsageError("--src must not be empty")
+    return src
+
+
 @click.group("worker-execute")
 def worker_execute_group() -> None:
     """Standalone worker-side syncs that run without the daemon."""
@@ -18,7 +34,7 @@ def worker_execute_group() -> None:
 )
 @click.option(
     "--dst", required=True,
-    type=click.Path(file_okay=False, path_type=Path),
+    type=_NonEmptyPath(file_okay=False, path_type=Path),
     help="Local destination directory.",
 )
 @click.option(
@@ -50,6 +66,7 @@ def ubuntu_cmd(
     """Two-stage Ubuntu archive sync: data first, then metadata + delete."""
     import mirror.sync.ubuntu
     from mirror.sync.ubuntu import UBUNTU_STAGE1_EXCLUDES
+    src = _validate_non_empty_source(src)
     excludes = tuple(stage1_excludes) if stage1_excludes else UBUNTU_STAGE1_EXCLUDES
     mirror.sync.ubuntu.run_standalone(
         src=src,
@@ -68,7 +85,7 @@ def ubuntu_cmd(
 )
 @click.option(
     "--dst", required=True,
-    type=click.Path(file_okay=False, path_type=Path),
+    type=_NonEmptyPath(file_okay=False, path_type=Path),
     help="Local destination directory (the data/ root).",
 )
 @click.option(
@@ -147,6 +164,7 @@ def jigdo_cmd(
 ) -> None:
     """Debian CD jigdo mirror: rsync templates, regenerate ISOs with jigdo-mirror, then pull a few real ISOs."""
     import mirror.sync.jigdo
+    src = _validate_non_empty_source(src)
     if len(jigdo_include) > 1:
         raise click.UsageError("--jigdo-include may only be specified once")
     if len(jigdo_exclude) > 1:

@@ -1,4 +1,5 @@
 """Tests for mirror.config._perform_reload diff classification and sanitization."""
+
 import json
 import time
 from pathlib import Path
@@ -11,10 +12,10 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Shared config builders
 # ---------------------------------------------------------------------------
+
 
 def _make_pkg_entry(pkgid: str, src: str = "rsync://src/a", syncrate: str = "PT1H") -> dict:
     return {
@@ -50,6 +51,7 @@ def make_config(reload_settings_factory):
 # Per-test fixture: set up a known starting state in mirror.config globals
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture()
 def reload_env(tmp_path, monkeypatch, make_config):
     """Initialize mirror.config global state with a single known package."""
@@ -58,6 +60,7 @@ def reload_env(tmp_path, monkeypatch, make_config):
     # Use sys.modules directly — import-as returns the attribute (which may be a mock);
     # sys.modules["mirror.toolbox"] always returns the real module object.
     import sys as _sys
+
     _real_toolbox = _sys.modules["mirror.toolbox"]
     monkeypatch.setattr(mirror, "toolbox", _real_toolbox, raising=False)
 
@@ -81,14 +84,24 @@ def reload_env(tmp_path, monkeypatch, make_config):
     monkeypatch.setattr(mirror, "log", MagicMock(), raising=False)
 
     # Build a real mirror.conf and mirror.packages from the initial config.
-    mirror.conf = mirror.structure.Config.load_from_dict(initial_cfg)
-    mirror.packages = mirror.structure.Packages(
-        {
-            "pkg-one": {
-                **_make_pkg_entry("pkg-one"),
-                "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        mirror.structure.Config.load_from_dict(initial_cfg),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mirror,
+        "packages",
+        mirror.structure.Packages(
+            {
+                "pkg-one": {
+                    **_make_pkg_entry("pkg-one"),
+                    "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+                }
             }
-        }
+        ),
+        raising=False,
     )
 
     # Ensure sync auxiliary registries are clean.
@@ -116,6 +129,7 @@ def reload_env(tmp_path, monkeypatch, make_config):
 # Helper: write a new config to disk
 # ---------------------------------------------------------------------------
 
+
 def _write_config(env: dict, packages: dict, **settings_overrides) -> None:
     tmp_path = env["tmp_path"]
     new_cfg = env["make_config"](tmp_path, packages, **settings_overrides)
@@ -125,6 +139,7 @@ def _write_config(env: dict, packages: dict, **settings_overrides) -> None:
 # ---------------------------------------------------------------------------
 # Test 1: no changes → empty diff
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_no_changes(reload_env):
     """Identical config → added/removed/modified are all empty, status=ok."""
@@ -141,6 +156,7 @@ def test_perform_reload_no_changes(reload_env):
 # ---------------------------------------------------------------------------
 # Test 2: detect added package
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_detects_added_package(reload_env):
     """Config with a new pkgid → result['added'] contains it."""
@@ -161,8 +177,11 @@ def test_perform_reload_detects_added_package(reload_env):
 # Test 3: detect removed package (idle)
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_detects_removed_package(reload_env):
     """Config without an existing idle pkg → result['removed'] contains it, no kill."""
+    mirror.config.generate_and_save_web_status()
+    assert "pkg-one" in json.loads(reload_env["status_path"].read_text())
     _write_config(reload_env, {})  # remove pkg-one
 
     result = mirror.config._perform_reload()
@@ -172,11 +191,29 @@ def test_perform_reload_detects_removed_package(reload_env):
     assert result["added"] == []
     # Not in-flight → killed_inflight must not contain it.
     assert "pkg-one" not in result.get("killed_inflight", [])
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == []
+    assert "pkg-one" not in published
+
+
+def test_reload_hides_package_only_in_web_status(reload_env: dict) -> None:
+    hidden = _make_pkg_entry("pkg-one")
+    hidden["settings"]["hidden"] = True
+    _write_config(reload_env, {"pkg-one": hidden, "other": _make_pkg_entry("other")})
+
+    assert mirror.config.reload()["status"] == "ok"
+
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == ["other"]
+    assert "pkg-one" not in published
+    assert "pkg-one" in json.loads(reload_env["stat_path"].read_text())["packages"]
+    assert mirror.packages.get("pkg-one") is not None
 
 
 # ---------------------------------------------------------------------------
 # Test 4: detect modified package
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_detects_modified_package(reload_env):
     """Changing syncrate of an existing pkg → result['modified'] contains it."""
@@ -227,6 +264,7 @@ def test_perform_reload_preserves_lastsync_and_applies_config_changes(reload_env
             }
         }
     }))
+    mirror.config._load_from_dict(reload_env["initial_cfg"], load_plugins=False)
     modified_pkgs = {
         "pkg-one": _make_pkg_entry("pkg-one", src="rsync://new/a", syncrate="PT2H")
     }
@@ -243,9 +281,27 @@ def test_perform_reload_preserves_lastsync_and_applies_config_changes(reload_env
     assert pkg.settings.src == "rsync://new/a"
 
 
+def test_reload_keeps_completion_before_async_save(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply a reload after completion but before the POST listener can save."""
+    monkeypatch.setattr(mirror.event, "post_event", MagicMock())
+    pkg = mirror.packages["pkg-one"]
+    pkg.set_status("SYNC")
+    mirror.config.save_stat_data()
+    pkg.lastsync = 123456.0
+    pkg.set_status("ACTIVE", logfile=Path("/tmp/done.log"))
+    expected = mirror.config._to_stat_package_dict(pkg.to_dict())
+
+    assert mirror.config.reload()["status"] == "ok"
+
+    assert mirror.config._to_stat_package_dict(mirror.packages["pkg-one"].to_dict()) == expected
+    assert json.loads(reload_env["stat_path"].read_text())["packages"]["pkg-one"] == expected
+    assert json.loads(reload_env["status_path"].read_text())["pkg-one"]["status"] == "ACTIVE"
+
+
 # ---------------------------------------------------------------------------
 # Test 5: path-setting change → warns and ignores
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_path_setting_change_warns_and_ignores(reload_env):
     """Changed socket_path/logfolder emits warnings but runtime values are unchanged."""
@@ -275,6 +331,7 @@ def test_perform_reload_path_setting_change_warns_and_ignores(reload_env):
 # Test 6: plugin-config change → warns and ignores
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_plugin_change_warns_and_ignores(reload_env):
     """Changed plugins block emits a warning; the plugin registry is untouched."""
     import mirror.plugin
@@ -301,6 +358,7 @@ def test_perform_reload_plugin_change_warns_and_ignores(reload_env):
 # Test 7: kills removed in-flight package
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
     """Removed pkg with in-flight sync → stop_command called, killed_inflight set."""
     # Mark pkg-one as in-flight via package status.
@@ -315,6 +373,7 @@ def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
         p = mirror.packages.get(job_id)
         if p is not None:
             p.set_status("ACTIVE")
+        return {"status": "stopped"}
 
     def _fake_get_progress(job_id: str):
         pass
@@ -337,6 +396,7 @@ def test_perform_reload_kills_removed_inflight(reload_env, monkeypatch):
 # Test 8: in-flight kill timeout
 # ---------------------------------------------------------------------------
 
+
 def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     """stop_command called but sync never clears → pkg appears in killed_timeout."""
     # Mark pkg-one as in-flight via package status.
@@ -348,6 +408,7 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     def _fake_stop_command(job_id: str):
         stop_calls.append(job_id)
         # Intentionally do NOT clear status to simulate stuck job.
+        return {"status": "stopped"}
 
     def _fake_get_progress(job_id: str):
         pass  # Never changes package status.
@@ -355,29 +416,9 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
     monkeypatch.setattr("mirror.socket.worker.stop_command", _fake_stop_command, raising=False)
     monkeypatch.setattr("mirror.socket.worker.get_progress", _fake_get_progress, raising=False)
 
-    # Shorten the deadline to 1 second so the test runs fast.
-
-    original_time = time.time
-    _start = original_time()
-
-    # Patch time.time inside mirror.config to advance 11 seconds immediately
-    # after the deadline is set (i.e., the first call in the while-loop body).
-    call_count = [0]
-    real_time_mod = __import__("time")
-
-    def _fast_time():
-        call_count[0] += 1
-        # Let the first few calls be real so the deadline is set normally,
-        # then jump past it.
-        if call_count[0] > 3:
-            return real_time_mod.time() + 20.0
-        return real_time_mod.time()
-
-    monkeypatch.setattr("mirror.config.time", MagicMock(
-        time=_fast_time,
-        sleep=lambda s: None,
-        monotonic=real_time_mod.monotonic,
-    ))
+    clock = MagicMock(time=time.time)
+    clock.monotonic.side_effect = [0.0, 0.0, 9.99, 10.0]
+    monkeypatch.setattr(mirror.config, "time", clock)
 
     _write_config(reload_env, {})
 
@@ -385,3 +426,200 @@ def test_perform_reload_kills_inflight_timeout(reload_env, monkeypatch):
 
     assert "pkg-one" in stop_calls
     assert "pkg-one" in result.get("killed_timeout", [])
+    assert clock.sleep.call_count == 2
+    clock.sleep.assert_called_with(0.1)
+
+
+def test_load_and_reload_apply_stat_extensions(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    def extend(package: mirror.structure.Package) -> dict:
+        return {"source": package.settings.src}
+
+    def transform(payload: dict) -> dict:
+        payload["count"] = len(payload["packages"])
+        return payload
+
+    monkeypatch.setattr(mirror.plugin, "_status_stat_hooks", [("sample", extend)])
+    monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", ("sample", transform))
+    mirror.config.load(reload_env["config_path"])
+    for src in ("rsync://src/a", "rsync://src/b"):
+        if src.endswith("/b"):
+            _write_config(reload_env, {"pkg-one": _make_pkg_entry("pkg-one", src=src)})
+            assert mirror.config.reload()["status"] == "ok"
+        saved = json.loads(reload_env["stat_path"].read_text())
+        assert saved["count"] == 1
+        info = saved["packages"]["pkg-one"]["status"]["statusinfo"]
+        assert info["plugins"]["sample"] == {"source": src}
+
+
+@pytest.mark.parametrize("failure", ["raise", "invalid_type", "not_serializable"])
+def test_failed_transforms_preserve_state_across_restart(reload_env: dict, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Failed in-place edits must not reach either persisted status file."""
+    def transform(payload: dict) -> dict | None:
+        if "packages" in payload:
+            payload["packages"].pop("pkg-one")
+        else:
+            payload["lists"].clear()
+        if failure == "raise":
+            raise ValueError("failed after mutation")
+        if failure == "invalid_type":
+            return None
+        return {"path": Path("invalid")}
+
+    monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", ("broken", transform))
+    monkeypatch.setattr(mirror.plugin, "_web_status_transform_owner", ("broken", transform))
+    monkeypatch.setattr(mirror, "status", {}, raising=False)
+    package = mirror.packages["pkg-one"]
+    package.status = "ERROR"
+    package.statusinfo.errorcount = 7
+    package.lastsync = 1234
+
+    assert mirror.config.reload()["status"] == "ok"
+    published = json.loads(reload_env["status_path"].read_text())
+    assert published["lists"] == ["pkg-one"]
+    assert published["pkg-one"]["errorcount"] == 7
+    assert mirror.status == published
+
+    mirror.config.load(reload_env["config_path"])
+    restored = mirror.packages["pkg-one"]
+    assert restored.status == "ERROR"
+    assert restored.statusinfo.errorcount == 7
+    assert restored.lastsync == 1234
+    saved = json.loads(reload_env["stat_path"].read_text())
+    assert saved["packages"]["pkg-one"]["status"]["statusinfo"]["errorcount"] == 7
+
+
+def test_invalid_extension_does_not_block_startup_or_sibling_fields(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    def invalid(package: mirror.structure.Package) -> dict:
+        return {"nested": [Path(package.settings.dst)]}
+
+    def valid(package: mirror.structure.Package) -> dict:
+        return {"source": package.settings.src}
+
+    hooks = [("broken", invalid), ("sample", valid)]
+    monkeypatch.setattr(mirror.plugin, "_status_stat_hooks", hooks)
+    monkeypatch.setattr(mirror.plugin, "_status_web_hooks", hooks)
+    monkeypatch.setattr(mirror, "status", {}, raising=False)
+    mirror.config.load(reload_env["config_path"])
+
+    saved = json.loads(reload_env["stat_path"].read_text())
+    published = json.loads(reload_env["status_path"].read_text())
+    expected = {"sample": {"source": "rsync://src/a"}}
+    assert saved["packages"]["pkg-one"]["status"]["statusinfo"]["plugins"] == expected
+    assert published["pkg-one"]["plugins"] == expected
+    assert any("broken" in str(call) for call in mirror.log.warning.call_args_list)
+
+
+def test_equivalent_duration_and_omitted_defaults_are_unchanged(reload_env: dict) -> None:
+    package = _make_pkg_entry("pkg-one", syncrate="PT60M")
+    del package["settings"]["options"]
+    _write_config(reload_env, {"pkg-one": package})
+    assert mirror.config.reload()["modified"] == []
+
+
+def test_reload_does_not_claim_already_finished_job_was_stopped(reload_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = mirror.packages.get("pkg-one")
+    package.status = "SYNC"
+
+    def finish_during_stop(job_id: str) -> dict:
+        package.status = "ACTIVE"
+        return {"status": "not_found"}
+
+    monkeypatch.setattr("mirror.socket.worker.stop_command", finish_during_stop)
+    _write_config(reload_env, {})
+    result = mirror.config.reload()
+    assert result["killed_inflight"] == []
+    assert "not_found" in " ".join(result["warnings"])
+
+
+@pytest.mark.parametrize("success, restore, restart", [
+    (True, False, False), (False, False, False), (True, True, False), (True, False, True),
+])
+def test_remove_during_preparation_waits_for_completion(reload_env, monkeypatch, success, restore, restart):
+    from threading import Event, Thread
+
+    import mirror.socket.worker
+
+    entered, release = Event(), Event()
+    threads = []
+
+    def execute(*args):
+        entered.set()
+        assert release.wait(5)
+
+    def make_thread(**kwargs):
+        threads.append(Thread(**kwargs))
+        return threads[-1]
+
+    record = MagicMock(execute=execute)
+    stop = MagicMock()
+    monkeypatch.setattr(mirror.socket.worker, "stop_command", stop)
+    monkeypatch.setattr(mirror.sync, "Thread", make_thread)
+    monkeypatch.setattr(mirror.plugin, "get_record", lambda method: record)
+    monkeypatch.setattr(mirror.logger, "create_logger", MagicMock())
+    monkeypatch.setattr(mirror.logger, "get_log_path", lambda logger: None)
+    monkeypatch.setattr(mirror.logger, "get", MagicMock())
+    monkeypatch.setattr(mirror.logger, "close_logger", lambda logger: None)
+    monkeypatch.setattr(mirror.event, "post_event", lambda *args, **kwargs: None)
+    pkg = mirror.packages.get("pkg-one")
+    mirror.sync.start(pkg)
+    try:
+        assert entered.wait(5)
+        _write_config(reload_env, {})
+        result = mirror.config.reload()
+        assert any("removal deferred" in warning for warning in result["warnings"])
+        assert mirror.packages.get(pkg.pkgid) is pkg
+        assert pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]
+    finally:
+        release.set()
+        threads[0].join(5)
+    assert not mirror.sync.is_preparing(pkg.pkgid)
+    if restore:
+        _write_config(reload_env, reload_env["initial_pkgs"])
+    assert mirror.config.reload()["status"] == "ok"
+    stop.assert_not_called()
+    if restart:
+        mirror.config.load(reload_env["config_path"])
+        assert mirror.packages.get(pkg.pkgid).is_disabled()
+        assert pkg.settings.src not in reload_env["stat_path"].read_text()
+    assert mirror.packages.get(pkg.pkgid).is_syncing()
+    mirror.sync.on_sync_done(pkg.pkgid, success, 0 if success else 1)
+    record.on_sync_done.assert_called_once()
+    mirror.config._on_package_status_update()
+    assert (pkg.pkgid in mirror.packages) == restore
+    assert (pkg.pkgid in mirror.status["lists"]) == restore
+    assert (pkg.pkgid in json.loads(reload_env["stat_path"].read_text())["packages"]) == restore
+
+
+@pytest.mark.parametrize("scenario", ["reload", "restart", "cancel"])
+def test_method_change_waits_for_original_completion_hook(reload_env, monkeypatch, scenario):
+    monkeypatch.setattr(mirror.event, "post_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mirror.logger, "get", MagicMock())
+    monkeypatch.setattr(mirror.logger, "close_logger", lambda logger: None)
+    pkg = mirror.packages.get("pkg-one")
+    pkg.synctype = "ftpsync"
+    pkg.set_status("SYNC")
+    result = mirror.config.reload()
+    assert any("synctype change deferred" in w for w in result["warnings"])
+    assert mirror.packages.get(pkg.pkgid) is pkg
+    assert mirror.status[pkg.pkgid]["synctype"] == "ftpsync"
+    if scenario == "restart":
+        mirror.config.load(reload_env["config_path"])
+    elif scenario == "cancel":
+        entry = dict(_make_pkg_entry(pkg.pkgid), synctype="ftpsync")
+        _write_config(reload_env, {pkg.pkgid: entry})
+        assert mirror.config.reload()["status"] == "ok"
+    else:
+        assert mirror.config.reload()["status"] == "ok"
+
+    records = {"ftpsync": MagicMock(), "rsync": MagicMock()}
+    monkeypatch.setattr(mirror.plugin, "get_record", records.get)
+    mirror.sync.on_sync_done(pkg.pkgid, True, 0)
+    records["ftpsync"].on_sync_done.assert_called_once()
+    records["rsync"].on_sync_done.assert_not_called()
+    completed = mirror.packages.get(pkg.pkgid)
+    assert completed.synctype == ("ftpsync" if scenario == "cancel" else "rsync")
+    assert completed.status == "ACTIVE"
+    assert completed.lastsync > 0
+    mirror.config._on_package_status_update()
+    assert mirror.status[pkg.pkgid]["synctype"] == completed.synctype
+    assert "running_synctype" not in reload_env["stat_path"].read_text()

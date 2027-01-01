@@ -6,9 +6,9 @@ import uuid
 
 import pytest
 
-from mirror.socket.worker import WorkerServer
 import mirror.socket.worker as worker_module
 import mirror.worker.process as process_module
+from mirror.socket.worker import WorkerServer
 
 
 @pytest.fixture()

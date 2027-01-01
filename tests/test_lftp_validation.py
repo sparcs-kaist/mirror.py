@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import mirror
-import mirror.sync.lftp as lftp
+from mirror.sync import lftp
 
 
 def _package(src: str, dst: str = "/tmp/mirror", options: dict | None = None):

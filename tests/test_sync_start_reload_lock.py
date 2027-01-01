@@ -1,4 +1,5 @@
 """Tests that start() acquires _reload_state_lock around set_status calls."""
+
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -31,36 +32,7 @@ def test_start_acquires_reload_state_lock():
     """start() must hold _reload_state_lock when calling set_status("SYNC")."""
     pkg = _make_pkg("lock-test-1")
 
-    lock_entered_before_set_status = []
     real_lock = mirror.config._reload_state_lock
-
-    # Track whether the real lock was acquired when set_status is called.
-    original_set_status = pkg.set_status.side_effect
-
-    def _tracked_set_status(status, logfile=None):
-        # RLock.acquire(blocking=False) returns False if the lock is not held
-        # by any thread, True if it IS held (and we can re-enter because it's an RLock).
-        # We use _is_owned() which is a CPython internal but reliable in tests.
-        # Alternative: try non-blocking acquire from a *different* thread.
-        acquired = real_lock.acquire(blocking=False)
-        if acquired:
-            # We got it, meaning no other thread held it exclusively — but since
-            # this function is called from the same thread that holds the lock,
-            # the RLock allows re-entry. The real check is done via a side-channel
-            # thread below.
-            real_lock.release()
-        lock_entered_before_set_status.append(acquired)
-        if original_set_status:
-            original_set_status(status, logfile=logfile)
-
-    pkg.set_status = MagicMock(side_effect=_tracked_set_status)
-    pkg.is_syncing.side_effect = lambda: pkg.status == "SYNC"
-
-    # Use a separate thread to verify the lock is held by the calling thread
-    # when set_status runs. We record whether a competing thread was blocked.
-    def _contending_thread_check():
-        """Try to acquire the lock non-blocking while set_status is running."""
-        pass  # actual check is inline below via event coordination
 
     # Patch set_status to signal a contending thread and check lock ownership.
     contender_go = threading.Event()
@@ -156,3 +128,30 @@ def test_failure_path_acquires_reload_state_lock():
     assert contender_result[0] is False, (
         "_reload_state_lock was NOT held during set_status('ERROR') in failure path of start()"
     )
+
+
+def test_thread_start_failure_clears_preparing_marker() -> None:
+    """A failed thread launch must not leave the package marked as preparing."""
+    pkg = _make_pkg("thread-start-failure")
+    pkg_logger = MagicMock(handlers=[])
+
+    class FailingThread:
+        def __init__(self, *, target, daemon) -> None:
+            self.target = target
+            self.daemon = daemon
+
+        def start(self) -> None:
+            assert sync_mod.is_preparing(pkg.pkgid)
+            raise RuntimeError("thread start failed")
+
+    with patch("mirror.sync.Thread", FailingThread), \
+         patch("mirror.logger.create_logger", return_value=pkg_logger), \
+         patch("mirror.logger.get_log_path", return_value=None), \
+         patch("mirror.logger.get", return_value=pkg_logger), \
+         patch.dict("mirror.plugin._registry", {"rsync": MagicMock()}, clear=False), \
+         patch.object(mirror, "sync", sync_mod), \
+         pytest.raises(RuntimeError, match="thread start failed"):
+        start(pkg)
+
+    assert not sync_mod.is_preparing(pkg.pkgid)
+    assert pkg.status == "ERROR"

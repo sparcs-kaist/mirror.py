@@ -15,7 +15,6 @@ import pytest
 
 from .helpers import MirrorStack, _wait_for_process_running
 
-
 # ---------------------------------------------------------------------------
 # Session-scoped infrastructure fixtures
 # ---------------------------------------------------------------------------
@@ -223,7 +222,7 @@ def mirror_stack(docker_services, integration_tmp: Path) -> MirrorStack:
         "rm -rf /srv/publish/* /srv/publish/.[!.]* "
         "/var/lib/mirror/* /var/lib/mirror/.[!.]* "
         "/var/log/mirror/packages/* "
-        "2>/dev/null; true"
+        "2>/dev/null; true",
     )
 
     # Start order: worker first so its socket is bound before master tries to

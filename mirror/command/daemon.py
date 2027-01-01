@@ -1,17 +1,18 @@
-import mirror
-import mirror.config
-import mirror.logger
-import mirror.sync
-import mirror.socket
-import mirror.socket.worker
-import mirror.event
-import mirror.structure
-
-import time
+import os
 import signal
 import sys
-import os
+import time
 from pathlib import Path
+from types import FrameType
+
+import mirror
+import mirror.config
+import mirror.event
+import mirror.logger
+import mirror.socket
+import mirror.socket.worker
+import mirror.structure
+import mirror.sync
 
 SETUP_GRACE_SECONDS = 60
 MISMATCH_GRACE_SECONDS = 5
@@ -37,10 +38,10 @@ def _clear_mismatch(pkgid: str) -> None:
     _mismatch_first_seen.pop(pkgid, None)
 
 
-def _cleanup_daemon(socket_server, pid_file: Path, sock_path_file: Path) -> None:
+def _cleanup_daemon(socket_server: mirror.socket.BaseServer, pid_file: Path, sock_path_file: Path) -> None:
     try:
         socket_server.stop()
-    except Exception as exc:
+    except (OSError, RuntimeError) as exc:
         mirror.log.debug(f"Failed to stop master socket server: {exc}")
     mirror.socket.stop()
     if pid_file.exists():
@@ -49,7 +50,28 @@ def _cleanup_daemon(socket_server, pid_file: Path, sock_path_file: Path) -> None
         sock_path_file.unlink()
 
 
-def _watchdog_check(package: mirror.structure.Package) -> None:
+def _get_worker_progress(pkgid: str) -> tuple[bool | None, dict | None]:
+    """Return the worker job state without conflating RPC failure with absence.
+
+    Returns:
+        result(tuple): ``(True, progress)`` when the job is running,
+            ``(False, progress)`` when it is explicitly absent, and
+            ``(None, None)`` when the worker response is unavailable or invalid.
+    """
+    try:
+        progress = mirror.socket.worker.get_progress(pkgid)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        mirror.log.debug(f"get_progress failed for {pkgid}: {exc}")
+        return None, None
+
+    if not isinstance(progress, dict) or not isinstance(progress.get("syncing"), bool):
+        mirror.log.warning(f"Invalid get_progress response for {pkgid}: {progress!r}")
+        return None, None
+
+    return progress["syncing"], progress
+
+
+def _watchdog_check(package: mirror.structure.Package, progress: dict | None = None) -> None:
     """Probe the worker for uptime and kill the sync if max_runtime exceeded.
 
     Reads the global cap from `mirror.conf.max_runtime_seconds`. The cap is
@@ -57,16 +79,18 @@ def _watchdog_check(package: mirror.structure.Package) -> None:
 
     Args:
         package(Package): Currently-syncing package to inspect.
+        progress(dict, optional): Worker progress already fetched by the daemon loop.
     """
     max_runtime_seconds = getattr(mirror.conf, "max_runtime_seconds", 0)
     if max_runtime_seconds <= 0:
         return
 
-    try:
-        progress = mirror.socket.worker.get_progress(package.pkgid)
-    except Exception as exc:
-        mirror.log.debug(f"watchdog: get_progress failed for {package.pkgid}: {exc}")
-        return
+    if progress is None:
+        try:
+            progress = mirror.socket.worker.get_progress(package.pkgid)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            mirror.log.debug(f"watchdog: get_progress failed for {package.pkgid}: {exc}")
+            return
 
     if not progress.get("syncing"):
         return
@@ -90,7 +114,7 @@ def _watchdog_check(package: mirror.structure.Package) -> None:
         # transient RPC error would leave the package locked out of watchdog
         # retries and stuck in SYNC indefinitely.
         mirror.sync.release_watchdog_fired(package.pkgid)
-        mirror.log.error(f"watchdog: stop_command failed for {package.pkgid}: {exc}")
+        mirror.log.error(f"watchdog: stop_command failed for {package.pkgid}: {exc}", exc_info=mirror.debug)
         return
 
     status = result.get("status") if isinstance(result, dict) else None
@@ -117,11 +141,11 @@ def should_auto_sync(package: mirror.structure.Package, now: float, errorcontinu
     """
     if package.syncrate <= 0:
         return False
-    if now - package.lastsync > package.syncrate:
-        return True
-    if package.status == "ERROR" and now - package.lastsync > errorcontinuetime:
-        return True
-    return False
+    if package.status == "ERROR":
+        last_error_time = package.statusinfo.lasterrortime
+        retry_reference = max(package.lastsync, last_error_time)
+        return now - retry_reference > errorcontinuetime
+    return now - package.lastsync > package.syncrate
 
 
 def daemon(config: str) -> None:
@@ -166,17 +190,18 @@ def daemon(config: str) -> None:
 
     shutdown_requested = False
 
-    def signal_handler(sig, frame):
+    def signal_handler(sig: int, frame: FrameType | None) -> None:
         nonlocal shutdown_requested
         shutdown_requested = True
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    def sighup_handler(sig, frame):
+    def sighup_handler(sig: int, frame: FrameType | None) -> None:
         # SIGNAL-HANDLER SAFETY: this MUST do as little as possible.
         # request_signal() ONLY does `self._sighup_pending = True` (no lock, no Event).
         from mirror.config.reload_controller import reload_controller
+
         reload_controller.request_signal()
 
     signal.signal(signal.SIGHUP, sighup_handler)
@@ -197,7 +222,7 @@ def daemon(config: str) -> None:
                     result = mirror.config._perform_reload()
                     result.setdefault("status", "ok")
                 except Exception as e:
-                    mirror.log.error(f"Reload failed: {e}")
+                    mirror.log.error(f"Reload failed: {e}", exc_info=mirror.debug)
                     result = {"status": "error", "error": str(e)}
                 result["duration_seconds"] = round(time.monotonic() - t0, 3)
                 if result.get("status") == "ok":
@@ -206,15 +231,15 @@ def daemon(config: str) -> None:
 
             for package in mirror.packages.values():
                 try:
-                    if package.is_disabled():
-                        _clear_mismatch(package.pkgid)
-                        mirror.log.debug(f"Package {package.pkgid} is disabled. Skipping.")
-                        continue
-
                     if package.is_syncing():
-                        if mirror.socket.worker.is_worker_running(package.pkgid):
+                        started_at = package.timestamp
+                        worker_syncing, progress = _get_worker_progress(package.pkgid)
+                        if worker_syncing is None or mirror.sync.is_preparing(package.pkgid):
                             _clear_mismatch(package.pkgid)
-                            _watchdog_check(package)
+                            continue
+                        if worker_syncing:
+                            _clear_mismatch(package.pkgid)
+                            _watchdog_check(package, progress)
                             continue
                         # Worker has no job for this package. Either we're still in setup
                         # (sync.start ran but execute_command hasn't been called yet) or the
@@ -225,34 +250,53 @@ def daemon(config: str) -> None:
                         first_seen = _note_mismatch(package.pkgid, now)
                         if now - first_seen < MISMATCH_GRACE_SECONDS:
                             continue
-                        sync_age = now - (package.timestamp / 1000.0)  # timestamp is ms
+                        sync_age = now - (started_at / 1000.0)  # timestamp is ms
                         if sync_age < SETUP_GRACE_SECONDS:
                             continue
                         with mirror.config._reload_state_lock:
-                            if not package.is_syncing():
+                            if (
+                                mirror.packages.get(package.pkgid) is not package
+                                or not package.is_syncing()
+                                or package.timestamp != started_at
+                            ):
                                 _clear_mismatch(package.pkgid)
                                 continue
                             mirror.log.warning(
                                 f"Package {package.pkgid} marked as syncing but no worker found "
                                 f"after {sync_age:.0f}s; transitioning to ERROR"
                             )
-                            pkg_logger = mirror.logger.get(package.pkgid)
-                            if not mirror.logger.exists(package.pkgid) and package.statusinfo.runninglog:
-                                try:
+                            try:
+                                pkg_logger = mirror.logger.get(package.pkgid)
+                                if not mirror.logger.exists(package.pkgid) and package.statusinfo.runninglog:
                                     mirror.logger.reattach_logger(
                                         pkg_logger, Path(package.statusinfo.runninglog), package.pkgid
                                     )
-                                except Exception as exc:
-                                    mirror.log.warning(
-                                        f"daemon orphan-cleanup: reattach failed for {package.pkgid}: {exc}"
-                                    )
-                            if pkg_logger and pkg_logger.handlers:
-                                mirror.logger.close_logger(pkg_logger)
+                                if pkg_logger.handlers:
+                                    mirror.logger.close_logger(pkg_logger)
+                            except Exception as exc:
+                                mirror.log.warning(
+                                    f"Log cleanup failed for {package.pkgid}: {exc}", exc_info=mirror.debug
+                                )
+                            mirror.sync.cleanup_orphan(package.pkgid, package.synctype)
                             package.statusinfo.runninglog = None
                             package.set_status("ERROR")
                         _clear_mismatch(package.pkgid)
                         continue
-                    elif mirror.socket.worker.is_worker_running(package.pkgid):
+
+                    # Completion may have published a deferred reload since this snapshot.
+                    with mirror.config._reload_state_lock:
+                        if mirror.packages.get(package.pkgid) is not package:
+                            continue
+                    if package.is_disabled():
+                        _clear_mismatch(package.pkgid)
+                        mirror.log.debug(f"Package {package.pkgid} is disabled. Skipping.")
+                        continue
+
+                    worker_syncing, _ = _get_worker_progress(package.pkgid)
+                    if worker_syncing is None:
+                        _clear_mismatch(package.pkgid)
+                        continue
+                    if worker_syncing:
                         now = time.time()
                         first_seen = _note_mismatch(package.pkgid, now)
                         if now - first_seen < MISMATCH_GRACE_SECONDS:
@@ -274,13 +318,13 @@ def daemon(config: str) -> None:
                         mirror.sync.start(package)
                 except Exception as e:
                     # A single package failing must not crash the whole daemon.
-                    mirror.log.error(f"Package {package.pkgid} loop iteration failed: {e}")
+                    mirror.log.error(f"Package {package.pkgid} loop iteration failed: {e}", exc_info=mirror.debug)
 
             time.sleep(1)
         mirror.log.info("Master Daemon stopping...")
         _cleanup_daemon(socket_server, pid_file, sock_path_file)
         sys.exit(0)
     except Exception as e:
-        mirror.log.error(f"Daemon failed: {e}")
+        mirror.log.error(f"Daemon failed: {e}", exc_info=mirror.debug)
         _cleanup_daemon(socket_server, pid_file, sock_path_file)
         sys.exit(1)

@@ -1,4 +1,5 @@
 """Tests for _perform_reload validation: malformed/invalid config returns error without state mutation."""
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,10 +11,10 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Per-test fixture
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture()
 def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory):
@@ -34,14 +35,24 @@ def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory
     monkeypatch.setattr(mirror.config, "SOCKET_PATH", str(tmp_path / "mirror.sock"), raising=False)
     monkeypatch.setattr(mirror, "log", MagicMock(), raising=False)
 
-    mirror.conf = mirror.structure.Config.load_from_dict(initial_cfg)
-    mirror.packages = mirror.structure.Packages(
-        {
-            "pkg-alpha": {
-                **reload_package_factory("pkg-alpha"),
-                "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        mirror.structure.Config.load_from_dict(initial_cfg),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mirror,
+        "packages",
+        mirror.structure.Packages(
+            {
+                "pkg-alpha": {
+                    **reload_package_factory("pkg-alpha"),
+                    "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+                }
             }
-        }
+        ),
+        raising=False,
     )
 
     with mirror.sync._start_lock:
@@ -59,9 +70,26 @@ def val_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factory
         mirror.sync._watchdog_fired.clear()
 
 
+def test_stat_read_failure_preserves_live_configuration(val_env: dict) -> None:
+    """A state file read error must fail validation before the reload mutates state."""
+    packages = mirror.packages
+    conf = mirror.conf
+    stat_path = val_env["stat_path"]
+    stat_path.unlink()
+    stat_path.mkdir()
+
+    result = mirror.config._perform_reload()
+
+    assert result["status"] == "error"
+    assert str(stat_path) in result["error"]
+    assert mirror.packages is packages
+    assert mirror.conf is conf
+
+
 # ---------------------------------------------------------------------------
 # Test 1: malformed JSON → error, no state change
 # ---------------------------------------------------------------------------
+
 
 def test_perform_reload_malformed_json_returns_error(val_env):
     """Garbage config.json → _perform_reload returns error without mutating state."""
@@ -89,10 +117,8 @@ def test_perform_reload_malformed_json_returns_error(val_env):
 # Test 2: valid JSON but missing "settings" key → error, no state change
 # ---------------------------------------------------------------------------
 
-def test_perform_reload_missing_settings_block_returns_error(
-    val_env,
-    reload_package_factory,
-):
+
+def test_perform_reload_missing_settings_block_returns_error(val_env, reload_package_factory):
     """Config missing 'settings' dict → error, state unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]
@@ -121,11 +147,7 @@ def test_perform_reload_missing_settings_block_returns_error(
 # ---------------------------------------------------------------------------
 
 
-def test_perform_reload_invalid_pkgid_returns_error(
-    val_env,
-    reload_config_factory,
-    reload_package_factory,
-):
+def test_perform_reload_invalid_pkgid_returns_error(val_env, reload_config_factory, reload_package_factory):
     """Config with a reserved pkgid (starts with '_') → error, state unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]
@@ -154,11 +176,8 @@ def test_perform_reload_invalid_pkgid_returns_error(
 # Test 4: invalid synctype → error, stat file byte-identical (no write)
 # ---------------------------------------------------------------------------
 
-def test_perform_reload_invalid_synctype_no_state_change(
-    val_env,
-    reload_config_factory,
-    reload_package_factory,
-):
+
+def test_perform_reload_invalid_synctype_no_state_change(val_env, reload_config_factory, reload_package_factory):
     """Config with an invalid synctype → error returned, packages and stat unchanged."""
     config_path: Path = val_env["config_path"]
     stat_path: Path = val_env["stat_path"]

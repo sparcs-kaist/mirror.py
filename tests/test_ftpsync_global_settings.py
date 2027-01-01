@@ -1,15 +1,15 @@
 """Unit tests for global settings.ftpsync defaults in _config()."""
+
 import shlex
 
 import pytest
 
 from mirror.sync.ftpsync import _config
 
-
 pytestmark = pytest.mark.usefixtures("stub_ftpsync_conf")
 
 
-def _base_opts(extra: dict = None) -> dict:
+def _base_opts(extra: dict | None = None) -> dict:
     opts = {"email": "ops@example.com", "hub": "hub.example.com", "path": "/debian"}
     if extra:
         opts.update(extra)
@@ -53,9 +53,7 @@ def test_info_fields_overridden_by_per_package_options(ftpsync_package_factory):
     assert "Seoul" not in conf
 
 
-def test_arch_absent_when_global_empty_and_no_package_arch_keys(
-    ftpsync_package_factory,
-):
+def test_arch_absent_when_global_empty_and_no_package_arch_keys(ftpsync_package_factory):
     """ARCH_INCLUDE and ARCH_EXCLUDE are absent when both global and per-package values are empty."""
     pkg = ftpsync_package_factory(_base_opts())
     conf = _config(pkg)
@@ -63,12 +61,10 @@ def test_arch_absent_when_global_empty_and_no_package_arch_keys(
     assert "ARCH_EXCLUDE" not in conf
 
 
-def test_arch_defaults_from_global_when_options_have_no_arch_keys(
-    monkeypatch,
-    ftpsync_package_factory,
-):
+def test_arch_defaults_from_global_when_options_have_no_arch_keys(monkeypatch, ftpsync_package_factory):
     """ARCH_INCLUDE/ARCH_EXCLUDE are emitted with global values when options lack arch keys."""
     import mirror
+
     mirror.conf.ftpsync.include = "amd64"
     mirror.conf.ftpsync.exclude = "i386"
     pkg = ftpsync_package_factory(_base_opts())
@@ -80,6 +76,7 @@ def test_arch_defaults_from_global_when_options_have_no_arch_keys(
 def test_per_package_arch_overrides_global(monkeypatch, ftpsync_package_factory):
     """Per-package arch_include overrides the global include value."""
     import mirror
+
     mirror.conf.ftpsync.include = "amd64"
     mirror.conf.ftpsync.exclude = "i386"
     opts = _base_opts({"arch_include": "arm64"})
@@ -89,12 +86,10 @@ def test_per_package_arch_overrides_global(monkeypatch, ftpsync_package_factory)
     assert "amd64" not in conf
 
 
-def test_explicit_empty_arch_option_suppresses_global_default(
-    monkeypatch,
-    ftpsync_package_factory,
-):
+def test_explicit_empty_arch_option_suppresses_global_default(monkeypatch, ftpsync_package_factory):
     """An explicit empty string in options suppresses a non-empty global arch default."""
     import mirror
+
     mirror.conf.ftpsync.include = "amd64"
     mirror.conf.ftpsync.exclude = "i386"
     opts = _base_opts({"arch_include": "", "arch_exclude": ""})
@@ -104,12 +99,10 @@ def test_explicit_empty_arch_option_suppresses_global_default(
     assert "ARCH_EXCLUDE" not in conf
 
 
-def test_info_fields_omitted_when_global_empty_and_option_absent(
-    monkeypatch,
-    ftpsync_package_factory,
-):
+def test_info_fields_omitted_when_global_empty_and_option_absent(monkeypatch, ftpsync_package_factory):
     """INFO_* fields are not emitted when global defaults are empty and options lack them."""
     import mirror
+
     mirror.conf.ftpsync.maintainer = ""
     mirror.conf.ftpsync.sponsor = ""
     mirror.conf.ftpsync.country = ""
@@ -124,10 +117,7 @@ def test_info_fields_omitted_when_global_empty_and_option_absent(
     assert "INFO_THROUGHPUT" not in conf
 
 
-def test_explicit_empty_info_option_suppresses_non_empty_global(
-    monkeypatch,
-    ftpsync_package_factory,
-):
+def test_explicit_empty_info_option_suppresses_non_empty_global(monkeypatch, ftpsync_package_factory):
     """An explicit empty per-package INFO_* value suppresses a non-empty global default."""
     # fixture already sets maintainer to "Admins <admins@example.com>"
     opts = _base_opts({"maintainer": ""})
@@ -165,3 +155,13 @@ def test_hub_uses_provided_value(ftpsync_package_factory):
     pkg = ftpsync_package_factory(opts)
     conf = _config(pkg)
     assert _kv("HUB", "true") in conf
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, "true"), (False, "false")])
+def test_hub_formats_boolean_for_archvsync(value, expected, ftpsync_package_factory):
+    """Boolean HUB values use the lowercase shell values archvsync compares."""
+    pkg = ftpsync_package_factory({"hub": value, "path": "/debian"})
+
+    conf = _config(pkg)
+
+    assert _kv("HUB", expected) in conf

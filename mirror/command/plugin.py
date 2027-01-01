@@ -9,6 +9,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.shortcuts import print_formatted_text
 
 import mirror
+import mirror.config
 import mirror.plugin
 import mirror.structure
 from mirror.plugin import ConfigCreateResult
@@ -27,6 +28,7 @@ def _bootstrap_config(config_path: Path) -> None:
         config_path(pathlib.Path): Path to the main ``config.json`` file.
     """
     config_dict = json.loads(config_path.read_text())
+    mirror.config.CONFIG_PATH = config_path
     mirror.conf = mirror.structure.Config.load_from_dict(config_dict)
     mirror.plugin.load_external_plugins(mirror.conf.plugins)
 
@@ -82,16 +84,16 @@ def create_cmd(plugin: str, config_path: str, force: bool) -> None:
     try:
         _bootstrap_config(Path(config_path))
     except FileNotFoundError as exc:
-        print_formatted_text(FormattedText([
-            ("class:error", f"[ERROR] Config file not found: {exc}")
-        ]))
+        print_formatted_text(
+            FormattedText([("class:error", f"[ERROR] Config file not found: {exc}")])
+        )
         sys.exit(1)
     except json.JSONDecodeError as exc:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to parse config file: {exc}")
         ]))
         sys.exit(1)
-    except Exception as exc:
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to load config: {exc}")
         ]))
@@ -109,12 +111,12 @@ def create_cmd(plugin: str, config_path: str, force: bool) -> None:
         print_formatted_text(FormattedText([
             ("class:error", f"[ERROR] Failed to create config for '{plugin}': {exc}")
         ]))
-        sys.exit(1)
+        raise SystemExit(1) from exc
 
     if result.created:
-        print_formatted_text(FormattedText([
-            ("class:success", f"[OK] Created config at {result.path}")
-        ]))
+        print_formatted_text(
+            FormattedText([("class:success", f"[OK] Created config at {result.path}")])
+        )
     else:
         print_formatted_text(FormattedText([
             ("class:warning", f"[SKIP] Config already exists at {result.path} (use --force to overwrite)")

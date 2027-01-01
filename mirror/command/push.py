@@ -7,7 +7,6 @@ from prompt_toolkit.shortcuts import print_formatted_text
 import mirror.socket.master
 from mirror.command.config import _resolve_master_socket
 
-
 _STDERR = create_output(stdout=sys.stderr)
 _SSH_ENV_KEYS = ("SSH_ORIGINAL_COMMAND", "SSH_CONNECTION")
 
@@ -33,6 +32,7 @@ def _capture_ssh_env() -> dict[str, str]:
             ftpsync consumes when invoked over SSH. Empty if neither is set.
     """
     import os
+
     return {k: os.environ[k] for k in _SSH_ENV_KEYS if k in os.environ}
 
 
@@ -53,7 +53,7 @@ def push(pkgid: str, config: str) -> None:
 
     try:
         result = mirror.socket.master.push_sync(pkgid, extra_args=extra_args, socket_path=socket_path)
-    except Exception as exc:
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         _emit_error(f"push_sync failed: {exc}")
         sys.exit(3)
 

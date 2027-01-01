@@ -4,17 +4,23 @@ Verifies that a package stuck in SYNC status without a corresponding worker
 job is not immediately transitioned to ERROR. Instead, a grace window of
 SETUP_GRACE_SECONDS is observed before the ERROR transition fires.
 """
+
 import time
 from unittest.mock import MagicMock, patch
 
 import mirror
 import mirror.sync
-from mirror.command.daemon import MISMATCH_GRACE_SECONDS, SETUP_GRACE_SECONDS, daemon, _mismatch_first_seen
-
+from mirror.command.daemon import (
+    MISMATCH_GRACE_SECONDS,
+    SETUP_GRACE_SECONDS,
+    _mismatch_first_seen,
+    daemon,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 def _make_syncing_pkg(pkgid: str, timestamp_ms: float) -> MagicMock:
     """Build a Package stub in SYNC status with a given timestamp.
@@ -41,22 +47,24 @@ def _make_syncing_pkg(pkgid: str, timestamp_ms: float) -> MagicMock:
 # Tests
 # ---------------------------------------------------------------------------
 
-def test_grace_period_prevents_error_transition_when_sync_is_recent(
-    daemon_master_server,
-    daemon_dependencies,
-):
+
+def test_grace_period_prevents_error_transition_when_sync_is_recent(daemon_master_server, daemon_dependencies):
     """A package in SYNC status with timestamp < SETUP_GRACE_SECONDS ago must not become ERROR.
 
     When the worker reports no active job but the sync was started fewer than
     SETUP_GRACE_SECONDS ago, the daemon loop must skip the ERROR transition.
     """
     pkgid = "grace-pkg-recent"
-    # Timestamp set to now (sync just started).
-    pkg = _make_syncing_pkg(pkgid, timestamp_ms=time.time() * 1000)
+    base_time = time.time()
+    recent_timestamp_ms = (base_time - (SETUP_GRACE_SECONDS - 10)) * 1000
+    pkg = _make_syncing_pkg(pkgid, timestamp_ms=recent_timestamp_ms)
     mirror.packages = {pkgid: pkg}
+    _mismatch_first_seen[pkgid] = base_time - MISMATCH_GRACE_SECONDS - 1
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
+         patch("time.time", return_value=base_time), \
          patch("time.sleep", side_effect=KeyboardInterrupt), \
          patch("sys.exit"):
         try:
@@ -64,13 +72,11 @@ def test_grace_period_prevents_error_transition_when_sync_is_recent(
         except KeyboardInterrupt:
             pass
 
+    _mismatch_first_seen.clear()
     pkg.set_status.assert_not_called()
 
 
-def test_grace_period_triggers_error_transition_when_sync_is_stale(
-    daemon_master_server,
-    daemon_dependencies,
-):
+def test_grace_period_triggers_error_transition_when_sync_is_stale(daemon_master_server, daemon_dependencies):
     """A package in SYNC status with timestamp > SETUP_GRACE_SECONDS ago must become ERROR.
 
     When the worker reports no active job and the sync was started more than
@@ -93,8 +99,8 @@ def test_grace_period_triggers_error_transition_when_sync_is_stale(
     base_time = time.time()
     time_values = [
         base_time,                              # first iteration: note_mismatch records now
-        base_time + MISMATCH_GRACE_SECONDS + 1, # second iteration: now - first_seen > grace
-        base_time + MISMATCH_GRACE_SECONDS + 1, # second call inside the lock block (sync_age)
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # second iteration: now - first_seen > grace
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # second call inside the lock block (sync_age)
     ]
     time_index = [0]
 
@@ -111,6 +117,7 @@ def test_grace_period_triggers_error_transition_when_sync_is_stale(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=None), \
          patch("time.sleep", side_effect=fake_sleep), \
          patch("time.time", side_effect=fake_time), \

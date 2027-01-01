@@ -16,10 +16,50 @@ const RESERVED_PACKAGE_IDS = new Set([
   "keys",
   "values",
   "to_dict",
+  "lists",
+  "mirrorname",
+  "lastupdate",
   "_keys",
   "_reserved_attrs",
   "_validate_id",
 ]);
+
+const LOG_LEVELS = ["CRITICAL", "FATAL", "ERROR", "WARN", "WARNING", "INFO", "DEBUG", "NOTSET"];
+
+const LOG_RECORD_FIELDS = new Set([
+  "args",
+  "asctime",
+  "created",
+  "exc_info",
+  "exc_text",
+  "filename",
+  "funcName",
+  "levelname",
+  "levelno",
+  "lineno",
+  "message",
+  "module",
+  "msecs",
+  "msg",
+  "name",
+  "pathname",
+  "process",
+  "processName",
+  "relativeCreated",
+  "stack_info",
+  "taskName",
+  "thread",
+  "threadName",
+]);
+
+const FLOAT_LOG_RECORD_FIELDS = new Set([
+  "created",
+  "msecs",
+  "relativeCreated",
+]);
+const INTEGER_LOG_RECORD_FIELDS = new Set(["levelno", "lineno", "process"]);
+
+const LOG_FORMAT_FIELD = /%\((\w+)\)[#0+ -]*(?:\d+)?(?:\.\d+)?([diouxXefgEFGcrsa])/g;
 
 const stringList = (description) => ({
   type: "array",
@@ -226,6 +266,7 @@ const methodConditions = BUILTIN_METHODS.map((method) => ({
   then: {
     properties: {
       settings: {
+        required: methodSchemas[method].required.length ? ["options"] : [],
         properties: {
           options: { $ref: `#/definitions/methodOptions/${method}` },
         },
@@ -310,8 +351,8 @@ const settingsSchema = {
       additionalProperties: true,
       "x-group": "Logging",
       properties: {
-        level: { type: "string" },
-        packagelevel: { type: "string", default: "ERROR" },
+        level: { type: "string", enum: LOG_LEVELS },
+        packagelevel: { type: "string", enum: LOG_LEVELS, default: "ERROR" },
         format: { type: "string" },
         packageformat: { type: "string" },
         fileformat: fileFormatSchema,
@@ -369,7 +410,7 @@ export const configSchema = {
   $id: "https://mirror-py.example/schema/config.json",
   title: "mirror.py configuration",
   type: "object",
-  required: ["settings"],
+  required: ["settings", "packages"],
   additionalProperties: true,
   properties: {
     mirrorname: { type: "string", "x-label": "Mirror name", "x-group": "Identity" },
@@ -556,6 +597,124 @@ function validDuration(value) {
   return true;
 }
 
+function validLoggerFormat(value) {
+  if (value === "") return true;
+
+  // Python validates the raw template before expanding escaped percent signs.
+  if (value.search(LOG_FORMAT_FIELD) === -1) return false;
+  const format = value.replaceAll("%%", "");
+  let cursor = 0;
+  for (const match of format.matchAll(LOG_FORMAT_FIELD)) {
+    if (format.slice(cursor, match.index).includes("%")) return false;
+    const [, field, type] = match;
+    const conversion = type.toLowerCase();
+    if (!LOG_RECORD_FIELDS.has(field)) return false;
+    if (!"sra".includes(conversion)) {
+      const numeric = FLOAT_LOG_RECORD_FIELDS.has(field) && "diuefg".includes(conversion);
+      const integer = INTEGER_LOG_RECORD_FIELDS.has(field);
+      const thread = field === "thread" && conversion !== "c";
+      if (!numeric && !integer && !thread) return false;
+    }
+    cursor = match.index + match[0].length;
+  }
+  return !format.slice(cursor).includes("%");
+}
+
+// Match the sample strings used by the Python logger's configuration checks.
+const LOG_PATH_VALUES = {
+  year: "2000", month: "01", day: "02", hour: "03", minute: "04", second: "05",
+  microsecond: "006000", packageid: "",
+};
+const LOG_PACKAGE_PATH_VALUES = { ...LOG_PATH_VALUES, packageid: "package" };
+const LOG_PACKAGE_VALUES = { package: "package", packageid: "package" };
+
+function validLogTemplate(template, values, requireNonempty = false) {
+  let nonempty = false;
+  // Distinguish escaped braces, replacement fields, literal text and unmatched braces.
+  for (const [token, field] of template.matchAll(/\{\{|\}\}|\{([^{}]*)\}|[^{}]+|[{}]/g)) {
+    if (token === "{" || token === "}") return false;
+    if (field === undefined) {
+      nonempty = true;
+      continue;
+    }
+    const match = /^(\w+)((?:\[\d+\])*)(?:!([ars]))?(?::(.*))?$/.exec(field);
+    if (!match || !Object.hasOwn(values, match[1])) return false;
+    const [, name, indices, conversion, spec = ""] = match;
+    let value = values[name];
+    for (const [, index] of indices.matchAll(/\[(\d+)\]/g)) {
+      value = value[Number(index)];
+      if (value === undefined) return false;
+    }
+
+    // Check string width and precision without allocating the requested padding.
+    const format = /^(?:.[<^>]|[<^>])?(\d+)?(?:\.(\d+))?s?$/u.exec(spec);
+    if (!format) return false;
+    const [, width, precision] = format;
+    const quoted = conversion === "r" || conversion === "a";
+    nonempty ||= Number(width) > 0 || (Number(precision) !== 0 && (quoted || value.length > 0));
+  }
+  return nonempty || !requireNonempty;
+}
+
+function normalizeLinuxPath(path) {
+  const absolute = path.startsWith("/");
+  const parts = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (parts.length && parts.at(-1) !== "..") parts.pop();
+      else if (!absolute) parts.push(part);
+    } else {
+      parts.push(part);
+    }
+  }
+  return absolute ? `/${parts.join("/")}` : parts.join("/") || ".";
+}
+
+function validateLoggerSettings(settings, issues) {
+  const logger = settings?.logger;
+  if (!isObject(logger)) return;
+
+  for (const key of ["format", "packageformat"]) {
+    const value = logger[key];
+    if (typeof value !== "string") continue;
+    if (!validLoggerFormat(value)
+        || (key === "packageformat" && !validLogTemplate(value, LOG_PACKAGE_VALUES))) {
+      issues.push({
+        path: ["settings", "logger", key],
+        message: "Use a valid Python logging format and supported placeholders.",
+        severity: "error",
+      });
+    } else if (value.includes("%(taskName)")) {
+      issues.push({
+        path: ["settings", "logger", key],
+        message: "The taskName field requires Python 3.12 or later.",
+        severity: "warning",
+      });
+    }
+  }
+
+  for (const key of ["fileformat", "packagefileformat"]) {
+    const file = logger[key];
+    if (!isObject(file)) continue;
+    const values = key === "fileformat" ? LOG_PATH_VALUES : LOG_PACKAGE_PATH_VALUES;
+    for (const field of ["base", "folder", "filename"]) {
+      const value = file[field];
+      if (typeof value !== "string") continue;
+      const valid = field === "base"
+        ? value !== ""
+        : validLogTemplate(value, values, field === "filename");
+      if (!valid) {
+        issues.push({
+          path: ["settings", "logger", key, field],
+          message: "Use a valid log path with supported time or packageid placeholders.",
+          severity: "error",
+        });
+      }
+    }
+  }
+}
+
 function asList(value) {
   if (typeof value === "string") return value.split(",");
   return Array.isArray(value) ? value : [];
@@ -671,6 +830,20 @@ export function validateConfig(value) {
   if (isObject(value.settings) && Object.hasOwn(value.settings, "max_runtime") && !validDuration(value.settings.max_runtime)) {
     issues.push({ path: ["settings", "max_runtime"], message: "Use an ISO 8601 duration, PUSH, or an empty string.", severity: "error" });
   }
+  if (isObject(value.settings)) {
+    validateLoggerSettings(value.settings, issues);
+    if (
+      typeof value.settings.statfile === "string"
+      && typeof value.settings.statusfile === "string"
+      && normalizeLinuxPath(value.settings.statfile) === normalizeLinuxPath(value.settings.statusfile)
+    ) {
+      issues.push({
+        path: ["settings", "statusfile"],
+        message: "statfile and statusfile must use distinct paths.",
+        severity: "error",
+      });
+    }
+  }
 
   if (!isObject(value.packages)) return issues;
   for (const [key, packageValue] of Object.entries(value.packages)) {
@@ -679,8 +852,11 @@ export function validateConfig(value) {
     if (packageValue.id !== undefined && packageValue.id !== key) {
       issues.push({ path: [...packagePath, "id"], message: `Package ID must match its map key (${key}).`, severity: "error" });
     }
+    if (!key.trim()) {
+      issues.push({ path: packagePath, message: "Package ID cannot be empty.", severity: "error" });
+    }
     if (key.startsWith("_") || RESERVED_PACKAGE_IDS.has(key)) {
-      issues.push({ path: packagePath, message: "Package ID collides with a reserved Packages attribute.", severity: "error" });
+      issues.push({ path: packagePath, message: "Package ID collides with a reserved name.", severity: "error" });
     }
     if (Object.hasOwn(packageValue, "syncrate") && !validDuration(packageValue.syncrate)) {
       issues.push({ path: [...packagePath, "syncrate"], message: "Use an ISO 8601 day/hour/minute/second duration, PUSH, or an empty string.", severity: "error" });
@@ -701,6 +877,17 @@ export function validateConfig(value) {
     }
     if (method === "ftpsync" && typeof packageValue.settings?.src === "string" && !packageValue.settings.src.startsWith("rsync://") && !options?.path) {
       issues.push({ path: [...packagePath, "settings", "options", "path"], message: "path is required when ftpsync src is a bare hostname.", severity: "error" });
+    }
+    if (["rsync", "ubuntu", "jigdo"].includes(method)) {
+      for (const field of ["src", "dst"]) {
+        const path = packageValue.settings?.[field];
+        if (typeof path === "string" && !path.trim()) {
+          issues.push({ path: [...packagePath, "settings", field], message: "A non-empty path is required.", severity: "error" });
+        }
+      }
+    }
+    if (method === "local" && packageValue.settings?.dst === "") {
+      issues.push({ path: [...packagePath, "settings", "dst"], message: "Destination is required.", severity: "error" });
     }
     if (method === "apt-mirror2") validateAptMirror(packageValue, packagePath, issues);
   }

@@ -19,7 +19,6 @@ from .helpers import (
     wait_for_slow_rsync_gate,
 )
 
-
 # ---------------------------------------------------------------------------
 # Module constants
 # ---------------------------------------------------------------------------
@@ -37,48 +36,27 @@ RACE_LINE_SUBSTRINGS = (
 # ---------------------------------------------------------------------------
 
 
-def _master_log_tail_offset(mirror_stack) -> int:
-    """Return current byte count of master log files so a slice can be read later.
-
-    Args:
-        mirror_stack: MirrorStack instance.
-
-    Returns:
-        offset(int): Total byte count of all master log files at call time.
-    """
+def _read_master_log(mirror_stack) -> str:
+    """Read a complete log snapshot, failing on missing files or pipeline errors."""
     result = mirror_stack.docker_exec(
-        "sh", "-c",
+        "bash", "-o", "pipefail", "-c",
         "find /var/log/mirror -maxdepth 3 -name '*.log' ! -path '*/packages/*' "
-        "| sort | xargs -r wc -c | tail -1 | awk '{print $1}'",
+        "| sort | xargs -r cat",
         check=False,
     )
-    try:
-        return int(result.stdout.strip() or "0")
-    except ValueError:
-        return 0
-
-
-def _read_master_log_slice(mirror_stack, offset: int) -> str:
-    """Return master log content beyond the given byte offset.
-
-    Reads the full master log and slices in Python. Master log volume is
-    small enough for this approach.
-
-    Args:
-        mirror_stack: MirrorStack instance.
-        offset(int): Byte offset to start reading from.
-
-    Returns:
-        slice_text(str): Log content after the given offset.
-    """
-    result = mirror_stack.docker_exec(
-        "sh", "-c",
-        "find /var/log/mirror -maxdepth 3 -name '*.log' ! -path '*/packages/*' "
-        "| sort | xargs cat 2>/dev/null || true",
-        check=False,
+    assert result.returncode == 0, (
+        "Failed to read master logs: "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    text = result.stdout if result.returncode == 0 else ""
-    return text[offset:]
+    assert result.stdout.strip(), "No master log files contained output"
+    return result.stdout
+
+
+def _read_master_log_slice(mirror_stack, before: str) -> str:
+    """Require a continuous observation window even with non-ASCII log entries."""
+    after = _read_master_log(mirror_stack)
+    assert after.startswith(before), "Master log was truncated or replaced"
+    return after[len(before) :]
 
 
 def _assert_no_race_lines(slice_text: str) -> None:
@@ -109,7 +87,7 @@ def test_clean_completion_emits_no_race_lines(mirror_stack):
     """A normal single-package sync completion does not emit race-trigger log lines.
 
     Steps:
-    1. Capture master log byte offset and errorcount before sync.
+    1. Capture master log snapshot and errorcount before sync.
     2. Trigger sync for rsync-test.
     3. Wait for ACTIVE status.
     4. Sleep POST_COMPLETION_OBSERVATION_SECONDS so the daemon iterates past
@@ -119,7 +97,7 @@ def test_clean_completion_emits_no_race_lines(mirror_stack):
     """
     pkgid = "rsync-test"
 
-    offset = _master_log_tail_offset(mirror_stack)
+    log_before = _read_master_log(mirror_stack)
     errorcount_before = mirror_stack.package_errorcount(pkgid)
     lastsync_before = mirror_stack.package_lastsync(pkgid)
 
@@ -128,7 +106,7 @@ def test_clean_completion_emits_no_race_lines(mirror_stack):
 
     time.sleep(POST_COMPLETION_OBSERVATION_SECONDS)
 
-    log_slice = _read_master_log_slice(mirror_stack, offset)
+    log_slice = _read_master_log_slice(mirror_stack, log_before)
     _assert_no_race_lines(log_slice)
 
     assert mirror_stack.package_errorcount(pkgid) == errorcount_before, (
@@ -187,11 +165,11 @@ def test_multi_package_concurrent_completion(mirror_stack):
         mirror_stack.wait_for_master_ready(timeout=30)
 
         # Wait for the initial auto-sync (lastsync=0 -> immediate) of all 6 to
-        # complete before capturing the log offset and triggering the test wave.
+        # complete before capturing the log snapshot and triggering the test wave.
         for pkgid in race_pkgids:
             mirror_stack.wait_for_status(pkgid, "ACTIVE", timeout=120)
 
-        offset = _master_log_tail_offset(mirror_stack)
+        log_before = _read_master_log(mirror_stack)
         errorcount_before = {
             pkgid: mirror_stack.package_errorcount(pkgid)
             for pkgid in race_pkgids
@@ -217,7 +195,7 @@ def test_multi_package_concurrent_completion(mirror_stack):
 
         time.sleep(POST_COMPLETION_OBSERVATION_SECONDS)
 
-        log_slice = _read_master_log_slice(mirror_stack, offset)
+        log_slice = _read_master_log_slice(mirror_stack, log_before)
         _assert_no_race_lines(log_slice)
 
         for pkgid in race_pkgids:
@@ -260,7 +238,7 @@ def test_get_progress_hammer_during_sync(mirror_stack):
     with temporary_rsync_package(
         mirror_stack, "rsync-progress-hammer", slow=True
     ) as pkgid:
-        offset = _master_log_tail_offset(mirror_stack)
+        log_before = _read_master_log(mirror_stack)
         errorcount_before = mirror_stack.package_errorcount(pkgid)
         lastsync_before = mirror_stack.package_lastsync(pkgid)
 
@@ -323,7 +301,7 @@ def test_get_progress_hammer_during_sync(mirror_stack):
             assert successful_rpc_count >= 16
 
         time.sleep(POST_COMPLETION_OBSERVATION_SECONDS)
-        log_slice = _read_master_log_slice(mirror_stack, offset)
+        log_slice = _read_master_log_slice(mirror_stack, log_before)
         _assert_no_race_lines(log_slice)
 
         assert mirror_stack.package_errorcount(pkgid) == errorcount_before, (

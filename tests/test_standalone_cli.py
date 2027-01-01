@@ -4,11 +4,27 @@ import json
 import os
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
 from click.testing import CliRunner
 
+import mirror.sync
 from mirror.__main__ import main
-from mirror.command.standalone import _parse_options, _resolve_state_dir, _build_minimal_config
+from mirror.command.standalone import (
+    _build_minimal_config,
+    _parse_options,
+    _resolve_state_dir,
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_standalone_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore process globals changed by CliRunner after each invocation."""
+    monkeypatch.setattr(mirror.sync, "_standalone_mode", False)
+    monkeypatch.setattr(mirror.sync, "_standalone_result", {})
+    monkeypatch.setattr(mirror, "STATE_PATH", mirror.STATE_PATH)
+    monkeypatch.setattr(mirror, "conf", None, raising=False)
+    monkeypatch.setattr(mirror, "packages", None, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +92,7 @@ class TestParseOptions:
     def test_missing_equals_raises(self):
         """An entry with no '=' must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="key=value"):
             _parse_options(("badentry",), None)
 
@@ -94,12 +111,14 @@ class TestParseOptions:
     def test_options_json_not_object_raises(self):
         """options_json that is not a JSON object must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="JSON object"):
             _parse_options((), json.dumps([1, 2, 3]))
 
     def test_options_json_invalid_json_raises(self):
         """Malformed options_json must raise click.UsageError."""
         import click
+
         with pytest.raises(click.UsageError, match="not valid JSON"):
             _parse_options((), "{bad json}")
 
@@ -136,6 +155,7 @@ class TestResolveStateDir:
     def test_explicit_unwritable_raises(self, tmp_path):
         """A non-writable explicit dir raises click.UsageError."""
         import click
+
         locked = tmp_path / "locked"
         locked.mkdir()
         locked.chmod(0o555)
@@ -148,20 +168,24 @@ class TestResolveStateDir:
     def test_falls_back_to_tempdir_when_default_unwritable(self, tmp_path, monkeypatch):
         """Falls back to mkdtemp when the default mirror.STATE_PATH is unwritable."""
         import mirror
+
         locked = tmp_path / "locked_state"
         locked.mkdir()
         locked.chmod(0o555)
         monkeypatch.setattr(mirror, "STATE_PATH", locked)
         try:
-            result = _resolve_state_dir(None)
-            assert result.exists()
-            assert "mirror_standalone_" in result.name
+            with click.Context(main):
+                result = _resolve_state_dir(None)
+                assert result.exists()
+                assert "mirror_standalone_" in result.name
+            assert not result.exists()
         finally:
             locked.chmod(0o755)
 
     def test_uses_default_when_writable(self, tmp_path, monkeypatch):
         """Uses mirror.STATE_PATH when it exists and is writable."""
         import mirror
+
         writable = tmp_path / "writable_state"
         writable.mkdir()
         monkeypatch.setattr(mirror, "STATE_PATH", writable)
@@ -174,44 +198,20 @@ class TestResolveStateDir:
 # ---------------------------------------------------------------------------
 
 
-class TestBuildMinimalConfig:
-    def test_returns_config_instance(self):
-        """_build_minimal_config returns a Config instance."""
-        import mirror.structure
+def test_minimal_config_uses_current_user_and_temporary_log_directory():
+    import mirror.structure
+
+    with click.Context(main):
         conf = _build_minimal_config()
         assert isinstance(conf, mirror.structure.Config)
-
-    def test_uid_equals_current(self):
-        """Config uid matches os.getuid()."""
-        conf = _build_minimal_config()
-        assert conf.uid == os.getuid()
-
-    def test_gid_equals_current(self):
-        """Config gid matches os.getgid()."""
-        conf = _build_minimal_config()
-        assert conf.gid == os.getgid()
-
-    def test_logfolder_is_writable_dir(self):
-        """logfolder exists and is a writable directory."""
-        conf = _build_minimal_config()
-        assert conf.logfolder.exists()
-        assert os.access(conf.logfolder, os.W_OK)
-
-    def test_statusfile_path(self):
-        """statusfile is under the same directory as logfolder."""
-        conf = _build_minimal_config()
-        assert conf.statusfile.parent == conf.logfolder
-
-    def test_name_is_standalone(self):
-        """Config name is 'standalone'."""
-        conf = _build_minimal_config()
         assert conf.name == "standalone"
-
-    def test_ftpsync_instance(self):
-        """Config.ftpsync is a Config.FTPSync instance."""
-        import mirror.structure
-        conf = _build_minimal_config()
+        assert conf.uid == os.getuid()
+        assert conf.gid == os.getgid()
+        assert conf.logfolder.is_dir()
+        assert os.access(conf.logfolder, os.W_OK)
+        assert conf.statusfile.parent == conf.logfolder
         assert isinstance(conf.ftpsync, mirror.structure.Config.FTPSync)
+    assert not conf.logfolder.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +248,41 @@ class TestStandaloneCliHelp:
         result = runner.invoke(main, ["standalone", "nonexistent_type"])
         assert result.exit_code == 2
 
+    @pytest.mark.parametrize("synctype", ["rsync", "ubuntu", "jigdo"])
+    @pytest.mark.parametrize(
+        ("arguments", "missing_option"),
+        [
+            (("--dst", "/tmp/mirror-dst"), "--src"),
+            (("--src", "rsync://example.invalid/archive"), "--dst"),
+        ],
+    )
+    def test_destructive_sync_requires_source_and_destination(self, synctype, arguments, missing_option):
+        """Destructive standalone syncs must reject missing paths before dispatch."""
+        runner = CliRunner()
+        result = runner.invoke(main, ["standalone", synctype, *arguments])
+
+        assert result.exit_code == 2
+        assert missing_option in result.output
+
+    @pytest.mark.parametrize("synctype", ["rsync", "ubuntu", "jigdo"])
+    @pytest.mark.parametrize("option", ["--src", "--dst"])
+    def test_destructive_sync_rejects_blank_paths(self, synctype, option):
+        """Whitespace-only paths must not be normalized into filesystem roots."""
+        arguments = [
+            "standalone",
+            synctype,
+            "--src",
+            "rsync://example.invalid/archive",
+            "--dst",
+            "/tmp/mirror-dst",
+        ]
+        arguments[arguments.index(option) + 1] = "   "
+
+        result = CliRunner().invoke(main, arguments)
+
+        assert result.exit_code == 2
+        assert option in result.output
+
     def test_known_synctype_dispatches(self, monkeypatch, tmp_path):
         """A known synctype dispatches to the plugin's execute() callable."""
         import mirror
@@ -256,7 +291,6 @@ class TestStandaloneCliHelp:
         calls = []
 
         def fake_execute(package, log, trigger):
-            import mirror.sync
             mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
             calls.append((package.pkgid, trigger))
 
@@ -278,6 +312,78 @@ class TestStandaloneCliHelp:
         ])
         assert result.exit_code == 0, result.output
         assert calls, "execute was never called"
+
+    @pytest.mark.parametrize("raise_during_execute", [False, True])
+    def test_owned_temporary_directories_are_cleaned(self, monkeypatch, tmp_path, raise_during_execute):
+        """Standalone-owned config and state directories must not outlive the run."""
+        import mirror
+        import mirror.sync
+
+        monkeypatch.setattr(mirror, "STATE_PATH", tmp_path / "missing-default")
+        observed = {}
+
+        def execute(package, logger, trigger):
+            observed["config"] = mirror.conf.logfolder
+            observed["state"] = mirror.STATE_PATH
+            assert observed["config"].is_dir()
+            assert observed["state"].is_dir()
+            if raise_during_execute:
+                raise RuntimeError("failed")
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+
+        monkeypatch.setattr(
+            "mirror.plugin.get_record",
+            lambda name: MagicMock(execute=execute, on_sync_done=None),
+        )
+
+        result = CliRunner().invoke(main, ["standalone", "local"])
+
+        assert result.exit_code == (1 if raise_during_execute else 0)
+        assert not observed["config"].exists()
+        assert not observed["state"].exists()
+
+    def test_owned_config_directory_is_cleaned_when_state_setup_fails(self, monkeypatch, tmp_path):
+        """An initialization failure after config creation must still clean its tempdir."""
+        import importlib
+
+        import mirror
+
+        standalone_module = importlib.import_module("mirror.command.standalone")
+        monkeypatch.setattr(
+            standalone_module,
+            "_resolve_state_dir",
+            MagicMock(side_effect=RuntimeError("state unavailable")),
+        )
+
+        result = CliRunner().invoke(main, ["standalone", "local"])
+
+        assert result.exit_code == 1
+        assert not mirror.conf.logfolder.exists()
+
+    def test_explicit_state_directory_is_preserved(self, monkeypatch, tmp_path):
+        """Cleanup must leave caller-owned --state-dir contents intact."""
+        import mirror.sync
+
+        state_dir = tmp_path / "explicit-state"
+        state_dir.mkdir()
+        marker = state_dir / "keep"
+        marker.write_text("keep")
+
+        def execute(package, logger, trigger):
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+
+        monkeypatch.setattr(
+            "mirror.plugin.get_record",
+            lambda name: MagicMock(execute=execute, on_sync_done=None),
+        )
+
+        result = CliRunner().invoke(
+            main,
+            ["standalone", "local", "--state-dir", str(state_dir)],
+        )
+
+        assert result.exit_code == 0
+        assert marker.read_text() == "keep"
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +425,7 @@ class TestStandaloneIntegration:
     def test_rsync_local_path_copies_files_exits_0(self, tmp_path):
         """rsync synctype with a local-path source copies files and exits 0."""
         import shutil
+
         if shutil.which("rsync") is None:
             pytest.skip("rsync binary not available")
 
@@ -350,7 +457,6 @@ class TestStandaloneIntegration:
 
         import mirror
         import mirror.config
-        import mirror.sync
 
         standalone_module = importlib.import_module("mirror.command.standalone")
 
@@ -368,9 +474,9 @@ class TestStandaloneIntegration:
 
         def build_minimal_config_in_tmp_path():
             with patch.object(
-                standalone_module.tempfile,
-                "mkdtemp",
-                return_value=str(config_dir),
+                standalone_module,
+                "_create_temporary_directory",
+                return_value=config_dir,
             ):
                 return real_build_minimal_config()
 
@@ -385,16 +491,6 @@ class TestStandaloneIntegration:
         monkeypatch.setattr(
             mirror.config, "STAT_DATA_PATH", global_stat_path, raising=False
         )
-        monkeypatch.setattr(mirror, "conf", object(), raising=False)
-        monkeypatch.setattr(mirror, "packages", object(), raising=False)
-        monkeypatch.setattr(mirror, "STATE_PATH", state)
-        monkeypatch.setattr(mirror.sync, "_standalone_mode", False)
-        monkeypatch.setattr(
-            mirror.sync,
-            "_standalone_result",
-            dict(mirror.sync._standalone_result),
-        )
-
         runner = CliRunner()
         result = runner.invoke(main, [
             "standalone", "local",

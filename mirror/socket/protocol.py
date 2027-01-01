@@ -5,15 +5,15 @@ Defines protocol constants, handshake data structure,
 length-prefixed message transport, and the expose decorator.
 """
 
-import logging
 import json
+import logging
 import math
 import select
 import socket
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class HandshakeInfo:
         is_server(bool): Whether sender is a server
         role(str): Role identifier (master, worker, cli, etc.)
     """
+
     app_name: str
     app_version: str
     protocol_version: int
@@ -67,7 +68,7 @@ class HandshakeInfo:
         return HandshakeInfo(**data)
 
 
-def _get_socket_timeout(sock: socket.socket) -> Optional[float]:
+def _get_socket_timeout(sock: socket.socket) -> float | None:
     """Return a finite configured socket timeout without changing it."""
     timeout = sock.gettimeout()
     if timeout is None:
@@ -75,7 +76,7 @@ def _get_socket_timeout(sock: socket.socket) -> Optional[float]:
     return max(timeout, 0.0)
 
 
-def _build_deadline(sock: socket.socket, timeout: Optional[float]) -> Optional[float]:
+def _build_deadline(sock: socket.socket, timeout: float | None) -> float | None:
     """Build an absolute deadline honoring the socket's configured timeout."""
     configured_timeout = _get_socket_timeout(sock)
     effective_timeout = timeout
@@ -86,7 +87,7 @@ def _build_deadline(sock: socket.socket, timeout: Optional[float]) -> Optional[f
     return time.monotonic() + max(effective_timeout, 0.0)
 
 
-def _wait_for_socket(sock: socket.socket, readable: bool, deadline: Optional[float]) -> None:
+def _wait_for_socket(sock: socket.socket, readable: bool, deadline: float | None) -> None:
     """Wait until a socket is ready or its absolute deadline expires."""
     desired_event = select.POLLIN if readable else select.POLLOUT
     poller = select.poll()
@@ -98,7 +99,7 @@ def _wait_for_socket(sock: socket.socket, readable: bool, deadline: Optional[flo
     while True:
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
         try:
             events = poller.poll(None if remaining is None else max(1, math.ceil(remaining * 1000)))
         except InterruptedError:
@@ -106,7 +107,7 @@ def _wait_for_socket(sock: socket.socket, readable: bool, deadline: Optional[flo
         except (OSError, ValueError) as exc:
             raise ConnectionError("Socket closed during message transfer") from exc
         if not events:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
         event = events[0][1]
         if event & select.POLLNVAL:
             raise ConnectionError("Socket closed during message transfer")
@@ -115,7 +116,7 @@ def _wait_for_socket(sock: socket.socket, readable: bool, deadline: Optional[flo
         raise ConnectionError("Socket closed during message transfer")
 
 
-def _recv_exact(sock: socket.socket, size: int, deadline: Optional[float], section: str) -> tuple[bytes, Optional[float]]:
+def _recv_exact(sock: socket.socket, size: int, deadline: float | None, section: str) -> tuple[bytes, float | None]:
     """Receive exactly one frame section in bounded chunks."""
     data = bytearray()
     while len(data) < size:
@@ -158,7 +159,7 @@ def send_message(sock: socket.socket, data: dict, timeout: float = MESSAGE_TIMEO
         sent += written
 
 
-def recv_message(sock: socket.socket, timeout: Optional[float] = None) -> dict:
+def recv_message(sock: socket.socket, timeout: float | None = None) -> dict:
     """Receive a length-prefixed JSON message from a socket
 
     Args:
@@ -185,7 +186,7 @@ def recv_message(sock: socket.socket, timeout: Optional[float] = None) -> dict:
     return decoded
 
 
-def expose(cmd_name: Optional[str] = None) -> Callable:
+def expose(cmd_name: str | None = None) -> Callable:
     """Mark a method as an exposed socket command handler
 
     Args:
@@ -194,22 +195,24 @@ def expose(cmd_name: Optional[str] = None) -> Callable:
     Returns:
         decorator(Callable): Decorator that tags the method
     """
+
     def decorator(func: Callable) -> Callable:
         func._is_rpc_handler = True
         func._rpc_command = cmd_name
         return func
+
     return decorator
 
 
 __all__ = [
-    "PROTOCOL_VERSION",
     "APP_NAME",
     "HANDSHAKE_TIMEOUT",
-    "MESSAGE_TIMEOUT",
     "MAX_MESSAGE_SIZE",
-    "ProtocolError",
+    "MESSAGE_TIMEOUT",
+    "PROTOCOL_VERSION",
     "HandshakeInfo",
-    "send_message",
-    "recv_message",
+    "ProtocolError",
     "expose",
+    "recv_message",
+    "send_message",
 ]

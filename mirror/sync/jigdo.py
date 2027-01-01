@@ -16,14 +16,15 @@ Two entry points:
   - execute: daemon entry called by the master scheduler when synctype is "jigdo".
 """
 
+import mirror
+import mirror.socket.worker
+import mirror.structure
+import mirror.sync
+import mirror.toolbox
+
 import gzip
 import hashlib
 import logging
-import mirror
-import mirror.structure
-import mirror.socket.worker
-import mirror.sync
-import mirror.toolbox
 import os
 import re
 import shlex
@@ -34,12 +35,11 @@ import subprocess
 import sys
 import tempfile
 import time
-
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Sequence
-
+from typing import TextIO
 
 JIGDO_RSYNC_BASE_ARGS: tuple[str, ...] = (
     "--recursive",
@@ -180,9 +180,7 @@ def _grep_matches(pattern: str, values: Sequence[str]) -> set[str]:
     return set(result.stdout.splitlines())
 
 
-def _select_images(
-    names: Sequence[str], include: str, exclude: str
-) -> tuple[str, ...]:
+def _select_images(names: Sequence[str], include: str, exclude: str) -> tuple[str, ...]:
     included = _grep_matches(include, names)
     excluded = _grep_matches(exclude, names)
     return tuple(name for name in names if name in included and name not in excluded)
@@ -197,7 +195,7 @@ def _safe_relative_path(value: str, *, label: str) -> Path:
     return path
 
 
-def _open_jigdo_text(path: Path):
+def _open_jigdo_text(path: Path) -> TextIO:
     with path.open("rb") as stream:
         is_gzip = stream.read(2) == b"\x1f\x8b"
     if is_gzip:
@@ -230,15 +228,7 @@ def _jigdo_metadata(path: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return tuple(names), tuple(templates)
 
 
-def _discover_jigdo_set(
-    dst: Path,
-    version: str,
-    arch: str,
-    set_name: str,
-    *,
-    include: str,
-    exclude: str,
-) -> Optional[_JigdoSet]:
+def _discover_jigdo_set(dst: Path, version: str, arch: str, set_name: str, *, include: str, exclude: str) -> _JigdoSet | None:
     jigdo_dir = _safe_join(dst, version, arch, f"jigdo-{set_name}")
     image_dir = _safe_join(dst, version, arch, f"iso-{set_name}")
     if not jigdo_dir.is_dir():
@@ -307,8 +297,7 @@ def _read_checksums(image_dir: Path) -> tuple[str, dict[str, str]]:
                 continue
             digest, raw_name = fields
             name = raw_name.lstrip(" *")
-            if name.startswith("./"):
-                name = name[2:]
+            name = name.removeprefix("./")
             _safe_relative_path(name, label="checksum filename")
             checksums[name] = digest.lower()
         return algorithm, checksums
@@ -339,12 +328,7 @@ def verify_jigdo_images(jigdo_sets: Sequence[_JigdoSet]) -> None:
                 raise RuntimeError(f"checksum mismatch for {safe_image}")
 
 
-def write_trace_file(
-    dst: Path,
-    trace_path: str = JIGDO_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    now: Optional[datetime] = None,
-) -> Path:
+def write_trace_file(dst: Path, trace_path: str = JIGDO_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, now: datetime | None = None) -> Path:
     """Atomically write a trace file without following source-provided links."""
     parts = _validate_trace_path(trace_path)
     hostname = trace_hostname or socket.getfqdn()
@@ -380,7 +364,7 @@ def write_trace_file(
         try:
             data = content.encode()
             while data:
-                data = data[os.write(file_fd, data):]
+                data = data[os.write(file_fd, data) :]
             os.fsync(file_fd)
         finally:
             os.close(file_fd)
@@ -400,27 +384,14 @@ def write_trace_file(
     return dst / trace_path / hostname
 
 
-def _trace_rsync_exclude(
-    trace_path: str, trace_hostname: Optional[str], hostname: str
-) -> str:
+def _trace_rsync_exclude(trace_path: str, trace_hostname: str | None, hostname: str) -> str:
     parts = _validate_trace_path(trace_path)
     filename = trace_hostname or hostname
     _validate_name(filename)
     return f"--exclude=/{'/'.join((*parts, filename))}"
 
 
-def build_template_rsync_command(
-    src: str,
-    dst: Path,
-    *,
-    hostname: str,
-    timeout: int = JIGDO_DEFAULT_TIMEOUT,
-    trace_path: str = JIGDO_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    extra_rsync_args: Sequence[str] = (),
-    rsync_bin: str = "rsync",
-    excludes: Sequence[str] = JIGDO_TEMPLATE_EXCLUDES,
-) -> list[str]:
+def build_template_rsync_command(src: str, dst: Path, *, hostname: str, timeout: int = JIGDO_DEFAULT_TIMEOUT, trace_path: str = JIGDO_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, extra_rsync_args: Sequence[str] = (), rsync_bin: str = "rsync", excludes: Sequence[str] = JIGDO_TEMPLATE_EXCLUDES) -> list[str]:
     """Build the rsync argv list for Phase 1 (template sync, excluding *.iso).
 
     Args:
@@ -435,6 +406,7 @@ def build_template_rsync_command(
     Returns:
         argv(list[str]): rsync argument list suitable for subprocess.
     """
+    src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -454,19 +426,7 @@ def build_template_rsync_command(
     return cmd
 
 
-def build_final_rsync_command(
-    src: str,
-    dst: Path,
-    *,
-    hostname: str,
-    timeout: int = JIGDO_DEFAULT_TIMEOUT,
-    trace_path: str = JIGDO_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    includes: Sequence[str] = JIGDO_FINAL_INCLUDES,
-    protected_paths: Sequence[str] = (),
-    extra_rsync_args: Sequence[str] = (),
-    rsync_bin: str = "rsync",
-) -> list[str]:
+def build_final_rsync_command(src: str, dst: Path, *, hostname: str, timeout: int = JIGDO_DEFAULT_TIMEOUT, trace_path: str = JIGDO_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, includes: Sequence[str] = JIGDO_FINAL_INCLUDES, protected_paths: Sequence[str] = (), extra_rsync_args: Sequence[str] = (), rsync_bin: str = "rsync") -> list[str]:
     """Build the rsync argv list for Phase 3 (size-only sync of final ISOs).
 
     Order is load-bearing for rsync first-match-wins semantics:
@@ -485,6 +445,7 @@ def build_final_rsync_command(
     Returns:
         argv(list[str]): rsync argument list suitable for subprocess.
     """
+    src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -509,16 +470,7 @@ def build_final_rsync_command(
     return cmd
 
 
-def build_jigdo_set_conf(
-    jigdo_dir: str,
-    image_dir: str,
-    tmp_dir: str,
-    *,
-    jigdo_file: str,
-    debian_mirror: str,
-    include: str = JIGDO_INCLUDE_DEFAULT,
-    exclude: str = JIGDO_EXCLUDE_DEFAULT,
-) -> str:
+def build_jigdo_set_conf(jigdo_dir: str, image_dir: str, tmp_dir: str, *, jigdo_file: str, debian_mirror: str, include: str = JIGDO_INCLUDE_DEFAULT, exclude: str = JIGDO_EXCLUDE_DEFAULT) -> str:
     """Build the jigdo-mirror configuration file content for one arch/set pair.
 
     Values are shell-quoted because jigdo-mirror sources this file.
@@ -624,20 +576,7 @@ def iter_jigdo_sets(dst: Path) -> tuple[str, list[tuple[str, str]]]:
     return version, sets
 
 
-def generate_jigdo_images(
-    dst: Path,
-    version: str,
-    sets: list[tuple[str, str]],
-    *,
-    jigdo_file: str,
-    debian_mirror: str,
-    include: str = JIGDO_INCLUDE_DEFAULT,
-    exclude: str = JIGDO_EXCLUDE_DEFAULT,
-    jigdo_mirror_bin: str = "jigdo-mirror",
-    tmp_root: Optional[Path] = None,
-    runner=subprocess.run,
-    conf_writer=None,
-) -> tuple[_JigdoSet, ...]:
+def generate_jigdo_images(dst: Path, version: str, sets: list[tuple[str, str]], *, jigdo_file: str, debian_mirror: str, include: str = JIGDO_INCLUDE_DEFAULT, exclude: str = JIGDO_EXCLUDE_DEFAULT, jigdo_mirror_bin: str = "jigdo-mirror", tmp_root: Path | None = None, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run, conf_writer: Callable[[Path, str], object] | None = None) -> tuple[_JigdoSet, ...]:
     """Regenerate ISO images from downloaded jigdo/template files.
 
     For each (arch, set_token) pair, builds a jigdo-mirror config file and
@@ -682,9 +621,6 @@ def generate_jigdo_images(
     if not selected_sets:
         raise RuntimeError("no jigdo images matched the include/exclude expressions")
 
-    if conf_writer is None:
-        conf_writer = lambda p, text: Path(p).write_text(text, encoding="utf-8")
-
     if tmp_root is None:
         tmp_root = Path(tempfile.mkdtemp(prefix=".jigdo-", dir=dst))
     else:
@@ -715,7 +651,10 @@ def generate_jigdo_images(
                 include=include,
                 exclude=exclude,
             )
-            conf_writer(conf_path, conf_text)
+            if conf_writer is None:
+                conf_path.write_text(conf_text, encoding="utf-8")
+            else:
+                conf_writer(conf_path, conf_text)
 
             result = runner(
                 [jigdo_mirror_bin, str(conf_path)],
@@ -732,26 +671,7 @@ def generate_jigdo_images(
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def run_standalone(
-    src: str,
-    dst: Path,
-    *,
-    jigdo_file: str,
-    debian_mirror: str,
-    hostname: Optional[str] = None,
-    timeout: int = JIGDO_DEFAULT_TIMEOUT,
-    trace: bool = True,
-    trace_path: str = JIGDO_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    jigdo_include: str = JIGDO_INCLUDE_DEFAULT,
-    jigdo_exclude: str = JIGDO_EXCLUDE_DEFAULT,
-    template_excludes: Sequence[str] = JIGDO_TEMPLATE_EXCLUDES,
-    final_includes: Sequence[str] = JIGDO_FINAL_INCLUDES,
-    extra_rsync_args: Sequence[str] = (),
-    rsync_bin: str = "rsync",
-    jigdo_mirror_bin: str = "jigdo-mirror",
-    runner=subprocess.run,
-) -> None:
+def run_standalone(src: str, dst: Path, *, jigdo_file: str, debian_mirror: str, hostname: str | None = None, timeout: int = JIGDO_DEFAULT_TIMEOUT, trace: bool = True, trace_path: str = JIGDO_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, jigdo_include: str = JIGDO_INCLUDE_DEFAULT, jigdo_exclude: str = JIGDO_EXCLUDE_DEFAULT, template_excludes: Sequence[str] = JIGDO_TEMPLATE_EXCLUDES, final_includes: Sequence[str] = JIGDO_FINAL_INCLUDES, extra_rsync_args: Sequence[str] = (), rsync_bin: str = "rsync", jigdo_mirror_bin: str = "jigdo-mirror", runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> None:
     """Run a three-phase jigdo CD mirror sync directly (standalone, no daemon).
 
     Args:
@@ -776,10 +696,17 @@ def run_standalone(
     Returns:
         None
     """
-    from prompt_toolkit.shortcuts import print_formatted_text
     from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.shortcuts import print_formatted_text
 
-    dst = Path(dst).absolute()
+    try:
+        src, dst = mirror.sync.validate_sync_paths("jigdo", src, dst)
+    except ValueError as exc:
+        print_formatted_text(
+            FormattedText([("class:error", f"[ERROR] Invalid jigdo settings: {exc}")])
+        )
+        sys.exit(1)
+    dst = dst.absolute()
 
     eff_host = (
         hostname
@@ -926,9 +853,9 @@ def run_standalone(
             )
         except (OSError, ValueError) as exc:
             print_formatted_text(
-                FormattedText([
-                    ("class:error", f"[ERROR] Failed to write trace file: {exc}")
-                ])
+                FormattedText(
+                    [("class:error", f"[ERROR] Failed to write trace file: {exc}")]
+                )
             )
             sys.exit(1)
 
@@ -943,7 +870,6 @@ def setup(path: Path, package: "mirror.structure.Package") -> None:
     Returns:
         None
     """
-    pass
 
 
 def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, trigger: str = "auto") -> None:
@@ -959,8 +885,9 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
     pkg_logger.info(f"Starting sync.jigdo for {package.name}")
 
     try:
-        src = package.settings.src
-        dst = Path(package.settings.dst)
+        src, dst = mirror.sync.validate_sync_paths(
+            "jigdo", package.settings.src, package.settings.dst
+        )
         opts = package.settings.options
 
         # Required options — KeyError if missing
@@ -1048,7 +975,7 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
         pkg_logger.error(e)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
     except Exception as e:
-        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}")
+        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
@@ -1059,4 +986,5 @@ def plugin() -> "mirror.plugin.PluginRecord":
         record(mirror.plugin.PluginRecord): Sync plug-in record exposing execute.
     """
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="jigdo", execute=execute)

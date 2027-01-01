@@ -1,6 +1,6 @@
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sphinx.errors import SphinxError
@@ -8,12 +8,12 @@ from sphinx.errors import SphinxError
 # conf.py lives in docs/, the package is one level up.
 sys.path.insert(0, os.path.abspath(".."))
 
-import mirror  # noqa: E402 -- verified import-safe (no FS/socket/subprocess side effects)
+import mirror
 
 # -- Project information --
 project = "mirror.py"
 author = "SPARCS@KAIST"
-copyright = f"{datetime.now():%Y}, {author}"
+copyright = f"{datetime.now(timezone.utc).astimezone():%Y}, {author}"
 release = mirror.__version__
 version = ".".join(release.split(".")[:2])
 

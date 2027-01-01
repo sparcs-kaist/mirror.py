@@ -1,50 +1,24 @@
-from contextlib import contextmanager
 import os
-from pathlib import Path
-import shutil
 import types
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import mirror
 
+
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_environment():
-    """
-    This autouse fixture runs once per session to set up the test environment.
-    It modifies the default RUN_PATH and STATE_PATH to use a temporary
-    test-specific directory, preventing tests from interfering with the
-    actual production environment or each other.
-    """
-    # Define temporary paths within the project's test environment directory
-    test_run_path = Path("test_env/run")
-    test_state_path = Path("test_env/state")
-
-    # Clean up old test directories if they exist
-    if test_run_path.exists():
-        shutil.rmtree(test_run_path)
-    if test_state_path.exists():
-        shutil.rmtree(test_state_path)
-
-    # Create the temporary directories
-    test_run_path.mkdir(parents=True, exist_ok=True)
-    test_state_path.mkdir(parents=True, exist_ok=True)
-
-    # Monkeypatch the paths in the mirror module
-    mirror.RUN_PATH = test_run_path
-    mirror.STATE_PATH = test_state_path
-
-    print(f"Redirected mirror.RUN_PATH to {test_run_path}")
-    print(f"Redirected mirror.STATE_PATH to {test_state_path}")
-
-    # Yield control to the test session
-    yield
-
-    # Teardown: Clean up the temporary directories after the test session
-    print("Cleaning up test environment...")
-    shutil.rmtree(test_run_path)
-    shutil.rmtree(test_state_path)
+    """Give each test session its own short-lived runtime and state directories."""
+    with TemporaryDirectory(prefix="mirror-tests-") as root, pytest.MonkeyPatch.context() as patcher:
+        for name in ("run", "state"):
+            path = Path(root) / name
+            path.mkdir()
+            patcher.setattr(mirror, f"{name.upper()}_PATH", path)
+        yield
 
 
 @pytest.fixture
@@ -88,10 +62,12 @@ def clean_sync_state():
     import mirror.sync
 
     with mirror.sync._start_lock:
+        mirror.sync._preparing.clear()
         mirror.sync._extra_args.clear()
         mirror.sync._watchdog_fired.clear()
     yield
     with mirror.sync._start_lock:
+        mirror.sync._preparing.clear()
         mirror.sync._extra_args.clear()
         mirror.sync._watchdog_fired.clear()
 
@@ -105,6 +81,7 @@ def stub_mirror_event(monkeypatch):
 @pytest.fixture
 def reload_settings_factory():
     """Build settings dictionaries used by reload tests."""
+
     def make_settings(tmp_path: Path, **overrides) -> dict:
         settings = {
             "logfolder": str(tmp_path / "logs"),
@@ -153,11 +130,8 @@ def reload_settings_factory():
 @pytest.fixture
 def reload_package_factory():
     """Build package dictionaries used by reload tests."""
-    def make_package(
-        pkgid: str,
-        src: str = "rsync://src/a",
-        syncrate: str = "PT1H",
-    ) -> dict:
+
+    def make_package(pkgid: str, src: str = "rsync://src/a", syncrate: str = "PT1H") -> dict:
         return {
             "id": pkgid,
             "name": pkgid,
@@ -179,12 +153,8 @@ def reload_package_factory():
 @pytest.fixture
 def reload_config_factory(reload_settings_factory, reload_package_factory):
     """Build complete configuration dictionaries for reload tests."""
-    def make_config(
-        tmp_path: Path,
-        packages: dict | None = None,
-        default_pkgid: str = "pkg-alpha",
-        **settings_overrides,
-    ) -> dict:
+
+    def make_config(tmp_path: Path, packages: dict | None = None, default_pkgid: str = "pkg-alpha", **settings_overrides) -> dict:
         if packages is None:
             packages = {
                 default_pkgid: reload_package_factory(default_pkgid),
@@ -201,8 +171,12 @@ def reload_config_factory(reload_settings_factory, reload_package_factory):
 
 @pytest.fixture
 def daemon_master_server():
-    """Patch the master server constructor for daemon unit tests."""
-    with patch("mirror.socket.master.MasterServer") as mock:
+    """Keep daemon unit tests from starting a reconnect thread or retaining the server."""
+    with (
+        patch("mirror.socket.master.MasterServer") as mock,
+        patch("mirror.socket.master._instance", None),
+        patch("mirror.socket.worker.init_instance"),
+    ):
         yield mock
 
 
@@ -236,11 +210,8 @@ def mock_sys_exit():
 @pytest.fixture
 def ftpsync_package_factory():
     """Build a minimal package object for ftpsync config tests."""
-    def make_package(
-        options: dict,
-        src: str = "rsync.example.org",
-        dst: str = "/tmp/dst",
-    ) -> MagicMock:
+
+    def make_package(options: dict, src: str = "rsync.example.org", dst: str = "/tmp/dst") -> MagicMock:
         package = MagicMock()
         package.settings.src = src
         package.settings.dst = dst
@@ -273,7 +244,7 @@ class FinishedFakePopen:
     """Minimal completed process used by worker pruning tests."""
 
     def __init__(self, *args, **kwargs):
-        self.pid = 1
+        self.pid = None  # No live process group for a completed test double.
         self.returncode = 0
         self.stdin = None
         self.stdout = None

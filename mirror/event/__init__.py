@@ -1,18 +1,20 @@
-import threading
 import logging
-from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
-from typing import Callable, Optional, Tuple
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
+
 
 class EventManager:
     """
     Central event management system using Pub/Sub pattern.
     Supports synchronous and asynchronous (threaded) listeners.
     """
-    def __init__(self, max_workers: int = 20):
+
+    def __init__(self, max_workers: int = 20) -> None:
         # Dictionary mapping event names to lists of tuples (priority, listener)
-        self._listeners: dict[str, list[Tuple[int, Callable]]] = {}
+        self._listeners: dict[str, list[tuple[int, Callable]]] = {}
         self._lock = threading.Lock()
         # Thread pool for asynchronous execution
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="EventWorker")
@@ -30,7 +32,7 @@ class EventManager:
         with self._lock:
             if event_name not in self._listeners:
                 self._listeners[event_name] = []
-            
+
             # Check if listener is already registered to avoid duplicates
             if not any(cb == listener for _, cb in self._listeners[event_name]):
                 self._listeners[event_name].append((priority, listener))
@@ -46,16 +48,17 @@ class EventManager:
             listener(Callable): Callback to invoke once.
             priority(int, optional): Execution order. Defaults to 50.
         """
-        def wrapper(*args, **kwargs):
+
+        def wrapper(*args: object, **kwargs: object) -> None:
             try:
                 listener(*args, **kwargs)
-            except Exception as e:
-                logger.exception(f"Error in 'once' listener '{listener.__name__}' for '{event_name}': {e}")
-            finally:
-                self.off(event_name, wrapper)
-        
+            except Exception:
+                logger.exception(f"Error in 'once' listener '{listener.__name__}' for '{event_name}'")
+
         # Preserve original name for debugging purposes
         wrapper.__name__ = getattr(listener, "__name__", "unknown_listener")
+        wrapper._event_once = True
+        wrapper._event_original = listener
         self.on(event_name, wrapper, priority)
 
     def off(self, event_name: str, listener: Callable) -> None:
@@ -69,10 +72,12 @@ class EventManager:
             if event_name in self._listeners:
                 # Rebuild list without the listener
                 self._listeners[event_name] = [
-                    (p, cb) for p, cb in self._listeners[event_name] if cb != listener
+                    (p, cb)
+                    for p, cb in self._listeners[event_name]
+                    if cb != listener and getattr(cb, "_event_original", None) != listener
                 ]
 
-    def post_event(self, event_name: str, *args, wait: bool = False, **kwargs) -> None:
+    def post_event(self, event_name: str, *args: object, wait: bool = False, **kwargs: object) -> None:
         """Fire an event, executing all registered listeners.
 
         Args:
@@ -85,31 +90,43 @@ class EventManager:
         with self._lock:
             # Copy list to allow modification during iteration
             listeners = self._listeners.get(event_name, [])[:]
+            if listeners:
+                self._listeners[event_name] = [
+                    (priority, callback)
+                    for priority, callback in self._listeners[event_name]
+                    if getattr(callback, "_event_once", False) is not True
+                ]
 
         if not listeners:
             return
 
         logger.debug(f"Event '{event_name}' fired. Triggering {len(listeners)} listeners.")
 
-        futures = []
-        # listeners list is already sorted by priority during 'on' registration
-        for _, listener in listeners:
-            future = self._execute_listener(listener, event_name, *args, **kwargs)
-            if wait:
-                futures.append(future)
-        
-        if wait and futures:
-            wait_futures(futures)
+        callbacks = [listener for _, listener in listeners]
+        if wait:
+            self._execute_listeners(callbacks, event_name, *args, **kwargs)
+            return
 
-    def _execute_listener(self, listener: Callable, event_name: str, *args, **kwargs) -> Future:
-        """Submit a single listener to the thread pool for safe async execution."""
-        def wrapper():
-            try:
-                listener(*args, **kwargs)
-            except Exception as e:
-                logger.exception(f"Error in event listener '{listener.__name__}' for '{event_name}': {e}")
+        self._executor.submit(
+            self._execute_listeners,
+            callbacks,
+            event_name,
+            *args,
+            **kwargs,
+        )
 
-        return self._executor.submit(wrapper)
+    def _execute_listeners(self, listeners: list[Callable], event_name: str, *args: object, **kwargs: object) -> None:
+        """Execute a priority-sorted listener batch sequentially."""
+        for listener in listeners:
+            self._call_listener(listener, event_name, *args, **kwargs)
+
+    @staticmethod
+    def _call_listener(listener: Callable, event_name: str, *args: object, **kwargs: object) -> None:
+        """Call one listener while isolating its exception from the batch."""
+        try:
+            listener(*args, **kwargs)
+        except Exception:
+            logger.exception(f"Error in event listener '{listener.__name__}' for '{event_name}'")
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the event manager and its thread pool.
@@ -119,11 +136,13 @@ class EventManager:
         """
         self._executor.shutdown(wait=wait)
 
+
 # Global singleton instance
 _manager = EventManager()
 
+
 # Public API wrappers
-def on(event_name: str, listener: Optional[Callable] = None, priority: int = 50):
+def on(event_name: str, listener: Callable | None = None, priority: int = 50) -> Callable[[Callable], Callable] | None:
     """Register a listener for an event, or return a decorator if listener is omitted.
 
     Args:
@@ -132,11 +151,14 @@ def on(event_name: str, listener: Optional[Callable] = None, priority: int = 50)
         priority(int, optional): Execution order. Defaults to 50.
     """
     if listener is None:
-        def decorator(func):
+
+        def decorator(func: Callable) -> Callable:
             _manager.on(event_name, func, priority)
             return func
+
         return decorator
     _manager.on(event_name, listener, priority)
+
 
 def once(event_name: str, listener: Callable, priority: int = 50) -> None:
     """Register a one-shot listener via the global manager.
@@ -148,6 +170,7 @@ def once(event_name: str, listener: Callable, priority: int = 50) -> None:
     """
     _manager.once(event_name, listener, priority)
 
+
 def off(event_name: str, listener: Callable) -> None:
     """Unregister a listener via the global manager.
 
@@ -157,7 +180,8 @@ def off(event_name: str, listener: Callable) -> None:
     """
     _manager.off(event_name, listener)
 
-def post_event(event_name: str, *args, wait: bool = False, **kwargs) -> None:
+
+def post_event(event_name: str, *args: object, wait: bool = False, **kwargs: object) -> None:
     """Fire an event via the global manager.
 
     Args:
@@ -168,17 +192,21 @@ def post_event(event_name: str, *args, wait: bool = False, **kwargs) -> None:
     """
     _manager.post_event(event_name, *args, wait=wait, **kwargs)
 
+
 # Decorator for easy registration
-def listener(event_name: str, priority: int = 50):
+def listener(event_name: str, priority: int = 50) -> Callable[[Callable], Callable]:
     """Decorator to register a function as an event listener.
 
     Args:
         event_name(str): Event name to listen for.
         priority(int, optional): Execution order. Defaults to 50.
     """
-    def decorator(func):
+
+    def decorator(func: Callable) -> Callable:
         on(event_name, func, priority)
         return func
+
     return decorator
 
-__all__ = ["on", "once", "off", "post_event", "listener", "EventManager"]
+
+__all__ = ["EventManager", "listener", "off", "on", "once", "post_event"]

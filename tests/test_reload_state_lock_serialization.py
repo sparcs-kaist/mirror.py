@@ -1,7 +1,9 @@
 """Tests that _reload_state_lock serializes save_stat_data and _perform_reload."""
+
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -74,6 +76,7 @@ def lock_env(tmp_path, monkeypatch, reload_config_factory, reload_package_factor
 # Test 1: save_stat_data blocks while _reload_state_lock is held by another thread
 # ---------------------------------------------------------------------------
 
+
 def test_save_stat_data_serializes_with_reload_lock(lock_env):
     """save_stat_data() blocks until _reload_state_lock is released by a holder."""
     lock = mirror.config._reload_state_lock
@@ -129,11 +132,8 @@ def test_save_stat_data_serializes_with_reload_lock(lock_env):
 # Test 2: _perform_reload and on_sync_done are serialized by _reload_state_lock
 # ---------------------------------------------------------------------------
 
-def test_perform_reload_and_on_sync_done_are_serialized(
-    lock_env,
-    monkeypatch,
-    reload_config_factory,
-):
+
+def test_perform_reload_and_on_sync_done_are_serialized(lock_env, monkeypatch, reload_config_factory):
     """on_sync_done blocks while _reload_state_lock is held inside _perform_reload."""
     reload_locked = threading.Event()
     reload_release = threading.Event()
@@ -141,9 +141,6 @@ def test_perform_reload_and_on_sync_done_are_serialized(
     on_done_done = threading.Event()
 
     timeline: list[str] = []
-    thread_errors: list[BaseException] = []
-    thread_errors_lock = threading.Lock()
-
     # Pause a real _load_from_dict call at its first filesystem write. This
     # point is inside _load_from_dict's lock, but the patched helper does not
     # acquire that lock itself. Removing the loader's lock must therefore make
@@ -151,17 +148,12 @@ def test_perform_reload_and_on_sync_done_are_serialized(
     original_atomic_write_json = mirror.config._atomic_write_json
 
     def _blocking_atomic_write_json(*args, **kwargs):
-        try:
-            timeline.append("reload_inside_lock")
-            reload_locked.set()
-            if not reload_release.wait(timeout=5.0):
-                raise TimeoutError("reload test did not release atomic write")
-            timeline.append("reload_releasing")
-            return original_atomic_write_json(*args, **kwargs)
-        except BaseException as exc:
-            with thread_errors_lock:
-                thread_errors.append(exc)
-            raise
+        timeline.append("reload_inside_lock")
+        reload_locked.set()
+        if not reload_release.wait(timeout=5.0):
+            raise TimeoutError("reload test did not release atomic write")
+        timeline.append("reload_releasing")
+        return original_atomic_write_json(*args, **kwargs)
 
     monkeypatch.setattr(mirror.config, "_atomic_write_json", _blocking_atomic_write_json)
 
@@ -177,46 +169,50 @@ def test_perform_reload_and_on_sync_done_are_serialized(
     monkeypatch.setattr(mirror.logger, "get", lambda name: None)
 
     def _reload_worker():
-        try:
-            result = mirror.config._perform_reload()
-            if result["status"] != "ok":
-                raise AssertionError(f"reload failed: {result}")
-        except BaseException as exc:
-            with thread_errors_lock:
-                thread_errors.append(exc)
+        result = mirror.config._perform_reload()
+        if result["status"] != "ok":
+            raise AssertionError(f"reload failed: {result}")
 
     def _on_done_worker():
-        try:
-            on_done_started.set()
-            mirror.sync.on_sync_done("some-pkg", success=True, returncode=0)
-            timeline.append("on_sync_done_done")
-            on_done_done.set()
-        except BaseException as exc:
-            with thread_errors_lock:
-                thread_errors.append(exc)
+        on_done_started.set()
+        mirror.sync.on_sync_done("some-pkg", success=True, returncode=0)
+        timeline.append("on_sync_done_done")
+        on_done_done.set()
 
-    reload_thread = threading.Thread(target=_reload_worker, daemon=True)
-    on_done_thread = threading.Thread(target=_on_done_worker, daemon=True)
-    try:
-        reload_thread.start()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reload_future = executor.submit(_reload_worker)
 
         assert reload_locked.wait(timeout=3.0), "_perform_reload did not reach its atomic write"
 
-        on_done_thread.start()
+        on_done_future = executor.submit(_on_done_worker)
         assert on_done_started.wait(timeout=2.0)
 
         time.sleep(0.1)
         assert "on_sync_done_done" not in timeline, (
             "on_sync_done should be blocked by reload's lock"
         )
-    finally:
         reload_release.set()
-        reload_thread.join(timeout=3.0)
-        if on_done_thread.ident is not None:
-            on_done_thread.join(timeout=3.0)
+        reload_future.result(timeout=3.0)
+        on_done_future.result(timeout=3.0)
 
-    assert not reload_thread.is_alive(), "reload thread did not finish"
-    assert not on_done_thread.is_alive(), "on_sync_done thread did not finish"
-    assert not thread_errors, f"worker thread failed: {thread_errors!r}"
     assert on_done_done.is_set(), "on_sync_done did not complete after reload released lock"
     assert timeline.index("reload_releasing") < timeline.index("on_sync_done_done")
+
+
+def test_reload_blocks_rpc_launch_but_allows_completion(lock_env, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def can_acquire(lock) -> bool:
+        if not lock.acquire(blocking=False):
+            return False
+        lock.release()
+        return True
+
+    def apply() -> dict:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert not pool.submit(can_acquire, mirror.config._sync_request_lock).result()
+            assert pool.submit(can_acquire, mirror.config._reload_state_lock).result()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(mirror.config, "_apply_reload", apply)
+    assert mirror.config.reload()["status"] == "ok"

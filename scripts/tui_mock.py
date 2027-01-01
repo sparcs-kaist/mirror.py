@@ -7,14 +7,15 @@ Run in one terminal:
 Then in another terminal:
     mirror tui --socket /tmp/mock-mirror/mirror-mock.sock
 """
+
 import threading
 import time
 from pathlib import Path
 
 import mirror
 import mirror.sync
-from mirror.structure import Config, Package, PackageSettings
 from mirror.socket.master import MasterServer
+from mirror.structure import Config, Package, PackageSettings
 
 ROOT = Path("/tmp/mock-mirror")
 LOG_BASE = ROOT / "log"

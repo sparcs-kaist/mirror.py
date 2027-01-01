@@ -1,13 +1,14 @@
-from prompt_toolkit import print_formatted_text
-from prompt_toolkit.formatted_text import ANSI
-import logging
+import datetime
 import gzip
+import logging
+import os
 import re
 import shutil
-import os
 import sys
-import datetime
 from pathlib import Path
+
+from prompt_toolkit import print_formatted_text
+from prompt_toolkit.formatted_text import ANSI
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _owner_skip_reported = False
@@ -17,13 +18,11 @@ def apply_configured_owner(path: str | Path) -> None:
     """Apply configured mirror uid/gid ownership to one path when permitted."""
     global _owner_skip_reported
 
-    try:
-        import mirror
-        conf = getattr(mirror, "conf", None)
-        uid = getattr(conf, "uid", None)
-        gid = getattr(conf, "gid", None)
-    except Exception:
-        return
+    import mirror
+
+    conf = getattr(mirror, "conf", None)
+    uid = getattr(conf, "uid", None)
+    gid = getattr(conf, "gid", None)
 
     if uid is None or gid is None:
         return
@@ -86,13 +85,12 @@ def compress_file(filepath: str | Path) -> Path | None:
     gzip_path = filepath.with_suffix(filepath.suffix + '.gz')
 
     try:
-        with open(filepath, 'rb') as f_in:
-            with gzip.open(gzip_path, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
+        with open(filepath, 'rb') as f_in, gzip.open(gzip_path, 'wb') as f_out:
+            shutil.copyfileobj(f_in, f_out)
         apply_configured_owner(gzip_path)
         filepath.unlink()
         return gzip_path
-    except Exception as e:
+    except (OSError, ValueError, OverflowError) as e:
         logging.getLogger("mirror").warning(f"Failed to compress file {filepath}: {e}")
         return None
 
@@ -115,7 +113,7 @@ class PromptHandler(logging.StreamHandler):
         """Return True when stdout is a TTY and TERM is not 'dumb'."""
         try:
             isatty = sys.stdout.isatty()
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             isatty = False
         if not isatty:
             return False
@@ -128,14 +126,13 @@ class DynamicGzipRotatingFileHandler(logging.FileHandler):
     Supports dynamic folders and filenames based on time templates.
     """
 
-    def __init__(self, base_path: str | Path, folder_template: str, filename_template: str,
-                 gzip_enabled: bool = True, encoding: str | None = 'utf-8', delay: bool = False):
+    def __init__(self, base_path: str | Path, folder_template: str, filename_template: str, gzip_enabled: bool = True, encoding: str | None = 'utf-8', delay: bool = False) -> None:
         self.base_path = Path(base_path)
         self.folder_template = folder_template
         self.filename_template = filename_template
         self.gzip_enabled = gzip_enabled
 
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(datetime.timezone.utc).astimezone()
         initial_path = self._resolve_path(now)
         initial_path.parent.mkdir(parents=True, exist_ok=True)
         apply_configured_owner(initial_path.parent)
@@ -152,9 +149,9 @@ class DynamicGzipRotatingFileHandler(logging.FileHandler):
             filename = filename.replace("/", "-")
         return self.base_path / folder / filename
 
-    def emit(self, record):
+    def emit(self, record: logging.LogRecord) -> None:
         """Check if path needs rotation before emitting."""
-        dt = datetime.datetime.fromtimestamp(record.created)
+        dt = datetime.datetime.fromtimestamp(record.created, datetime.timezone.utc).astimezone()
         new_path = str(self._resolve_path(dt))
 
         rotated = new_path != self.current_formatted_path
@@ -165,7 +162,7 @@ class DynamicGzipRotatingFileHandler(logging.FileHandler):
         if rotated:
             apply_configured_owner(new_path)
 
-    def do_rotation(self, new_path: str):
+    def do_rotation(self, new_path: str) -> None:
         """Close current file, optionally compress it, and open the new one."""
         old_path = self.baseFilename
         if self.stream:

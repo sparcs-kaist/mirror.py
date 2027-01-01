@@ -6,18 +6,22 @@ Verifies that when a package is stuck in SYNC with no worker, the daemon:
 - clears runninglog
 - transitions to ERROR
 """
+
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import mirror
 import mirror.sync
 from mirror.command.daemon import (
     MISMATCH_GRACE_SECONDS,
     SETUP_GRACE_SECONDS,
-    daemon,
     _mismatch_first_seen,
+    daemon,
 )
+from mirror.sync import ftpsync
 
 
 def _make_orphan_pkg(pkgid: str, stale_ms: float, runninglog: str) -> MagicMock:
@@ -43,16 +47,9 @@ def _make_orphan_pkg(pkgid: str, stale_ms: float, runninglog: str) -> MagicMock:
     return pkg
 
 
-def test_daemon_orphan_error_clears_runninglog_and_reattaches(
-    daemon_master_server,
-    daemon_dependencies,
-):
-    """Orphan SYNC package: reattach logger, close it, clear runninglog, set ERROR.
-
-    Setup: package status=SYNC, statusinfo.runninglog set, timestamp old enough
-    that sync_age > SETUP_GRACE_SECONDS. The daemon must reattach the logger
-    (no active handlers), close it, clear runninglog, and call set_status("ERROR").
-    """
+@pytest.mark.parametrize("failure", [None, "reattach", "close"])
+def test_daemon_orphan_error_clears_runninglog_and_reattaches(daemon_master_server, daemon_dependencies, failure: str | None) -> None:
+    """An orphan must transition to ERROR even if log cleanup fails."""
     _mismatch_first_seen.clear()
 
     pkgid = "orphan-test-pkg"
@@ -67,18 +64,20 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
     fake_pkg_logger = MagicMock()
     fake_pkg_logger.handlers = []
 
-    def _fake_reattach(logger, path, pkgid):
+    def _fake_reattach(logger: MagicMock, path: Path, pkgid: str) -> bool:
+        if failure == "reattach":
+            raise OSError("Cannot reopen log")
         logger.handlers.append(MagicMock())
         return True
 
     mock_reattach = MagicMock(side_effect=_fake_reattach)
-    mock_close = MagicMock()
+    mock_close = MagicMock(side_effect=OSError("Cannot close log") if failure == "close" else None)
 
     base_time = time.time()
     time_values = [
-        base_time,                                # iteration 1: note_mismatch
-        base_time + MISMATCH_GRACE_SECONDS + 1,   # iteration 2: now (branch check)
-        base_time + MISMATCH_GRACE_SECONDS + 1,   # iteration 2: now (sync_age)
+        base_time,  # iteration 1: note_mismatch
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (branch check)
+        base_time + MISMATCH_GRACE_SECONDS + 1,  # iteration 2: now (sync_age)
     ]
     time_index = [0]
 
@@ -95,6 +94,7 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
             raise KeyboardInterrupt
 
     with patch("mirror.socket.worker.is_worker_running", return_value=False), \
+         patch("mirror.socket.worker.get_progress", return_value={"syncing": False}), \
          patch("mirror.logger.get", return_value=fake_pkg_logger), \
          patch("mirror.logger.exists", return_value=False), \
          patch("mirror.logger.reattach_logger", mock_reattach), \
@@ -112,6 +112,57 @@ def test_daemon_orphan_error_clears_runninglog_and_reattaches(
     mock_reattach.assert_called_once_with(
         fake_pkg_logger, Path(runninglog_path), pkgid
     )
-    mock_close.assert_called_once()
+    if failure == "reattach":
+        mock_close.assert_not_called()
+    else:
+        mock_close.assert_called_once_with(fake_pkg_logger)
     assert pkg.statusinfo.runninglog is None
     pkg.set_status.assert_called_once_with("ERROR")
+
+
+@pytest.mark.usefixtures("daemon_dependencies", "stub_mirror_event", "clean_sync_state")
+@pytest.mark.parametrize("restarted", [False, True])
+def test_orphan_ftpsync_cleanup_after_master_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restarted: bool) -> None:
+    """Only an absent job from the same attempt may lose its work directory."""
+    monkeypatch.setattr(mirror, "STATE_PATH", tmp_path)
+    monkeypatch.setattr(mirror, "RUN_PATH", tmp_path)
+    monkeypatch.setattr(ftpsync, "_ftpsync_handles", {})
+    now = time.time()
+    pkg = mirror.structure.Package(
+        pkgid="orphan", name="orphan", href="", link=[], synctype="ftpsync",
+        syncrate=60, status="SYNC", timestamp=(now - SETUP_GRACE_SECONDS - 1) * 1000,
+        settings=mirror.structure.PackageSettings(hidden=False, src="src", dst="dst"),
+    )
+    mirror.packages = {pkg.pkgid: pkg}
+    old = ftpsync._create_workdir(pkg.pkgid)
+    other = ftpsync._create_workdir("other")
+    ftpsync._ftpsync_handles.clear()
+    monkeypatch.setitem(_mismatch_first_seen, pkg.pkgid, now - MISMATCH_GRACE_SECONDS - 1)
+
+    def get_progress(pkgid: str) -> dict:
+        if restarted:
+            pkg.timestamp = now * 1000
+        return {"job_id": pkgid, "syncing": False, "status": "not_found"}
+
+    with (
+        patch("mirror.socket.init"),
+        patch("signal.signal"),
+        patch("mirror.socket.worker.is_worker_running", return_value=True),
+        patch("mirror.socket.worker.get_progress", side_effect=get_progress),
+        patch("time.sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        daemon("config.json")
+
+    assert other.is_dir()
+    if restarted:
+        assert pkg.status == "SYNC"
+        assert old.is_dir()
+        return
+
+    assert pkg.status == "ERROR"
+    assert not old.exists()
+    replacement = ftpsync._create_workdir(pkg.pkgid)
+    mirror.sync.on_sync_done(pkg.pkgid, success=True, returncode=0)
+    assert pkg.status == "ERROR"
+    assert replacement.is_dir()

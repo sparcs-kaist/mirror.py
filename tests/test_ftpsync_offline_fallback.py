@@ -68,9 +68,7 @@ def test_extract_rejects_corrupt_artifact(tmp_path, monkeypatch, constant, value
 
 
 @pytest.mark.parametrize("git_available", [False, True])
-def test_setup_uses_bundled_artifact_when_clone_unavailable(
-    ftpsync_context, tmp_path, monkeypatch, git_available
-):
+def test_setup_uses_bundled_artifact_when_clone_unavailable(ftpsync_context, tmp_path, monkeypatch, git_available):
     """Missing git and a failed clone both take the real bundled setup path."""
     clone = MagicMock(return_value=False)
     logger = MagicMock()
@@ -92,9 +90,7 @@ def test_setup_uses_bundled_artifact_when_clone_unavailable(
     )
 
 
-def test_corrupt_fallback_fails_before_worker_delegation(
-    ftpsync_context, tmp_path, monkeypatch
-):
+def test_corrupt_fallback_fails_before_worker_delegation(ftpsync_context, tmp_path, monkeypatch):
     """execute reports setup failure without creating a worker job."""
     worker_execute = MagicMock()
     sync_done = MagicMock()

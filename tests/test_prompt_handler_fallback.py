@@ -1,7 +1,7 @@
 """PromptHandler must fall back to plain text on non-TTY / TERM=dumb."""
+
 import logging
 import sys
-
 
 from mirror.logger.handler import PromptHandler
 

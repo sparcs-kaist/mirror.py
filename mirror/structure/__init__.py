@@ -1,16 +1,18 @@
-import mirror
-import mirror.toolbox
-import mirror.event
-
-from dataclasses import dataclass, asdict, field
-from typing import Literal, Optional
-from pathlib import Path
 import json
 import time
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import mirror
+import mirror.event
+import mirror.toolbox
+
 
 @dataclass
 class Options:
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: Any = None) -> Any:
         """Return attribute value by name, or default if not present."""
         return getattr(self, key, default)
 
@@ -21,6 +23,7 @@ class Options:
     def to_json(self) -> str:
         """Serialize dataclass fields to a JSON string."""
         return json.dumps(self.to_dict())
+
 
 @dataclass
 class PackageSettings(Options):
@@ -43,21 +46,23 @@ class PackageSettings(Options):
         filtered_data = {k: v for k, v in data.items() if k in known_fields}
         return cls(**filtered_data)
 
+
 @dataclass
 class Package:
     @dataclass
     class Link(Options):
         rel: str
         href: str
-    
+
     @dataclass
     class StatusInfo(Options):
-        lasterrorlog: Optional[str] = None
-        lastsuccesslog: Optional[str] = None
-        runninglog: Optional[str] = None
+        lasterrorlog: str | None = None
+        lastsuccesslog: str | None = None
+        runninglog: str | None = None
         errorcount: int = 0
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
+        running_synctype: str | None = None
 
         @classmethod
         def from_dict(cls, data: dict) -> "Package.StatusInfo":
@@ -65,6 +70,7 @@ class Package:
                 "lasterrorlog",
                 "lastsuccesslog",
                 "runninglog",
+                "running_synctype",
                 "errorcount",
                 "lastsuccesstime",
                 "lasterrortime",
@@ -84,11 +90,12 @@ class Package:
     disabled: bool = False
     timestamp: float = 0.0
     statusinfo: StatusInfo = field(default_factory=StatusInfo)
-    
+
     @staticmethod
     def from_dict(config: dict) -> "Package":
         import mirror.sync
         from mirror.toolbox import parse_iso_duration
+
         # Validation
         synctype = config["synctype"]
         if synctype not in mirror.sync.methods:
@@ -124,16 +131,16 @@ class Package:
     def __str__(self) -> str:
         return self.pkgid
 
-    def set_status(self, status: Literal["ACTIVE", "SYNC", "ERROR", "UNKNOWN"], logfile: Optional[Path] = None) -> None:
-        if status == self.status: return
+    def set_status(self, status: Literal["ACTIVE", "SYNC", "ERROR", "UNKNOWN"], logfile: Path | None = None, *, new_attempt: bool = False) -> None:
+        if status == self.status and not (status == "ERROR" and new_attempt):
+            return
         status_list = ('ACTIVE', 'SYNC', 'ERROR', 'UNKNOWN')
         if status not in status_list:
             mirror.log.error(f"Invalid status: {status}")
-            if mirror.debug: raise ValueError(f"Invalid status: {status}")
+            if mirror.debug:
+                raise ValueError(f"Invalid status: {status}")
             return
 
-        if self.status == status: return
-        
         mirror.event.post_event(
             "MASTER.PACKAGE_STATUS_UPDATE.PRE",
             self,
@@ -157,12 +164,18 @@ class Package:
             if logfile:
                 self.statusinfo.lasterrorlog = str(logfile)
 
+        self.statusinfo.running_synctype = self.synctype if status == "SYNC" else None
+        if status != "SYNC":
+            packages = getattr(mirror, "packages", None)
+            if isinstance(packages, Packages) and self.pkgid in packages._deferred:
+                packages._finish_deferred(self)
+
         mirror.event.post_event(
             "MASTER.PACKAGE_STATUS_UPDATE.POST",
             self,
             status,
         )
-    
+
     def to_dict(self) -> dict:
         """Serialize the package to a stat-format dictionary.
 
@@ -179,8 +192,13 @@ class Package:
         # stat format: status is an object containing status and statusinfo
         package_dict["status"] = {
             "status": self.status,
-            "statusinfo": self.statusinfo.to_dict()
+            "statusinfo": self.statusinfo.to_dict(),
         }
+        info = package_dict["status"]["statusinfo"]
+        if self.is_syncing():
+            info["running_synctype"] = self.synctype
+        else:
+            info.pop("running_synctype", None)
         if "statusinfo" in package_dict:
             del package_dict["statusinfo"]
 
@@ -221,7 +239,8 @@ class Package:
         return self.disabled
 
     def _path_check(self, path: Path) -> None:
-        if mirror.debug: return
+        if mirror.debug:
+            return
         if not path.exists():
             raise FileNotFoundError(f"{path} does not exist")
 
@@ -236,11 +255,45 @@ class Packages(Options):
         Raises:
             ValueError: If a pkgid collides with a Packages attribute or method name.
         """
-        for pkgid in pkgs.keys():
+        for pkgid, data in pkgs.items():
             self._validate_id(pkgid)
+            if data["id"] != pkgid:
+                raise ValueError(f"Package id must match its map key '{pkgid}'")
+        self._deferred: dict[str, Package | None] = {}
         self._keys = list(pkgs.keys())
-        for key in pkgs:
-            setattr(self, key, Package.from_dict(pkgs[key]))
+        for key, data in pkgs.items():
+            setattr(self, key, Package.from_dict(data))
+
+    def _defer_reload(self, running: Package) -> None:
+        """Keep the running job in the candidate collection until completion."""
+        key = running.pkgid
+        replacement = self.get(key)
+        if replacement is None:
+            self._validate_id(key)
+            self._keys.append(key)
+        self._deferred[key] = replacement
+        setattr(self, key, running)
+
+    def _finish_deferred(self, package: Package) -> None:
+        """Publish a deferred reload under the state lock, preserving readers' snapshots."""
+        from copy import copy
+
+        key = package.pkgid
+        if self.get(key) is not package:
+            return
+        updated = copy(self)
+        updated._deferred = self._deferred.copy()
+        replacement = updated._deferred.pop(key)
+        if replacement is None:
+            updated._keys = [pkgid for pkgid in self._keys if pkgid != key]
+            delattr(updated, key)
+        else:
+            replacement.status = package.status
+            replacement.statusinfo = package.statusinfo
+            replacement.lastsync = package.lastsync
+            replacement.timestamp = package.timestamp
+            setattr(updated, key, replacement)
+        mirror.packages = updated
 
     @classmethod
     def _validate_id(cls, pkgid: str) -> None:
@@ -252,6 +305,8 @@ class Packages(Options):
         Raises:
             ValueError: If the pkgid collides with a reserved attribute name.
         """
+        if not pkgid.strip():
+            raise ValueError("Invalid package id: expected a non-empty string")
         if pkgid in cls._reserved_attrs() or pkgid.startswith("_"):
             raise ValueError(
                 f"Invalid package id '{pkgid}': collides with a reserved attribute"
@@ -262,6 +317,7 @@ class Packages(Options):
         """Return attribute and method names a pkgid must not collide with."""
         return {
             "get", "items", "keys", "values", "to_dict",
+            "lists", "mirrorname", "lastupdate",
             "_keys", "_reserved_attrs", "_validate_id",
         }
 
@@ -278,7 +334,7 @@ class Packages(Options):
             return getattr(self, key)
         raise KeyError(key)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self._keys)
 
     def __len__(self) -> int:
@@ -295,6 +351,7 @@ class Packages(Options):
 
     def to_dict(self) -> dict:
         return {key: getattr(self, key).to_dict() for key in self._keys}
+
 
 @dataclass
 class PluginSettings(Options):
@@ -329,8 +386,8 @@ class Config:
 
     @dataclass
     class SocketSettings(Options):
-        uid: Optional[int] = None
-        gid: Optional[int] = None
+        uid: int | None = None
+        gid: int | None = None
         mode: int = 0o600
 
         @classmethod
@@ -347,12 +404,12 @@ class Config:
             """
             from mirror.toolbox import parse_file_mode
 
-            def _opt_id(name: str, raw):
+            def _opt_id(name: str, raw: object) -> int | None:
                 if raw is None:
                     return None
                 # bool is a subclass of int; reject it explicitly.
                 if isinstance(raw, bool) or not isinstance(raw, int):
-                    raise ValueError(
+                    raise mirror.ConfigurationError(
                         f"settings.socket.{name} must be an integer or omitted"
                     )
                 return raw
@@ -483,7 +540,8 @@ class Config:
         )
 
     def _path_check(self, path: Path) -> None:
-        if mirror.debug: return
+        if mirror.debug:
+            return
         if not path.exists():
             raise FileNotFoundError(f"{path} does not exist")
         if not path.is_dir():
@@ -514,7 +572,7 @@ class Config:
                 "logger": self.logger,
                 "plugins": {name: ps.to_dict() for name, ps in self.plugins.items()},
                 "socket": self.socket.to_config_dict(),
-            }
+            },
         }
 
     def to_json(self) -> str:

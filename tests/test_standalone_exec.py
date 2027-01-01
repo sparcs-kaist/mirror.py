@@ -5,16 +5,17 @@ Covers:
 - standalone path does NOT call save_stat_data or generate_and_save_web_status
 - on_sync_done short-circuit does not call Package.set_status
 """
+
 from unittest.mock import MagicMock
 
 import pytest
 
 import mirror
 import mirror.config
-import mirror.sync
 import mirror.socket.worker as worker_module
-from mirror.sync import set_standalone_mode, get_standalone_result
-
+import mirror.sync
+from mirror.sync import get_standalone_result, set_standalone_mode
+from mirror.sync.local import execute as execute_local
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -56,6 +57,7 @@ def packages_with_pkg(monkeypatch, fake_package):
 # ---------------------------------------------------------------------------
 # Test: execute_command standalone branch — happy path
 # ---------------------------------------------------------------------------
+
 
 def test_execute_command_standalone_returns_finished_status(monkeypatch):
     """In standalone mode, execute_command must return status='finished' with the correct rc."""
@@ -126,26 +128,22 @@ def test_execute_command_standalone_failure_rc(monkeypatch):
 # Test: get_standalone_result populated by on_sync_done short-circuit
 # ---------------------------------------------------------------------------
 
-def test_standalone_result_recorded_on_success(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done in standalone mode must record (True, 0) for a successful sync."""
+
+@pytest.mark.parametrize("success,code", [(True, 0), (False, 3)])
+def test_standalone_records_result_without_daemon_writes(monkeypatch, packages_with_pkg, fake_package, success, code):
     set_standalone_mode(True)
     monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
+    save_stat = MagicMock()
+    save_web = MagicMock()
+    monkeypatch.setattr(mirror.config, "save_stat_data", save_stat)
+    monkeypatch.setattr(mirror.config, "generate_and_save_web_status", save_web)
 
-    mirror.sync.on_sync_done(fake_package.pkgid, success=True, returncode=0)
+    mirror.sync.on_sync_done(fake_package.pkgid, success=success, returncode=code)
 
-    result = get_standalone_result(fake_package.pkgid)
-    assert result == (True, 0)
-
-
-def test_standalone_result_recorded_on_failure(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done in standalone mode must record (False, rc) for a failed sync."""
-    set_standalone_mode(True)
-    monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
-
-    mirror.sync.on_sync_done(fake_package.pkgid, success=False, returncode=3)
-
-    result = get_standalone_result(fake_package.pkgid)
-    assert result == (False, 3)
+    assert get_standalone_result(fake_package.pkgid) == (success, code)
+    save_stat.assert_not_called()
+    save_web.assert_not_called()
+    fake_package.set_status.assert_not_called()
 
 
 def test_get_standalone_result_returns_none_for_unknown_pkgid():
@@ -174,64 +172,9 @@ def test_set_standalone_mode_true_clears_stale_results(monkeypatch, packages_wit
 
 
 # ---------------------------------------------------------------------------
-# Test: standalone path does NOT call save_stat_data or generate_and_save_web_status
-# ---------------------------------------------------------------------------
-
-def test_standalone_does_not_call_save_stat_data(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done short-circuit must not call mirror.config.save_stat_data."""
-    set_standalone_mode(True)
-    monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
-
-    def _forbid_save_stat():
-        raise AssertionError("save_stat_data must not be called in standalone mode")
-
-    monkeypatch.setattr(mirror.config, "save_stat_data", _forbid_save_stat)
-
-    # Must not raise.
-    mirror.sync.on_sync_done(fake_package.pkgid, success=True, returncode=0)
-
-
-def test_standalone_does_not_call_generate_and_save_web_status(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done short-circuit must not call generate_and_save_web_status."""
-    set_standalone_mode(True)
-    monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
-
-    def _forbid_web_status(*a, **kw):
-        raise AssertionError("generate_and_save_web_status must not be called in standalone mode")
-
-    monkeypatch.setattr(mirror.config, "generate_and_save_web_status", _forbid_web_status, raising=False)
-
-    # Must not raise.
-    mirror.sync.on_sync_done(fake_package.pkgid, success=True, returncode=0)
-
-
-# ---------------------------------------------------------------------------
-# Test: on_sync_done short-circuit does not call Package.set_status
-# ---------------------------------------------------------------------------
-
-def test_standalone_on_sync_done_does_not_call_set_status(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done in standalone mode must NOT call package.set_status."""
-    set_standalone_mode(True)
-    monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
-
-    mirror.sync.on_sync_done(fake_package.pkgid, success=True, returncode=0)
-
-    fake_package.set_status.assert_not_called()
-
-
-def test_standalone_on_sync_done_does_not_call_set_status_on_failure(monkeypatch, packages_with_pkg, fake_package):
-    """on_sync_done short-circuit must not call set_status even when sync fails."""
-    set_standalone_mode(True)
-    monkeypatch.setattr("mirror.plugin.get_record", lambda synctype: None)
-
-    mirror.sync.on_sync_done(fake_package.pkgid, success=False, returncode=1)
-
-    fake_package.set_status.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
 # Test: execute_command standalone branch calls run_foreground with correct args
 # ---------------------------------------------------------------------------
+
 
 def test_execute_command_standalone_passes_log_path(monkeypatch, tmp_path):
     """execute_command in standalone mode must pass log_path as a Path to run_foreground."""
@@ -256,6 +199,7 @@ def test_execute_command_standalone_passes_log_path(monkeypatch, tmp_path):
     )
 
     from pathlib import Path
+
     assert captured["log_path"] == Path(log_file)
 
 
@@ -286,6 +230,7 @@ def test_execute_command_standalone_no_log_path_passes_none(monkeypatch):
 # Test: non-standalone path is not affected
 # ---------------------------------------------------------------------------
 
+
 def test_non_standalone_execute_command_requires_uid_gid():
     """With standalone mode off, execute_command must still require uid and gid."""
     set_standalone_mode(False)
@@ -297,3 +242,23 @@ def test_non_standalone_execute_command_requires_uid_gid():
             uid=None,
             gid=None,
         )
+
+
+@pytest.mark.parametrize("destination_kind", ["missing", "file", "empty"])
+def test_local_sync_rejects_non_directory_destination(tmp_path, destination_kind):
+    """Local sync must fail when dst is absent or is not a directory."""
+    destination = tmp_path / "destination"
+    if destination_kind == "file":
+        destination.write_text("not a directory")
+    dst = "" if destination_kind == "empty" else str(destination)
+    package = MagicMock()
+    package.pkgid = "local-test"
+    package.name = "local-test"
+    package.synctype = "local"
+    package.settings.dst = dst
+    logger = MagicMock()
+    set_standalone_mode(True)
+
+    execute_local(package, logger)
+
+    assert get_standalone_result(package.pkgid) == (False, None)

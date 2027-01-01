@@ -1,7 +1,8 @@
 """Worker log redirect: subprocess streams go to log file when log_path is set."""
+
+import os
 import subprocess
 import time
-import os
 
 from mirror.worker import process
 

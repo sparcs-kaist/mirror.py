@@ -2,8 +2,8 @@ import copy
 
 import pytest
 
-from mirror.structure import Config
 import mirror.config.config
+from mirror.structure import Config
 
 
 class TestSocketSettingsFromDict:

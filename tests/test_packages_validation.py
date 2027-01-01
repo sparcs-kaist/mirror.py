@@ -1,11 +1,12 @@
 """Packages.__init__ must reject pkgids that collide with reserved attributes."""
+
 import pytest
 
 from mirror.structure import Packages
 
 
 def test_reserved_attribute_pkgid_rejected():
-    for bad in ["get", "items", "keys", "values", "to_dict", "_keys"]:
+    for bad in ["get", "items", "keys", "values", "to_dict", "_keys", "lists", "mirrorname", "lastupdate"]:
         with pytest.raises(ValueError, match="Invalid package id"):
             Packages({bad: {}})
 
@@ -32,8 +33,15 @@ def test_packages_class_definition_does_not_apply_dataclass_decorator():
     We verify the explicit __init__ is the one Packages defines.
     """
     import inspect
+
     sig = inspect.signature(Packages.__init__)
     params = list(sig.parameters)
     assert params == ["self", "pkgs"], (
         f"Packages.__init__ should be the explicit one taking pkgs; got {params}"
     )
+
+
+@pytest.mark.parametrize("pkgid", ["", "  "])
+def test_blank_package_id_rejected(pkgid: str) -> None:
+    with pytest.raises(ValueError, match="Invalid package id"):
+        Packages({pkgid: {"id": pkgid}})

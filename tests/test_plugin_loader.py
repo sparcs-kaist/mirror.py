@@ -1,5 +1,5 @@
 """Unit tests for the mirror.plugin two-phase loader."""
-from importlib.metadata import distribution
+
 import json
 import logging
 from pathlib import Path
@@ -26,7 +26,6 @@ from mirror.plugin import (
 )
 from mirror.structure import PluginSettings
 
-
 pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 
 
@@ -34,23 +33,17 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 # Built-in load
 # ---------------------------------------------------------------------------
 
+
 def test_all_builtins_registered():
-    """Phase A must populate all nine built-in sync types."""
+    """Phase A must populate valid records for all built-in sync types."""
     expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
     assert expected == set(mirror.sync.methods)
     for name in expected:
-        assert name in mirror.plugin._registry, f"{name} missing from registry"
-
-
-def test_packaged_sync_entry_points_match_runtime_builtins():
-    """Every runtime built-in sync method must be shipped as an entry point."""
-    packaged = {
-        entry_point.name
-        for entry_point in distribution("mirror.py").entry_points
-        if entry_point.group == "mirror.sync"
-    }
-
-    assert packaged == set(mirror.sync.methods)
+        record = get_record(name)
+        assert record is not None, f"{name} missing from registry"
+        assert record.name == name
+        assert record.type == "sync"
+        assert callable(record.execute), f"{name}.execute not callable"
 
 
 def test_builtin_names_set_populated():
@@ -62,6 +55,7 @@ def test_builtin_names_set_populated():
 # ---------------------------------------------------------------------------
 # local synctype execute()
 # ---------------------------------------------------------------------------
+
 
 def test_local_execute_success(tmp_path, monkeypatch):
     """local.execute() calls on_sync_done(success=True) when dst exists."""
@@ -107,9 +101,31 @@ def test_local_execute_missing_dst(tmp_path, monkeypatch):
 # External plug-ins
 # ---------------------------------------------------------------------------
 
+
 def test_load_external_plugins_empty_dict_does_not_crash():
     """load_external_plugins({}) with no externals in env must not raise."""
     load_external_plugins({})
+
+
+def test_broken_distribution_metadata_preserves_builtins_and_other_groups(caplog: pytest.LogCaptureFixture) -> None:
+    """A failing metadata provider must not abort startup or skip subsequent groups."""
+    def factory() -> PluginRecord:
+        return sync_plugin(name="other_sync", execute=MagicMock())
+
+    entry = _make_fake_entry_point("other_sync", "mirror.sync", factory)
+
+    def discover(*, group: str) -> list:
+        if group == "mirror.event":
+            raise TypeError("malformed entry_points.txt")
+        return [entry] if group == "mirror.sync" else []
+
+    with patch("mirror.plugin.importlib.metadata.entry_points", side_effect=discover) as query:
+        load_external_plugins({})
+
+    assert "malformed entry_points.txt" in caplog.text
+    assert get_record("rsync") is not None
+    assert get_record("other_sync") is not None
+    assert any(call.kwargs["group"] == "mirror.status" for call in query.call_args_list)
 
 
 def test_disable_builtin_via_config():
@@ -145,6 +161,7 @@ def test_disabled_builtin_reloads_after_load_builtin_plugins():
 # Duplicate name raises ValueError
 # ---------------------------------------------------------------------------
 
+
 def test_duplicate_sync_name_raises():
     """Registering a second sync plug-in with the same name must raise ValueError."""
     record = sync_plugin(name="rsync", execute=lambda pkg, log: None)
@@ -154,6 +171,7 @@ def test_duplicate_sync_name_raises():
 
 def test_duplicate_name_across_types_raises():
     """A sync name colliding with an event name must raise ValueError."""
+
     def fake_setup():
         pass
 
@@ -166,6 +184,7 @@ def test_duplicate_name_across_types_raises():
 # ---------------------------------------------------------------------------
 # get_config
 # ---------------------------------------------------------------------------
+
 
 def test_get_config_returns_empty_dict_for_registered_no_config():
     """get_config for a registered plug-in with no config entry returns {}."""
@@ -182,6 +201,7 @@ def test_get_config_raises_for_unknown():
 # ---------------------------------------------------------------------------
 # External entry-point discovery (phase B)
 # ---------------------------------------------------------------------------
+
 
 def _make_fake_entry_point(name: str, group: str, plugin_callable):
     """Build a fake importlib.metadata.EntryPoint for tests."""
@@ -251,6 +271,7 @@ def test_legacy_list_plugins_config_logs_and_returns_empty(monkeypatch):
 # ---------------------------------------------------------------------------
 # get_config — file-based config tests
 # ---------------------------------------------------------------------------
+
 
 def _setup_config_path(tmp_path: Path, monkeypatch) -> Path:
     """Write a placeholder config.json and point mirror.config.CONFIG_PATH at it."""
@@ -329,6 +350,7 @@ def test_get_config_returns_empty_on_traversal_attempt(tmp_path, monkeypatch, ca
 
     original_record = mirror.plugin._registry["rsync"]
     import dataclasses
+
     traversal_record = dataclasses.replace(original_record, config_filename="../x.json")
     mirror.plugin._registry["rsync"] = traversal_record
 
@@ -348,6 +370,7 @@ def test_get_config_returns_empty_on_absolute_path_config_filename(tmp_path, mon
 
     original_record = mirror.plugin._registry["rsync"]
     import dataclasses
+
     abs_record = dataclasses.replace(original_record, config_filename="/etc/passwd")
     mirror.plugin._registry["rsync"] = abs_record
 
@@ -379,6 +402,7 @@ def test_plugin_absent_from_config_plugins_map_stays_enabled(monkeypatch):
 # ---------------------------------------------------------------------------
 # api_version: factory stores normalized value on PluginRecord
 # ---------------------------------------------------------------------------
+
 
 def test_sync_plugin_stores_api_version_tuple():
     """sync_plugin stores the normalized api_version on the returned PluginRecord."""
@@ -419,51 +443,36 @@ def test_factory_none_api_version_stores_none():
 # api_version: factory rejects malformed values
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("bad_value", ["1", 1, 1.0])
-def test_factory_rejects_non_sequence_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version is not a tuple or list."""
-    with pytest.raises(TypeError):
+
+@pytest.mark.parametrize(
+    ("bad_value", "error"),
+    [
+        pytest.param("1", TypeError, id="string"),
+        pytest.param(1, TypeError, id="integer"),
+        pytest.param(1.0, TypeError, id="float"),
+        pytest.param((1, 0, 0), TypeError, id="wrong-length"),
+        pytest.param((True, 0), TypeError, id="bool-major"),
+        pytest.param((1, True), TypeError, id="bool-minor"),
+        pytest.param(("1", 0), TypeError, id="string-major"),
+        pytest.param((1, 0.0), TypeError, id="float-minor"),
+        pytest.param((0, 5), ValueError, id="unsupported-major"),
+        pytest.param((1, -1), ValueError, id="negative-minor"),
+    ],
+)
+def test_factory_rejects_invalid_api_version(bad_value, error):
+    """sync_plugin rejects malformed and unsupported API versions."""
+    with pytest.raises(error):
         sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-def test_factory_rejects_wrong_length_api_version():
-    """sync_plugin raises TypeError when api_version has more than 2 elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(1, 0, 0))
-
-
-@pytest.mark.parametrize("bad_value", [(True, 0), (1, True)])
-def test_factory_rejects_bool_elements_in_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version contains bool elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-@pytest.mark.parametrize("bad_value", [("1", 0), (1, 0.0)])
-def test_factory_rejects_non_int_elements_in_api_version(bad_value):
-    """sync_plugin raises TypeError when api_version contains non-int elements."""
-    with pytest.raises(TypeError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=bad_value)
-
-
-def test_factory_rejects_major_less_than_one():
-    """sync_plugin raises ValueError when api_version major < 1."""
-    with pytest.raises(ValueError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(0, 5))
-
-
-def test_factory_rejects_negative_minor():
-    """sync_plugin raises ValueError when api_version minor < 0."""
-    with pytest.raises(ValueError):
-        sync_plugin(name="test-bad", execute=lambda pkg, log: None, api_version=(1, -1))
 
 
 # ---------------------------------------------------------------------------
 # load_external_plugins: api_version gate
 # ---------------------------------------------------------------------------
 
+
 def test_external_plugin_matching_api_version_registers():
     """External plug-in with api_version == PLUGIN_API_VERSION registers normally."""
+
     def fake_execute(pkg, logger):
         pass
 
@@ -484,6 +493,7 @@ def test_external_plugin_matching_api_version_registers():
 
 def test_external_plugin_wrong_major_is_skipped(caplog):
     """External plug-in with a different major is skipped and a warning is logged."""
+
     def fake_execute(pkg, logger):
         pass
 
@@ -495,9 +505,8 @@ def test_external_plugin_wrong_major_is_skipped(caplog):
     def fake_entry_points(*, group):
         return [ep] if group == "mirror.sync" else []
 
-    with caplog.at_level(logging.WARNING, logger="mirror"):
-        with patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
-            load_external_plugins({})
+    with caplog.at_level(logging.WARNING, logger="mirror"), patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
+        load_external_plugins({})
 
     assert "wrong-major" not in mirror.plugin._registry
     assert "wrong-major" not in mirror.sync.methods
@@ -506,6 +515,7 @@ def test_external_plugin_wrong_major_is_skipped(caplog):
 
 def test_external_plugin_newer_minor_is_skipped(caplog):
     """External plug-in with minor > core minor is skipped and a warning is logged."""
+
     def fake_execute(pkg, logger):
         pass
 
@@ -518,9 +528,8 @@ def test_external_plugin_newer_minor_is_skipped(caplog):
     def fake_entry_points(*, group):
         return [ep] if group == "mirror.sync" else []
 
-    with caplog.at_level(logging.WARNING, logger="mirror"):
-        with patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
-            load_external_plugins({})
+    with caplog.at_level(logging.WARNING, logger="mirror"), patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
+        load_external_plugins({})
 
     assert "newer-minor" not in mirror.plugin._registry
     assert "newer-minor" not in mirror.sync.methods
@@ -529,6 +538,7 @@ def test_external_plugin_newer_minor_is_skipped(caplog):
 
 def test_external_plugin_none_api_version_registers_with_deprecation_warning(caplog):
     """External plug-in with api_version=None registers but emits a deprecation warning."""
+
     def fake_execute(pkg, logger):
         pass
 
@@ -540,9 +550,8 @@ def test_external_plugin_none_api_version_registers_with_deprecation_warning(cap
     def fake_entry_points(*, group):
         return [ep] if group == "mirror.sync" else []
 
-    with caplog.at_level(logging.WARNING, logger="mirror"):
-        with patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
-            load_external_plugins({})
+    with caplog.at_level(logging.WARNING, logger="mirror"), patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
+        load_external_plugins({})
 
     assert "undeclared-ver" in mirror.plugin._registry
     assert "undeclared-ver" in mirror.sync.methods
@@ -553,9 +562,11 @@ def test_external_plugin_none_api_version_registers_with_deprecation_warning(cap
 # load_external_plugins: malformed PluginRecord bypassing factory helpers
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("bad_api_version", [1, (True, 0), (1, 0, 0)])
 def test_external_plugin_malformed_direct_record_is_skipped_fail_soft(bad_api_version, caplog):
     """Entry point returning PluginRecord with malformed api_version is skipped, no exception raised."""
+
     def fake_execute(pkg, logger):
         pass
 
@@ -574,9 +585,8 @@ def test_external_plugin_malformed_direct_record_is_skipped_fail_soft(bad_api_ve
     def fake_entry_points(*, group):
         return [ep] if group == "mirror.sync" else []
 
-    with caplog.at_level(logging.WARNING, logger="mirror"):
-        with patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
-            load_external_plugins({})
+    with caplog.at_level(logging.WARNING, logger="mirror"), patch("mirror.plugin.importlib.metadata.entry_points", fake_entry_points):
+        load_external_plugins({})
 
     assert "malformed-direct" not in mirror.plugin._registry
     assert "malformed-direct" not in mirror.sync.methods

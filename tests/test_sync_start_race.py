@@ -1,13 +1,12 @@
 """Sync start race rejection + leak-free cleanup on early failure."""
+
 import threading
-import time
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-import mirror
-from mirror.sync import start
 import mirror.sync as sync_mod
+from mirror.sync import start
 
 pytestmark = pytest.mark.usefixtures("clean_sync_state", "mock_mirror_log")
 
@@ -30,14 +29,16 @@ def _make_pkg(pkgid: str = "race"):
 def test_concurrent_start_rejects_second_call():
     pkg = _make_pkg("race1")
     started_event = threading.Event()
-    results = []
-    results_lock = threading.Lock()
+    release_event = threading.Event()
+    runners = []
 
     def block_execute(*a, **kw):
+        runners.append(threading.current_thread())
         started_event.set()
-        time.sleep(0.3)
+        release_event.wait(timeout=5.0)
 
     import mirror.plugin
+
     fake_record = MagicMock()
     fake_record.execute = MagicMock(side_effect=block_execute)
     fake_record.on_sync_done = None
@@ -48,32 +49,33 @@ def test_concurrent_start_rejects_second_call():
          patch.object(mirror, "sync", sync_mod):
         mk.return_value = MagicMock(handlers=[])
 
-        # Start thread 1 and wait until it is executing (i.e., status is SYNC).
-        start(pkg)
-        with results_lock:
-            results.append("started")
-
-        started_event.wait(timeout=2.0)
-
-        # Now thread 1's _runner is inside execute; try to start again.
         try:
             start(pkg)
-            with results_lock:
-                results.append("started_again")
-        except RuntimeError as e:
-            with results_lock:
-                results.append(f"rejected: {e}")
-
-        # Wait for the background thread to finish.
-        time.sleep(0.5)
-
-    assert "started" in results
-    assert any(r.startswith("rejected:") for r in results), results
+            assert started_event.wait(timeout=2.0), "sync runner thread did not start"
+            with pytest.raises(RuntimeError, match="already in progress"):
+                start(pkg)
+        finally:
+            release_event.set()
+            for runner in runners:
+                runner.join(timeout=2.0)
+                assert not runner.is_alive(), "sync runner thread did not finish"
+        assert not sync_mod.is_preparing(pkg.pkgid)
 
 
 def test_status_error_when_execute_raises_immediately():
     pkg = _make_pkg("race2")
+    error_status = threading.Event()
+    runners = []
+
+    def set_status(status, logfile=None) -> None:
+        pkg.status = status
+        if status == "ERROR":
+            runners.append(threading.current_thread())
+            error_status.set()
+
+    pkg.set_status.side_effect = set_status
     import mirror.plugin
+
     fake_record = MagicMock()
     fake_record.execute = MagicMock(side_effect=RuntimeError("boom"))
     fake_record.on_sync_done = None
@@ -90,10 +92,14 @@ def test_status_error_when_execute_raises_immediately():
          patch.object(mirror, "sync", sync_mod):
         mk.return_value = MagicMock(handlers=[])
         start(pkg)
-        # Give the daemon thread a moment to fail.
-        time.sleep(0.2)
+        assert error_status.wait(timeout=2.0), (
+            "execute failure did not transition to ERROR"
+        )
+        runner, = runners
+        runner.join(timeout=2.0)
+        assert not runner.is_alive()
+        assert not sync_mod.is_preparing(pkg.pkgid)
 
-    # After execute raises, on_sync_done is called which transitions status to ERROR.
     assert pkg.status == "ERROR", (
         f"expected status ERROR after execute failure, got {pkg.status!r}"
     )

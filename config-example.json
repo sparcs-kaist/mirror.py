@@ -60,9 +60,9 @@
             "settings": {
                 "hidden": false,
                 "src": "",
-                "dst": "/mirror/var/www"
-            },
-            "options": {}
+                "dst": "/mirror/var/www",
+                "options": {}
+            }
         },
         "debian": {
             "name": "Debian",
@@ -85,7 +85,7 @@
                 "src": "rsync://syncproxy2.wna.debian.org/debian",
                 "dst": "/srv/ftp/debian",
                 "options": {
-                    "username": "",
+                    "user": "",
                     "password": "",
                     "include": "",
                     "exclude": "",
@@ -110,7 +110,7 @@
                 "src": "rsync://msync.rockylinux.org/rocky-linux",
                 "dst": "/srv/ftp/rocky-linux",
                 "options": {
-                    "username": "",
+                    "user": "",
                     "password": "",
                     "ffts": true,
                     "fftsfile": "fullfiletimelist-rocky"

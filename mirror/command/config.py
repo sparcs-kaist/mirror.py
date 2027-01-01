@@ -1,5 +1,4 @@
 import sys
-from typing import Optional
 
 import click
 from prompt_toolkit.formatted_text import FormattedText
@@ -9,7 +8,7 @@ import mirror
 import mirror.socket.master
 
 
-def _resolve_master_socket(explicit: Optional[str]) -> str:
+def _resolve_master_socket(explicit: str | None) -> str:
     """Resolve the master socket path without invoking ``mirror.config.load``.
 
     Falls back through: explicit ``--socket`` flag, runtime metadata file
@@ -49,7 +48,7 @@ def config_group() -> None:
     "--timeout", default=30, type=int, show_default=True,
     help="Seconds to wait for the master daemon to apply the reload.",
 )
-def reload_cmd(socket_path: Optional[str], timeout: int) -> None:
+def reload_cmd(socket_path: str | None, timeout: int) -> None:
     """Request the running master daemon to reload its config."""
     sock = _resolve_master_socket(socket_path)
     if not mirror.socket.master.is_master_running(socket_path=sock):
@@ -61,10 +60,10 @@ def reload_cmd(socket_path: Optional[str], timeout: int) -> None:
     try:
         with mirror.socket.master.MasterClient(socket_path=sock) as client:
             result = client.reload(timeout=float(timeout))
-    except Exception as exc:
-        print_formatted_text(FormattedText([
-            ("class:error", f"[ERROR] Reload RPC failed: {exc}")
-        ]))
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        print_formatted_text(
+            FormattedText([("class:error", f"[ERROR] Reload RPC failed: {exc}")])
+        )
         sys.exit(1)
 
     if not isinstance(result, dict) or result.get("status") != "ok":
@@ -74,12 +73,12 @@ def reload_cmd(socket_path: Optional[str], timeout: int) -> None:
         ]))
         sys.exit(1)
 
-    print_formatted_text(FormattedText([
-        ("class:success",
-         f"[OK] Reloaded in {result.get('duration_seconds', 0):.2f}s. "
-         f"added={result.get('added', [])} removed={result.get('removed', [])} "
-         f"modified={result.get('modified', [])}")
-    ]))
+    summary = (
+        f"[OK] Reloaded in {result.get('duration_seconds', 0):.2f}s. "
+        f"added={result.get('added', [])} removed={result.get('removed', [])} "
+        f"modified={result.get('modified', [])}"
+    )
+    print_formatted_text(FormattedText([("class:success", summary)]))
     for warn in result.get("warnings", []):
         print_formatted_text(FormattedText([("class:warning", f"[WARN] {warn}")]))
     sys.exit(0)

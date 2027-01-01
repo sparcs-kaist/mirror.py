@@ -26,11 +26,7 @@ def request(**updates: object) -> apt_mirror2.RepositoryRequest:
     return apt_mirror2.RepositoryRequest(**values)
 
 
-def release(
-    components: str = "main contrib",
-    architectures: str = "amd64 arm64 all",
-    indexes: tuple[str, ...] = (),
-) -> bytes:
+def release(components: str = "main contrib", architectures: str = "amd64 arm64 all", indexes: tuple[str, ...] = ()) -> bytes:
     hashes = "".join(f" deadbeef 1 {path}\n" for path in indexes)
     return (
         f"Components: {components}\n"
@@ -58,9 +54,7 @@ def test_parse_release_handles_folded_selection_fields() -> None:
     assert metadata.architectures == ("amd64", "arm64", "all")
 
 
-def test_resolve_normal_repository_discovers_all_dimensions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_normal_repository_discovers_all_dimensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/",
         "dst": "debian",
@@ -89,9 +83,7 @@ def test_resolve_normal_repository_discovers_all_dimensions(
     assert resolved.flat is False
 
 
-def test_auto_flat_detection_uses_direct_package_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auto_flat_detection_uses_direct_package_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/flat/",
         "dst": "flat",
@@ -115,9 +107,7 @@ def test_auto_flat_detection_uses_direct_package_index(
     listing.assert_not_called()
 
 
-def test_explicit_flat_requires_release_before_native(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_explicit_flat_requires_release_before_native(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/flat/",
         "dst": "flat",
@@ -136,9 +126,7 @@ def test_explicit_flat_requires_release_before_native(
         apt_mirror2.resolve_repository(raw, tmp_path)
 
 
-def test_auto_flat_source_only_emits_no_binary_arch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auto_flat_source_only_emits_no_binary_arch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/flat/",
         "dst": "flat",
@@ -160,9 +148,7 @@ def test_auto_flat_source_only_emits_no_binary_arch(
 
 
 @pytest.mark.parametrize("field", ["section", "arch"])
-def test_flat_rejects_section_and_arch(
-    field: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_flat_rejects_section_and_arch(field: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/flat/",
         "dst": "flat",
@@ -181,9 +167,7 @@ def test_flat_rejects_section_and_arch(
         apt_mirror2.resolve_repository(raw, tmp_path)
 
 
-def test_auto_discovery_refuses_distribution_shrink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auto_discovery_refuses_distribution_shrink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "debian/dists/bookworm").mkdir(parents=True)
     raw = {
         "src": "https://repo.example/",
@@ -205,9 +189,7 @@ def test_auto_discovery_refuses_distribution_shrink(
         apt_mirror2.resolve_repository(raw, tmp_path)
 
 
-def test_auto_discovery_rejects_unsafe_release_selections(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auto_discovery_rejects_unsafe_release_selections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "https://repo.example/",
         "dst": "debian",
@@ -225,9 +207,7 @@ def test_auto_discovery_rejects_unsafe_release_selections(
         apt_mirror2.resolve_repository(raw, tmp_path)
 
 
-def test_ftp_normal_layout_skips_absent_root_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ftp_normal_layout_skips_absent_root_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {
         "src": "ftp://repo.example/debian/",
         "dst": "debian",
@@ -247,9 +227,7 @@ def test_ftp_normal_layout_skips_absent_root_release(
     assert read.call_args.args[1] == "dists/bookworm"
 
 
-def test_read_release_falls_back_only_when_inrelease_is_missing(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_release_falls_back_only_when_inrelease_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     req = request()
     calls: list[str] = []
 
@@ -276,13 +254,11 @@ def test_bad_inrelease_does_not_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
     fetch.assert_called_once()
 
 
-def test_missing_release_signature_is_not_treated_as_missing_distribution(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_missing_release_signature_is_not_treated_as_missing_distribution(monkeypatch: pytest.MonkeyPatch) -> None:
     req = request(check_gpg=True, keyrings=("/keys/repository.gpg",))
 
     def fetch(_request: object, relative: str) -> bytes:
-        if relative.endswith("InRelease") or relative.endswith("Release.gpg"):
+        if relative.endswith(("InRelease", "Release.gpg")):
             raise apt_mirror2.ResourceMissing("missing")
         return release()
 
@@ -345,9 +321,7 @@ def test_ftp_550_is_missing_only_for_inrelease(monkeypatch: pytest.MonkeyPatch) 
         apt_mirror2._ftp_fetch(req, "dists/bookworm/Release")
 
 
-def test_ftp_listing_streams_with_total_entry_bound(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ftp_listing_streams_with_total_entry_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     ftp = MagicMock()
     ftp.encoding = "utf-8"
     connection = MagicMock()
@@ -370,9 +344,7 @@ def test_ftp_listing_streams_with_total_entry_bound(
     assert connection.recv.call_count == 2
 
 
-def test_ftp_listing_checks_deadline_between_chunks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ftp_listing_checks_deadline_between_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     ftp = MagicMock()
     ftp.encoding = "utf-8"
     connection = MagicMock()

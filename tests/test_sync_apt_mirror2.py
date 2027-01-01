@@ -36,6 +36,30 @@ def repository(**updates: object) -> dict:
     return value
 
 
+def _worker_payload(destination: Path) -> dict[str, object]:
+    return {
+        "dst": str(destination),
+        "nthreads": 8,
+        "limit_rate": None,
+        "repositories": [repository()],
+    }
+
+
+def _resolved_repository() -> mirror.sync.apt_mirror2.ResolvedRepository:
+    return mirror.sync.apt_mirror2.ResolvedRepository(
+        "https://repo.example/",
+        "repo",
+        ("./",),
+        (),
+        ("all",),
+        False,
+        True,
+        True,
+        False,
+        (),
+    )
+
+
 def test_build_payload_supports_multiple_repositories_and_defaults() -> None:
     package = make_package(
         {
@@ -201,24 +225,20 @@ def test_render_config_uses_unlimited_rate_and_source_only(tmp_path: Path) -> No
     assert "\ndeb " not in config
 
 
-def test_run_payload_cleans_private_config_on_success_and_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    payload = {
-        "dst": str(tmp_path),
-        "nthreads": 8,
-        "limit_rate": None,
-        "repositories": [repository()],
-    }
-    resolved = mirror.sync.apt_mirror2.ResolvedRepository(
-        "https://repo.example/", "repo", ("./",), (), ("all",), False, True, True, False, ()
+@pytest.mark.parametrize("returncode", [0, 7])
+def test_run_payload_cleans_private_config_on_success_and_nonzero_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
+    payload = _worker_payload(tmp_path)
+    resolved = _resolved_repository()
+    monkeypatch.setattr(
+        mirror.sync.apt_mirror2,
+        "resolve_repository",
+        lambda raw, dst: resolved,
     )
-    monkeypatch.setattr(mirror.sync.apt_mirror2, "resolve_repository", lambda raw, dst: resolved)
     processes: list[MagicMock] = []
 
     def create_process(command: list[str]) -> MagicMock:
         process = MagicMock()
-        process.wait.return_value = 7
+        process.wait.return_value = returncode
         processes.append(process)
         config_path = Path(command[-1])
         assert config_path.is_file()
@@ -228,14 +248,65 @@ def test_run_payload_cleans_private_config_on_success_and_failure(
 
     monkeypatch.setattr(mirror.sync.apt_mirror2.subprocess, "Popen", create_process)
 
-    assert mirror.sync.apt_mirror2.run_payload(payload) == 7
+    assert mirror.sync.apt_mirror2.run_payload(payload) == returncode
     assert not list(tmp_path.glob(".mirror-apt-mirror2-*"))
     assert processes
+    assert mirror.sync.apt_mirror2._ACTIVE_PROCESS is None
 
 
-def test_run_payload_rejects_existing_destination_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_payload_cleans_private_config_when_process_start_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _worker_payload(tmp_path)
+    resolved = _resolved_repository()
+    monkeypatch.setattr(
+        mirror.sync.apt_mirror2,
+        "resolve_repository",
+        lambda raw, dst: resolved,
+    )
+    monkeypatch.setattr(
+        mirror.sync.apt_mirror2.subprocess,
+        "Popen",
+        MagicMock(side_effect=OSError("cannot execute")),
+    )
+
+    with pytest.raises(
+        mirror.sync.apt_mirror2.AptMirrorError,
+        match="could not be started",
+    ):
+        mirror.sync.apt_mirror2.run_payload(payload)
+
+    assert not list(tmp_path.glob(".mirror-apt-mirror2-*"))
+    assert mirror.sync.apt_mirror2._ACTIVE_PROCESS is None
+
+
+@pytest.mark.parametrize(
+    "wait_error",
+    [RuntimeError("wait failed"), SystemExit(128 + signal.SIGTERM)],
+    ids=["wait-exception", "handled-termination"],
+)
+def test_run_payload_cleans_private_config_when_wait_is_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_error: BaseException) -> None:
+    payload = _worker_payload(tmp_path)
+    resolved = _resolved_repository()
+    process = MagicMock()
+    process.wait.side_effect = wait_error
+    monkeypatch.setattr(
+        mirror.sync.apt_mirror2,
+        "resolve_repository",
+        lambda raw, dst: resolved,
+    )
+    monkeypatch.setattr(
+        mirror.sync.apt_mirror2.subprocess,
+        "Popen",
+        MagicMock(return_value=process),
+    )
+
+    with pytest.raises(type(wait_error), match=str(wait_error)):
+        mirror.sync.apt_mirror2.run_payload(payload)
+
+    assert not list(tmp_path.glob(".mirror-apt-mirror2-*"))
+    assert mirror.sync.apt_mirror2._ACTIVE_PROCESS is None
+
+
+def test_run_payload_rejects_existing_destination_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     destination = tmp_path / "mirror"
@@ -267,6 +338,19 @@ def test_terminate_child_escalates_after_two_seconds(monkeypatch: pytest.MonkeyP
     process.terminate.assert_called_once()
     process.kill.assert_called_once()
     assert process.wait.call_args_list[0].kwargs == {"timeout": 2}
+
+
+def test_terminate_child_exits_after_graceful_termination(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = MagicMock()
+    process.wait.return_value = 0
+    monkeypatch.setattr(mirror.sync.apt_mirror2, "_ACTIVE_PROCESS", process)
+
+    with pytest.raises(SystemExit, match=str(128 + signal.SIGINT)):
+        mirror.sync.apt_mirror2._terminate_child(signal.SIGINT, None)
+
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once_with(timeout=2)
+    process.kill.assert_not_called()
 
 
 def test_plugin_exposes_apt_mirror2() -> None:

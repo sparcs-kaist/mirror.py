@@ -5,21 +5,20 @@ Two entry points:
   - execute: daemon entry called by the master scheduler when synctype is "ubuntu".
 """
 
-import logging
 import mirror
-import mirror.structure
 import mirror.socket.worker
+import mirror.structure
 import mirror.sync
 import mirror.toolbox
+
+import logging
 import socket
 import subprocess
 import sys
 import time
-
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Sequence
-
 
 UBUNTU_RSYNC_BASE_ARGS: tuple[str, ...] = (
     "--recursive",
@@ -60,12 +59,7 @@ def _validate_trace_path(trace_path: str) -> None:
         raise ValueError(f"trace_path must not contain '..' components, got {trace_path!r}")
 
 
-def build_ubuntu_commands(
-    src: str,
-    dst: Path,
-    extra_rsync_args: Sequence[str] = (),
-    stage1_excludes: Sequence[str] = UBUNTU_STAGE1_EXCLUDES,
-) -> tuple[list[str], list[str]]:
+def build_ubuntu_commands(src: str, dst: Path, extra_rsync_args: Sequence[str] = (), stage1_excludes: Sequence[str] = UBUNTU_STAGE1_EXCLUDES) -> tuple[list[str], list[str]]:
     """Build stage1 and stage2 rsync argv lists for Ubuntu mirroring.
 
     Args:
@@ -77,6 +71,7 @@ def build_ubuntu_commands(
     Returns:
         commands(tuple[list[str], list[str]]): (stage1_argv, stage2_argv).
     """
+    src, dst = mirror.sync.validate_sync_paths("ubuntu", src, dst)
     src_arg = src if src.endswith("/") else src + "/"
     dst_arg = str(dst) if str(dst).endswith("/") else str(dst) + "/"
 
@@ -96,12 +91,7 @@ def build_ubuntu_commands(
     return stage1, stage2
 
 
-def write_trace_file(
-    dst: Path,
-    trace_path: str = UBUNTU_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    now: Optional[datetime] = None,
-) -> Path:
+def write_trace_file(dst: Path, trace_path: str = UBUNTU_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, now: datetime | None = None) -> Path:
     """Write a trace file recording the last successful sync time.
 
     Args:
@@ -126,15 +116,7 @@ def write_trace_file(
     return trace_file
 
 
-def run_standalone(
-    src: str,
-    dst: Path,
-    trace: bool = True,
-    trace_path: str = UBUNTU_TRACE_PATH_DEFAULT,
-    trace_hostname: Optional[str] = None,
-    extra_rsync_args: Sequence[str] = (),
-    stage1_excludes: Sequence[str] = UBUNTU_STAGE1_EXCLUDES,
-) -> None:
+def run_standalone(src: str, dst: Path, trace: bool = True, trace_path: str = UBUNTU_TRACE_PATH_DEFAULT, trace_hostname: str | None = None, extra_rsync_args: Sequence[str] = (), stage1_excludes: Sequence[str] = UBUNTU_STAGE1_EXCLUDES) -> None:
     """Run an Ubuntu two-stage rsync sync directly (standalone, no daemon).
 
     Args:
@@ -150,10 +132,14 @@ def run_standalone(
     Returns:
         None
     """
-    from prompt_toolkit.shortcuts import print_formatted_text
     from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.shortcuts import print_formatted_text
 
-    dst = Path(dst)
+    try:
+        src, dst = mirror.sync.validate_sync_paths("ubuntu", src, dst)
+    except ValueError as exc:
+        print_formatted_text(FormattedText([("class:error", f"[ERROR] Invalid Ubuntu settings: {exc}")]))
+        sys.exit(1)
 
     if not dst.exists():
         print_formatted_text(FormattedText([("class:warning", f"[WARN] Destination {dst} does not exist; creating it.")]))
@@ -168,13 +154,13 @@ def run_standalone(
     )
 
     print_formatted_text(FormattedText([("class:info", f"[INFO] Running stage 1: {' '.join(stage1)}")]))
-    result1 = subprocess.run(stage1)
+    result1 = subprocess.run(stage1, check=False)
     if result1.returncode != 0:
         print_formatted_text(FormattedText([("class:error", f"[ERROR] Stage 1 failed with return code {result1.returncode}")]))
         sys.exit(result1.returncode or 1)
 
     print_formatted_text(FormattedText([("class:info", f"[INFO] Running stage 2: {' '.join(stage2)}")]))
-    result2 = subprocess.run(stage2)
+    result2 = subprocess.run(stage2, check=False)
     if result2.returncode != 0:
         print_formatted_text(FormattedText([("class:error", f"[ERROR] Stage 2 failed with return code {result2.returncode}")]))
         sys.exit(result2.returncode or 1)
@@ -198,7 +184,6 @@ def setup(path: Path, package: "mirror.structure.Package") -> None:
     Returns:
         None
     """
-    pass
 
 
 def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, trigger: str = "auto") -> None:
@@ -214,8 +199,9 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
     pkg_logger.info(f"Starting sync.ubuntu for {package.name}")
 
     try:
-        src = package.settings.src
-        dst = Path(package.settings.dst)
+        src, dst = mirror.sync.validate_sync_paths(
+            "ubuntu", package.settings.src, package.settings.dst
+        )
         opts = package.settings.options
 
         trace = bool(opts.get("trace", True))
@@ -275,15 +261,16 @@ def execute(package: "mirror.structure.Package", pkg_logger: logging.Logger, tri
         pkg_logger.error(e)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
     except Exception as e:
-        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}")
+        pkg_logger.error(f"Sync for {package.pkgid} failed: {e}", exc_info=mirror.debug)
         mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
 
 
-def plugin():
+def plugin() -> "mirror.plugin.PluginRecord":
     """Entry-point factory for the ubuntu sync plug-in.
 
     Returns:
         record(mirror.plugin.PluginRecord): Sync plug-in record exposing execute.
     """
     from mirror.plugin import sync_plugin
+
     return sync_plugin(name="ubuntu", execute=execute)

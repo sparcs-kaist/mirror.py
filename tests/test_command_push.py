@@ -1,10 +1,12 @@
 """Tests for mirror.command.push"""
+
 import importlib
 
 import pytest
 
-push_mod = importlib.import_module("mirror.command.push")
 from mirror.command.push import push
+
+push_mod = importlib.import_module("mirror.command.push")
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +41,7 @@ def test_push_success_no_ssh_env(monkeypatch):
     push("debian", "/dev/null")
 
     assert len(calls) == 1
+    assert calls[0]["pkgid"] == "debian"
     assert calls[0]["extra_args"] == {}
     assert calls[0]["socket_path"] == "/tmp/master.sock"
 
@@ -60,6 +63,7 @@ def test_push_success_with_ssh_env(monkeypatch):
     push("debian", "/dev/null")
 
     assert len(calls) == 1
+    assert calls[0]["pkgid"] == "debian"
     assert calls[0]["extra_args"] == {
         "SSH_ORIGINAL_COMMAND": "ftpsync sync:archive:debian",
         "SSH_CONNECTION": "203.0.113.10 54321 198.51.100.5 22",
@@ -85,6 +89,7 @@ def test_push_rpc_error_exits_3(monkeypatch):
 def test_push_does_not_load_config_or_modify_stat(tmp_path, monkeypatch):
     stat_path = tmp_path / "stat.json"
     stat_path.write_text('{"packages": {"debian": {"lastsync": 123.0}}}')
+    monkeypatch.setattr("mirror.config.STAT_DATA_PATH", stat_path, raising=False)
     before = stat_path.read_text()
 
     monkeypatch.setattr("mirror.config.load", lambda path: (_ for _ in ()).throw(AssertionError("must not load config")))

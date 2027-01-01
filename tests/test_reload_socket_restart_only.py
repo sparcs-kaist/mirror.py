@@ -4,6 +4,7 @@ settings.socket is bound once at daemon startup and must never be updated
 live. A changed socket block must produce a warning and leave mirror.conf.socket
 unchanged.
 """
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -15,10 +16,10 @@ import mirror.config
 import mirror.structure
 import mirror.sync
 
-
 # ---------------------------------------------------------------------------
 # Config builder helpers (mirrors test_perform_reload_diff.py style)
 # ---------------------------------------------------------------------------
+
 
 def _make_pkg_entry(pkgid: str) -> dict:
     return {
@@ -39,12 +40,7 @@ def _make_pkg_entry(pkgid: str) -> dict:
 
 @pytest.fixture
 def make_config(reload_settings_factory):
-    def build_config(
-        tmp_path: Path,
-        packages: dict,
-        socket: dict | None = None,
-        **settings_overrides,
-    ) -> dict:
+    def build_config(tmp_path: Path, packages: dict, socket: dict | None = None, **settings_overrides) -> dict:
         settings = reload_settings_factory(tmp_path, **settings_overrides)
         if socket is not None:
             settings["socket"] = socket
@@ -62,10 +58,12 @@ def make_config(reload_settings_factory):
 # Per-test fixture
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture()
 def socket_env(tmp_path, monkeypatch, make_config):
     """Initialize mirror state with a config that has a socket block."""
     import sys as _sys
+
     _real_toolbox = _sys.modules["mirror.toolbox"]
     monkeypatch.setattr(mirror, "toolbox", _real_toolbox, raising=False)
 
@@ -88,14 +86,24 @@ def socket_env(tmp_path, monkeypatch, make_config):
     monkeypatch.setattr(mirror.config, "SOCKET_PATH", str(tmp_path / "mirror.sock"), raising=False)
     monkeypatch.setattr(mirror, "log", MagicMock(), raising=False)
 
-    mirror.conf = mirror.structure.Config.load_from_dict(initial_cfg)
-    mirror.packages = mirror.structure.Packages(
-        {
-            "pkg-one": {
-                **_make_pkg_entry("pkg-one"),
-                "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+    monkeypatch.setattr(
+        mirror,
+        "conf",
+        mirror.structure.Config.load_from_dict(initial_cfg),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mirror,
+        "packages",
+        mirror.structure.Packages(
+            {
+                "pkg-one": {
+                    **_make_pkg_entry("pkg-one"),
+                    "status": {"status": "UNKNOWN", "statusinfo": {"errorcount": 0, "lastsync": 0.0}},
+                }
             }
-        }
+        ),
+        raising=False,
     )
 
     with mirror.sync._start_lock:
@@ -119,6 +127,7 @@ def socket_env(tmp_path, monkeypatch, make_config):
 # ---------------------------------------------------------------------------
 # Test 1: changed socket block → warning emitted, live socket unchanged
 # ---------------------------------------------------------------------------
+
 
 def test_reload_socket_change_warns_and_keeps_current(socket_env):
     """Changing settings.socket emits a restart-required warning and the live
@@ -154,6 +163,7 @@ def test_reload_socket_change_warns_and_keeps_current(socket_env):
 # ---------------------------------------------------------------------------
 # Test 2: same socket block → no socket-related warning
 # ---------------------------------------------------------------------------
+
 
 def test_reload_same_socket_no_warning(socket_env):
     """Reloading with the identical socket settings produces no socket warning."""

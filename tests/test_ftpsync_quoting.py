@@ -1,4 +1,5 @@
 """Regression tests for ftpsync shell-quoting (Commit 1, finding C1)."""
+
 import shutil
 import subprocess
 from pathlib import Path
@@ -6,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from mirror.sync.ftpsync import _config, _split_rsync_src
-
 
 pytestmark = pytest.mark.usefixtures("stub_ftpsync_conf")
 
@@ -41,12 +41,7 @@ def test_simple_values_round_trip(tmp_path, base_opts, ftpsync_package_factory):
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_command_substitution_is_neutralized(
-    tmp_path,
-    base_opts,
-    monkeypatch,
-    ftpsync_package_factory,
-):
+def test_command_substitution_is_neutralized(tmp_path, base_opts, monkeypatch, ftpsync_package_factory):
     sentinel = tmp_path / "PWNED"
     base_opts["email"] = f'"; touch {sentinel}; #'
     pkg = ftpsync_package_factory(base_opts)
@@ -91,11 +86,7 @@ def test_carriage_return_in_value_raises(base_opts, ftpsync_package_factory):
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_logdir_and_name_can_be_overridden_for_run(
-    tmp_path,
-    base_opts,
-    ftpsync_package_factory,
-):
+def test_logdir_and_name_can_be_overridden_for_run(tmp_path, base_opts, ftpsync_package_factory):
     pkg = ftpsync_package_factory(base_opts)
     log_dir = tmp_path / "ftpsync-runs" / "pkg" / "token"
     conf = _config(pkg, log_dir=log_dir, log_name="pkg-token")
@@ -149,10 +140,7 @@ def test_split_rsync_src_bare_host_without_path_raises():
         _split_rsync_src("rsync.example.org", {})
 
 
-def test_config_accepts_rsync_url_without_path_option(
-    tmp_path,
-    ftpsync_package_factory,
-):
+def test_config_accepts_rsync_url_without_path_option(tmp_path, ftpsync_package_factory):
     pkg = ftpsync_package_factory(
         {"hub": "false"},
         src="rsync://syncproxy2.wna.debian.org/debian",
@@ -164,45 +152,30 @@ def test_config_accepts_rsync_url_without_path_option(
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_mirrorname_uses_config_hostname(
-    tmp_path,
-    base_opts,
-    ftpsync_package_factory,
-):
+def test_mirrorname_uses_config_hostname(tmp_path, base_opts, ftpsync_package_factory):
     pkg = ftpsync_package_factory(base_opts)
     conf = _config(pkg)
     assert _eval_key(conf, "MIRRORNAME", tmp_path) == "ftp.example.org"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_tracehost_defaults_to_config_hostname(
-    tmp_path,
-    base_opts,
-    ftpsync_package_factory,
-):
+def test_tracehost_defaults_to_config_hostname(tmp_path, base_opts, ftpsync_package_factory):
     pkg = ftpsync_package_factory(base_opts)
     conf = _config(pkg)
     assert _eval_key(conf, "TRACEHOST", tmp_path) == "ftp.example.org"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_tracehost_ignores_package_option(
-    tmp_path,
-    base_opts,
-    ftpsync_package_factory,
-):
+def test_tracehost_ignores_package_option(tmp_path, base_opts, ftpsync_package_factory):
     base_opts["tracehost"] = "mirror.override.org"
     pkg = ftpsync_package_factory(base_opts)
     conf = _config(pkg)
     assert _eval_key(conf, "TRACEHOST", tmp_path) == "ftp.example.org"
 
 
-def test_tracehost_omitted_when_hostname_empty(
-    monkeypatch,
-    base_opts,
-    ftpsync_package_factory,
-):
+def test_tracehost_omitted_when_hostname_empty(monkeypatch, base_opts, ftpsync_package_factory):
     import mirror
+
     monkeypatch.setattr(mirror.conf, "hostname", "", raising=False)
     pkg = ftpsync_package_factory(base_opts)
     conf = _config(pkg)

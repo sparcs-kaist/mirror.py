@@ -1,5 +1,5 @@
-import pytest
 import json
+import os
 import queue
 import socket
 import stat
@@ -7,20 +7,22 @@ import tempfile
 import threading
 import time
 import types
-import sys
-import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
 
 import mirror
-from mirror.structure import Config, Package, PackageSettings
+import mirror.socket.base as _base_module
+import mirror.socket.master as _master_module
 
 # Use normal imports — earlier code used a `_load_module` helper that
 # overwrote `sys.modules['mirror.socket.*']`, causing contamination for
 # subsequent tests that patched those modules.
 import mirror.socket.protocol as _protocol_module
-import mirror.socket.base as _base_module
-import mirror.socket.master as _master_module
 import mirror.socket.worker as _worker_module
+from mirror.structure import Config, Package, PackageSettings
 
 BaseServer = _base_module.BaseServer
 BaseClient = _base_module.BaseClient
@@ -57,7 +59,7 @@ class TestHandshake:
                 assert server_info.protocol_version == 3
                 assert server_info.protocol_version == PROTOCOL_VERSION
                 assert server_info.role == "master"
-                assert server_info.is_server == True
+                assert server_info.is_server is True
             finally:
                 client.disconnect()
                 server.stop()
@@ -115,7 +117,7 @@ class TestMasterServer:
             try:
                 with MasterClient(socket_path) as client:
                     result = client.status()
-                    assert result["running"] == True
+                    assert result["running"] is True
                     assert result["role"] == "master"
                     assert result["version"] == "1.2.3"
             finally:
@@ -138,9 +140,10 @@ class TestMasterServer:
             finally:
                 server.stop()
 
-    def test_master_list_packages(self):
+    def test_master_list_packages(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test list_packages command"""
         from unittest.mock import MagicMock
+
         import mirror
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -168,8 +171,7 @@ class TestMasterServer:
             mock_packages = MagicMock()
             mock_packages.values.return_value = [pkg]
 
-            original = getattr(mirror, 'packages', None)
-            mirror.packages = mock_packages
+            monkeypatch.setattr(mirror, "packages", mock_packages, raising=False)
 
             server = MasterServer(socket_path)
             server.start()
@@ -200,11 +202,11 @@ class TestMasterServer:
                     assert "rpc-test-secret" not in json.dumps(response)
             finally:
                 server.stop()
-                mirror.packages = original
 
-    def test_master_package_ops(self):
+    def test_master_package_ops(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test package operations (start_sync, stop_sync, get_package)"""
         from unittest.mock import MagicMock
+
         import mirror
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -218,20 +220,12 @@ class TestMasterServer:
             mock_packages = MagicMock()
             mock_packages.get.return_value = pkg
 
-            mock_sync = MagicMock()
-            mock_worker = MagicMock()
+            mock_start = MagicMock()
+            mock_stop = MagicMock(return_value={"status": "stopped"})
 
-            original_packages = getattr(mirror, 'packages', None)
-            original_sync_in_sysmod = sys.modules.get('mirror.sync')
-            original_sync_attr = getattr(mirror, 'sync', None)
-            original_worker_in_sysmod = sys.modules.get('mirror.socket.worker')
-            original_worker_attr = getattr(mirror.socket, 'worker', None)
-
-            mirror.packages = mock_packages
-            sys.modules['mirror.sync'] = mock_sync
-            mirror.sync = mock_sync
-            sys.modules['mirror.socket.worker'] = mock_worker
-            mirror.socket.worker = mock_worker
+            monkeypatch.setattr(mirror, "packages", mock_packages, raising=False)
+            monkeypatch.setattr(mirror.sync, "start", mock_start)
+            monkeypatch.setattr(mirror.socket.worker, "stop_command", mock_stop)
 
             server = MasterServer(socket_path)
             server.start()
@@ -243,7 +237,7 @@ class TestMasterServer:
                     result = client.start_sync("pkg1")
                     assert result["package_id"] == "pkg1"
                     assert result["status"] == "started"
-                    mock_sync.start.assert_called_once()
+                    mock_start.assert_called_once()
 
                     # set syncing state for stop test
                     pkg.is_syncing.return_value = True
@@ -252,32 +246,63 @@ class TestMasterServer:
                     result = client.stop_sync("pkg1")
                     assert result["package_id"] == "pkg1"
                     assert result["status"] == "stopped"
-                    mock_worker.stop_command.assert_called_once_with(job_id="pkg1")
+                    mock_stop.assert_called_once_with(job_id="pkg1")
 
                     # get_package
                     result = client.get_package("pkg1")
                     assert result["id"] == "pkg1"
             finally:
                 server.stop()
-                mirror.packages = original_packages
-                if original_sync_in_sysmod is not None:
-                    sys.modules['mirror.sync'] = original_sync_in_sysmod
-                else:
-                    sys.modules.pop('mirror.sync', None)
-                if original_sync_attr is not None:
-                    mirror.sync = original_sync_attr
-                else:
-                    delattr(mirror, 'sync')
-                if original_worker_in_sysmod is not None:
-                    sys.modules['mirror.socket.worker'] = original_worker_in_sysmod
-                else:
-                    sys.modules.pop('mirror.socket.worker', None)
-                if original_worker_attr is not None:
-                    mirror.socket.worker = original_worker_attr
-                else:
-                    delattr(mirror.socket, 'worker')
 
-    def test_master_get_package_omits_settings(self):
+    @pytest.mark.parametrize(
+        "worker_result",
+        [
+            {"status": "not_found"},
+            {"status": "unexpected"},
+            {},
+            None,
+        ],
+    )
+    def test_stop_sync_rejects_worker_failure(self, monkeypatch, tmp_path, worker_result):
+        """A Worker response other than stopped must be reported as a failure."""
+        import mirror.socket.worker
+
+        package = MagicMock()
+        package.is_syncing.return_value = True
+        monkeypatch.setattr(
+            mirror,
+            "packages",
+            {"pkg1": package},
+            raising=False,
+        )
+        monkeypatch.setattr(
+            mirror.socket.worker,
+            "stop_command",
+            MagicMock(return_value=worker_result),
+        )
+        server = MasterServer(tmp_path / "stop-failure.sock")
+
+        with pytest.raises(RuntimeError, match="Failed to stop package pkg1"):
+            server._handle_stop_sync("pkg1")
+
+    def test_stop_sync_propagates_worker_rpc_error(self, monkeypatch, tmp_path):
+        """Worker RPC errors must propagate to the stop caller."""
+        import mirror.socket.worker
+
+        package = MagicMock()
+        package.is_syncing.return_value = True
+        monkeypatch.setattr(mirror, "packages", {"pkg1": package}, raising=False)
+        monkeypatch.setattr(
+            mirror.socket.worker,
+            "stop_command",
+            MagicMock(side_effect=ConnectionError("worker unavailable")),
+        )
+        server = MasterServer(tmp_path / "stop-rpc-error.sock")
+
+        with pytest.raises(ConnectionError, match="worker unavailable"):
+            server._handle_stop_sync("pkg1")
+
+    def test_master_get_package_omits_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """get_package returns status fields without sync credentials."""
         import mirror
 
@@ -300,8 +325,8 @@ class TestMasterServer:
             )
             pkg.statusinfo.runninglog = "/var/log/mirror/packages/private.log"
 
-            original = getattr(mirror, "packages", None)
-            mirror.packages = type("Packages", (), {"get": lambda self, key: pkg})()
+            packages = type("Packages", (), {"get": lambda self, key: pkg})()
+            monkeypatch.setattr(mirror, "packages", packages, raising=False)
             server = MasterServer(socket_path)
             server.start()
             time.sleep(0.1)
@@ -311,7 +336,6 @@ class TestMasterServer:
                     response = client.get_package("private")
             finally:
                 server.stop()
-                mirror.packages = original
 
             assert response["syncrate"] == "PUSH"
             assert response["status"]["status"] == "ERROR"
@@ -320,6 +344,17 @@ class TestMasterServer:
             )
             assert "settings" not in response
             assert "get-package-secret" not in json.dumps(response)
+
+
+@pytest.fixture
+def isolated_jobs(monkeypatch):
+    """Stop subprocesses even if a socket assertion fails before the stop RPC."""
+    from mirror.worker import process
+
+    monkeypatch.setattr(process, "_jobs", {})
+    yield
+    for job in process.get_all():
+        job.stop()
 
 
 class TestWorkerServer:
@@ -353,12 +388,12 @@ class TestWorkerServer:
             try:
                 with WorkerClient(socket_path) as client:
                     result = client.status()
-                    assert result["running"] == True
+                    assert result["running"] is True
                     assert result["role"] == "worker"
             finally:
                 server.stop()
 
-    def test_worker_stop_sync(self):
+    def test_worker_stop_sync(self, isolated_jobs):
         """Test stop_command (by job_id)"""
         with tempfile.TemporaryDirectory() as tmpdir:
             socket_path = Path(tmpdir) / "worker.sock"
@@ -376,7 +411,7 @@ class TestWorkerServer:
                         commandline=["sleep", "60"],
                         env={},
                         uid=os.getuid(),
-                        gid=os.getgid()
+                        gid=os.getgid(),
                     )
 
                     result = client.stop_command(job_id="test-job-stop")
@@ -385,7 +420,7 @@ class TestWorkerServer:
             finally:
                 server.stop()
 
-    def test_worker_get_progress(self):
+    def test_worker_get_progress(self, isolated_jobs):
         """Test get_progress command"""
         with tempfile.TemporaryDirectory() as tmpdir:
             socket_path = Path(tmpdir) / "worker.sock"
@@ -398,7 +433,7 @@ class TestWorkerServer:
                 with WorkerClient(socket_path) as client:
                     # No sync running
                     result = client.get_progress()
-                    assert result["syncing"] == False
+                    assert result["syncing"] is False
 
                     # Start sync
                     client.execute_command(
@@ -407,14 +442,13 @@ class TestWorkerServer:
                         commandline=["sleep", "60"],
                         env={},
                         uid=os.getuid(),
-                        gid=os.getgid()
+                        gid=os.getgid(),
                     )
 
                     # Aggregate progress (no-arg): returns {"syncing", "jobs"}
                     result = client.get_progress()
-                    assert result["syncing"] == True
-                    assert "jobs" in result
-                    assert isinstance(result["jobs"], dict)
+                    assert result["syncing"] is True
+                    assert result["jobs"]["test-job-progress"]["running"] is True
             finally:
                 server.stop()
 
@@ -422,7 +456,7 @@ class TestWorkerServer:
 class TestMasterWorkerCommunication:
     """Test Master-Worker communication"""
 
-    def test_master_to_worker(self):
+    def test_master_to_worker(self, isolated_jobs):
         """Test Master sending commands to Worker"""
         with tempfile.TemporaryDirectory() as tmpdir:
             master_path = Path(tmpdir) / "master.sock"
@@ -443,7 +477,7 @@ class TestMasterWorkerCommunication:
                         commandline=["ls"],
                         env={},
                         uid=os.getuid(),
-                        gid=os.getgid()
+                        gid=os.getgid(),
                     )
                     assert result["job_id"] == "test-master-job"
 
@@ -470,40 +504,22 @@ class TestMasterWorkerCommunication:
             finally:
                 server.stop()
 
-    def test_concurrent_clients(self):
-        """Test multiple concurrent client connections"""
-        import threading
+    def test_concurrent_clients(self, tmp_path: Path) -> None:
+        """Every concurrent request must return its own successful response."""
+        socket_path = tmp_path / "master.sock"
+        server = MasterServer(socket_path)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            socket_path = Path(tmpdir) / "master.sock"
+        def client_request() -> dict:
+            with MasterClient(socket_path) as client:
+                return client.ping()
 
-            server = MasterServer(socket_path)
-            server.start()
-            time.sleep(0.1)
-
-            results = []
-            errors = []
-
-            def client_request():
-                try:
-                    with MasterClient(socket_path) as client:
-                        result = client.ping()
-                        results.append(result)
-                except Exception as e:
-                    errors.append(e)
-
-            try:
-                threads = [threading.Thread(target=client_request) for _ in range(5)]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join(timeout=5)
-
-                assert len(errors) == 0, f"Errors occurred: {errors}"
-                assert len(results) == 5
-                assert all(r == {"message": "pong"} for r in results)
-            finally:
-                server.stop()
+        server.start()
+        try:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                requests = [pool.submit(client_request) for _ in range(5)]
+                assert [request.result(timeout=5) for request in requests] == [{"message": "pong"}] * 5
+        finally:
+            server.stop()
 
 
 class TestConnectionErrors:
@@ -569,12 +585,47 @@ class TestMasterPushSync:
     def _make_fake_pkg(self, pkgid="test", disabled=False, syncing=False):
         class FakePkg:
             pass
+
         pkg = FakePkg()
         pkg.pkgid = pkgid
         pkg.synctype = "rsync"
         pkg.is_disabled = lambda: disabled
         pkg.is_syncing = lambda: syncing
         return pkg
+
+    @pytest.mark.parametrize("handler_name", ["_handle_start_sync", "_handle_push_sync"])
+    def test_sync_start_lookup_and_launch_hold_reload_lock(self, monkeypatch, tmp_path, handler_name):
+        """Manual and push starts must validate and launch under the reload lock."""
+        import mirror.config
+        import mirror.sync
+
+        pkg = self._make_fake_pkg(pkgid="atomic-pkg")
+        lock_owned_during_lookup = []
+        lock_owned_during_start = []
+
+        class TrackingPackages(dict):
+            def get(self, key, default=None):
+                lock_owned_during_lookup.append(mirror.config._reload_state_lock._is_owned())
+                return super().get(key, default)
+
+        monkeypatch.setattr(
+            mirror,
+            "packages",
+            TrackingPackages({"atomic-pkg": pkg}),
+            raising=False,
+        )
+
+        def fake_start(package, trigger, extra_args=None):
+            lock_owned_during_start.append(mirror.config._reload_state_lock._is_owned())
+
+        monkeypatch.setattr(mirror.sync, "start", fake_start)
+        server = MasterServer(tmp_path / "atomic-start.sock")
+
+        result = getattr(server, handler_name)("atomic-pkg")
+
+        assert result["status"] == "started"
+        assert lock_owned_during_lookup == [True]
+        assert lock_owned_during_start == [True]
 
     def test_push_sync_unknown_package(self, monkeypatch):
         """push_sync with unknown pkgid raises an error on the client side"""
@@ -589,9 +640,8 @@ class TestMasterPushSync:
             time.sleep(0.1)
 
             try:
-                with MasterClient(socket_path) as client:
-                    with pytest.raises(Exception):
-                        client.push_sync("nonexistent")
+                with MasterClient(socket_path) as client, pytest.raises(_base_module.RPCError, match="Package not found: nonexistent"):
+                    client.push_sync("nonexistent")
             finally:
                 server.stop()
 
@@ -609,9 +659,8 @@ class TestMasterPushSync:
             time.sleep(0.1)
 
             try:
-                with MasterClient(socket_path) as client:
-                    with pytest.raises(Exception):
-                        client.push_sync("disabled-pkg")
+                with MasterClient(socket_path) as client, pytest.raises(_base_module.RPCError, match="Package disabled-pkg is disabled"):
+                    client.push_sync("disabled-pkg")
             finally:
                 server.stop()
 
@@ -713,8 +762,9 @@ class TestMasterPushSync:
     @pytest.mark.parametrize("syncing", [False, True])
     def test_push_sync_rejects_env_injection(self, monkeypatch, tmp_path: Path, key: str, syncing: bool) -> None:
         """Untrusted environment keys cannot reach sync.start, even during a sync."""
-        import mirror.sync
         from unittest.mock import MagicMock
+
+        import mirror.sync
 
         pkgid = "injection-pkg"
         pkg = self._make_fake_pkg(pkgid=pkgid, syncing=syncing)
@@ -726,12 +776,11 @@ class TestMasterPushSync:
         server = MasterServer(socket_path)
         server.start()
         try:
-            with MasterClient(socket_path) as client:
-                with pytest.raises(Exception, match="is not allowed"):
-                    client.push_sync(pkgid, extra_args={
-                        "SSH_ORIGINAL_COMMAND": "ftpsync sync:all",
-                        key: "payload",
-                    })
+            with MasterClient(socket_path) as client, pytest.raises(_base_module.RPCError, match="is not allowed"):
+                client.push_sync(pkgid, extra_args={
+                    "SSH_ORIGINAL_COMMAND": "ftpsync sync:all",
+                    key: "payload",
+                })
             start.assert_not_called()
         finally:
             server.stop()
@@ -752,9 +801,8 @@ class TestMasterPushSync:
             time.sleep(0.1)
 
             try:
-                with MasterClient(socket_path) as client:
-                    with pytest.raises(Exception):
-                        client.push_sync(pkgid, extra_args={"FOO": 1})
+                with MasterClient(socket_path) as client, pytest.raises(_base_module.RPCError, match="extra_args value for key"):
+                    client.push_sync(pkgid, extra_args={"FOO": 1})
             finally:
                 server.stop()
 
@@ -774,9 +822,8 @@ class TestMasterPushSync:
             time.sleep(0.1)
 
             try:
-                with MasterClient(socket_path) as client:
-                    with pytest.raises(Exception):
-                        client.push_sync(pkgid, extra_args="not-a-dict")
+                with MasterClient(socket_path) as client, pytest.raises(_base_module.RPCError, match="extra_args must be a dict"):
+                    client.push_sync(pkgid, extra_args="not-a-dict")
             finally:
                 server.stop()
 
@@ -860,6 +907,7 @@ def test_recv_message_handles_fragmented_header(tmp_path):
     import struct
     import threading
     import time
+
     from mirror.socket.protocol import recv_message
 
     sock_path = tmp_path / "frag.sock"
@@ -1107,6 +1155,7 @@ def test_send_command_serialized_under_concurrent_callers(tmp_path):
     """Concurrent send_command calls from one BaseClient must not mismatch responses."""
     import threading
     import time
+
     from mirror.socket.base import BaseServer
     from mirror.socket.master import MasterClient
 
@@ -1153,6 +1202,7 @@ def test_send_command_serialized_under_concurrent_callers(tmp_path):
 
 def test_server_serializes_broadcasts_with_rpc_responses(tmp_path):
     """Notifications and RPC responses must never interleave on one stream."""
+
     class RecordingClient(BaseClient):
         def __init__(self, socket_path):
             super().__init__(socket_path, role="cli")
@@ -1165,30 +1215,25 @@ def test_server_serializes_broadcasts_with_rpc_responses(tmp_path):
     server.start()
     client = RecordingClient(server.socket_path)
     client.connect()
-    errors = []
 
-    def broadcast_many():
-        try:
-            for index in range(20):
-                server.broadcast({
-                    "type": "notification",
-                    "event": "test",
-                    "index": index,
-                    "padding": "x" * 32768,
-                })
-        except Exception as exc:
-            errors.append(exc)
+    def broadcast_many() -> None:
+        for index in range(20):
+            server.broadcast({
+                "type": "notification",
+                "event": "test",
+                "index": index,
+                "padding": "x" * 32768,
+            })
 
-    thread = threading.Thread(target=broadcast_many, daemon=True)
-    thread.start()
     try:
-        for _ in range(20):
-            assert client.send_command("ping") == {"message": "pong"}
-        thread.join(timeout=5.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            broadcasts = pool.submit(broadcast_many)
+            for _ in range(20):
+                assert client.send_command("ping") == {"message": "pong"}
+            broadcasts.result(timeout=5)
         deadline = time.monotonic() + 2.0
         while len(client.notifications) < 20 and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert not errors
         assert len(client.notifications) == 20
         assert client.is_connected
     finally:
@@ -1303,6 +1348,7 @@ def test_stale_late_response_is_dropped(monkeypatch):
 
 def test_notification_does_not_unblock_pending_rpc():
     """Notifications must be handled separately from RPC response queues."""
+
     class RecordingClient(BaseClient):
         def __init__(self):
             super().__init__("/tmp/not-used.sock", role="cli")
@@ -1395,7 +1441,7 @@ def test_send_failure_poisons_client_connection(monkeypatch):
     client._sock = sender
 
     def fail_send(sock, data, timeout=None):
-        raise socket.timeout("timed out")
+        raise TimeoutError("timed out")
 
     monkeypatch.setattr(_base_module, "send_message", fail_send)
     try:
@@ -1536,8 +1582,8 @@ def test_handler_thread_start_failure_releases_slot(tmp_path, monkeypatch):
 
 def test_protocol_version_mismatch_rejected_by_handshake(tmp_path):
     """Protocol version mismatches must fail during handshake."""
-    from mirror.socket.protocol import recv_message, send_message
     from mirror.socket.master import MasterServer
+    from mirror.socket.protocol import recv_message, send_message
 
     server = MasterServer(tmp_path / "version.sock")
     server.start()
@@ -1569,8 +1615,8 @@ def test_protocol_version_mismatch_rejected_by_handshake(tmp_path):
 
 def test_server_echoes_request_id_for_rpc_response(tmp_path):
     """Servers must echo request_id so clients can correlate responses."""
-    from mirror.socket.protocol import recv_message, send_message
     from mirror.socket.master import MasterServer
+    from mirror.socket.protocol import recv_message, send_message
 
     server = MasterServer(tmp_path / "echo.sock")
     server.start()
@@ -1617,9 +1663,9 @@ def test_client_rejects_server_protocol_version_mismatch(tmp_path):
     server.bind(str(socket_path))
     server.listen(1)
 
-    def accept_once():
+    def accept_once() -> None:
         conn, _ = server.accept()
-        try:
+        with conn:
             send_message(conn, {
                 "status": 200,
                 "message": "Handshake",
@@ -1631,28 +1677,24 @@ def test_client_rejects_server_protocol_version_mismatch(tmp_path):
                     "role": "master",
                 }},
             })
-            recv_message(conn, timeout=1.0)
-        except Exception:
-            pass
-        finally:
-            conn.close()
+            with pytest.raises(ConnectionError):
+                recv_message(conn, timeout=1.0)
 
-    thread = threading.Thread(target=accept_once, daemon=True)
-    thread.start()
-    try:
+    with server, ThreadPoolExecutor(max_workers=1) as pool:
+        server.settimeout(2.0)
+        handshake = pool.submit(accept_once)
         client = BaseClient(socket_path, role="cli")
         with pytest.raises(ConnectionError, match="Protocol version mismatch"):
             client.connect()
-    finally:
-        server.close()
-        thread.join(timeout=1.0)
+        handshake.result(timeout=3.0)
 
 
 def test_master_get_runtime_info(monkeypatch):
     """get_runtime_info RPC returns curated daemon config fields."""
+    import tempfile
+
     import mirror
     import mirror.sync
-    import tempfile
 
     class FakeConf:
         name = "mymirror"
@@ -1662,7 +1704,9 @@ def test_master_get_runtime_info(monkeypatch):
         webroot = Path("/var/www/mirror")
         max_runtime_seconds = 43200
         errorcontinuetime = 60
-        logger = {"packagefileformat": {"base": "/var/log/mirror/packages"}}
+
+        def __init__(self) -> None:
+            self.logger = {"packagefileformat": {"base": "/var/log/mirror/packages"}}
 
     monkeypatch.setattr(mirror, "conf", FakeConf(), raising=False)
     monkeypatch.setattr(mirror.sync, "methods", ["rsync", "ftpsync"], raising=False)
@@ -1756,6 +1800,7 @@ class TestMasterSocketPermissions:
 
     def test_perm_failure_aborts_and_cleans_up(self, monkeypatch):
         """A chown failure during start() must abort (raise OSError) and clean up the socket"""
+
         def fake_chown(path, uid, gid):
             raise OSError("EPERM")
 

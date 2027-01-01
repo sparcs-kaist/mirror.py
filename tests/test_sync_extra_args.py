@@ -1,4 +1,5 @@
 """Tests for extra_args lifecycle in mirror.sync."""
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,10 +16,10 @@ from mirror.sync import (
     start,
 )
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture(autouse=True)
 def _reset_registries():
@@ -112,6 +113,7 @@ def test_validate_extra_args_non_str_key_raises():
 # (b) start registers extra_args; on_sync_done clears them
 # ---------------------------------------------------------------------------
 
+
 def test_start_registers_extra_args_and_on_sync_done_clears():
     import threading
 
@@ -159,6 +161,7 @@ def test_start_registers_extra_args_and_on_sync_done_clears():
 # (c) Stale clear: extra_args evicted when start is called with extra_args=None
 # ---------------------------------------------------------------------------
 
+
 def test_start_clears_stale_extra_args():
     pkg = _make_pkg("pkg_c")
     pkgid = pkg.pkgid
@@ -184,6 +187,7 @@ def test_start_clears_stale_extra_args():
 # (d) Failure-path scoped clear: RuntimeError from missing plugin clears state
 # ---------------------------------------------------------------------------
 
+
 def test_start_failure_clears_extra_args(monkeypatch):
     pkg = _make_pkg("pkg_d")
     pkgid = pkg.pkgid
@@ -193,10 +197,8 @@ def test_start_failure_clears_extra_args(monkeypatch):
     # Make get_record return None so start() raises RuntimeError inside the try block.
     with patch("mirror.plugin.get_record", return_value=None), \
          patch("mirror.logger.create_logger", return_value=fake_pkg_logger), \
-         patch.object(mirror, "sync", sync_mod):
-
-        with pytest.raises(RuntimeError):
-            start(pkg, extra_args={"SSH_ORIGINAL_COMMAND": "ftpsync sync:all"})
+         patch.object(mirror, "sync", sync_mod), pytest.raises(RuntimeError):
+        start(pkg, extra_args={"SSH_ORIGINAL_COMMAND": "ftpsync sync:all"})
 
     assert get_extra_args(pkgid) == {}
     # start() failure path transitions status to ERROR.
@@ -206,6 +208,7 @@ def test_start_failure_clears_extra_args(monkeypatch):
 # ---------------------------------------------------------------------------
 # (e) Already-running preserves the live sync's env
 # ---------------------------------------------------------------------------
+
 
 def test_already_running_preserves_extra_args():
     pkg = _make_pkg("pkg_e")
@@ -232,6 +235,7 @@ def test_already_running_preserves_extra_args():
 # ---------------------------------------------------------------------------
 # (f) Bad input does not mutate state
 # ---------------------------------------------------------------------------
+
 
 def test_bad_input_does_not_mutate_state():
     pkg = _make_pkg("pkg_f")
@@ -265,9 +269,9 @@ def test_start_rejects_env_injection_without_side_effects(key: str, syncing: boo
 
     try:
         with patch("mirror.logger.create_logger") as create_logger, \
-             patch("mirror.socket.worker.execute_command") as execute_command:
-            with pytest.raises(ValueError, match="is not allowed"):
-                start(pkg, trigger="push", extra_args={key: "payload"})
+             patch("mirror.socket.worker.execute_command") as execute_command, \
+             pytest.raises(ValueError, match="is not allowed"):
+            start(pkg, trigger="push", extra_args={key: "payload"})
 
         create_logger.assert_not_called()
         execute_command.assert_not_called()
@@ -285,6 +289,7 @@ def test_start_rejects_env_injection_without_side_effects(key: str, syncing: boo
 # (g) create_logger failure evicts stale state atomically (in-lock cleanup)
 # ---------------------------------------------------------------------------
 
+
 def test_create_logger_failure_evicts_stale_state():
     """When create_logger raises, stale _extra_args and _watchdog_fired are cleared."""
     pkg = _make_pkg("pkg_g")
@@ -301,9 +306,9 @@ def test_create_logger_failure_evicts_stale_state():
         with patch("mirror.logger.create_logger", side_effect=RuntimeError("logger init failed")), \
              patch("mirror.logger.get", return_value=fake_logger), \
              patch.dict("mirror.plugin._registry", {"rsync": MagicMock()}, clear=False), \
-             patch.object(mirror, "sync", sync_mod):
-            with pytest.raises(RuntimeError, match="logger init failed"):
-                start(pkg)
+             patch.object(mirror, "sync", sync_mod), \
+             pytest.raises(RuntimeError, match="logger init failed"):
+            start(pkg)
 
         assert get_extra_args(pkgid) == {}
         with _start_lock:

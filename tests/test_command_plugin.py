@@ -10,6 +10,7 @@ from click.testing import CliRunner
 import mirror.plugin
 import mirror.sync
 from mirror.__main__ import main
+from mirror.command.plugin import _bootstrap_config, _run_create_config
 from mirror.config.config import DEFAULT_CONFIG
 from mirror.plugin import (
     ConfigCreateResult,
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 # ---------------------------------------------------------------------------
 # Fixture: dummy plug-in with a working create_config callback
 # ---------------------------------------------------------------------------
+
 
 def _make_dummy_plugin(tmp_path: Path) -> PluginRecord:
     """Build a PluginRecord whose create_config writes a file under tmp_path.
@@ -83,6 +85,7 @@ def dummy_plugin(tmp_path: Path):
 # Helper: build a minimal config.json for CLI tests
 # ---------------------------------------------------------------------------
 
+
 def _write_cfg(tmp_path: Path) -> tuple[Path, str, str]:
     """Write a valid config.json to tmp_path and return key paths.
 
@@ -110,6 +113,7 @@ def _write_cfg(tmp_path: Path) -> tuple[Path, str, str]:
 # ---------------------------------------------------------------------------
 # 1. Help wiring tests
 # ---------------------------------------------------------------------------
+
 
 def test_plugin_help_contains_config():
     """mirror plugin --help must list the config sub-group."""
@@ -149,7 +153,16 @@ def test_plugin_config_create_no_args_shows_help():
 # 2. _run_create_config unit tests
 # ---------------------------------------------------------------------------
 
-from mirror.command.plugin import _run_create_config
+def test_bootstrap_sets_config_path_for_plugin_config(dummy_plugin: PluginRecord, tmp_path: Path):
+    """Plug-in config reads must resolve beside the selected main config."""
+    cfg_path, statfile, _ = _write_cfg(tmp_path)
+    plugin_config = tmp_path / "dummy_cfg.json"
+    plugin_config.write_text(json.dumps({"value": 42}))
+
+    _bootstrap_config(cfg_path)
+
+    assert mirror.plugin.get_config("dummy_cfg") == {"value": 42}
+    assert not Path(statfile).exists()
 
 
 def test_run_create_config_fresh(dummy_plugin: PluginRecord, tmp_path: Path):
@@ -159,9 +172,7 @@ def test_run_create_config_fresh(dummy_plugin: PluginRecord, tmp_path: Path):
     assert Path(result.path).exists()
 
 
-def test_run_create_config_no_overwrite_without_force(
-    dummy_plugin: PluginRecord, tmp_path: Path
-):
+def test_run_create_config_no_overwrite_without_force(dummy_plugin: PluginRecord, tmp_path: Path):
     """Second call without force returns created=False and leaves file unchanged."""
     first = _run_create_config("dummy_cfg", force=False)
     original_content = Path(first.path).read_text()
@@ -187,6 +198,7 @@ def test_run_create_config_unknown_plugin_raises_key_error():
 
 def test_run_create_config_none_create_config_raises_value_error():
     """Plug-in with create_config=None raises ValueError."""
+
     def _noop_execute(package, logger):
         """No-op execute callable."""
 
@@ -210,6 +222,7 @@ def test_run_create_config_none_create_config_raises_value_error():
 # ---------------------------------------------------------------------------
 # 3. Full CLI + side-effect guard tests
 # ---------------------------------------------------------------------------
+
 
 def test_cli_create_config_success(dummy_plugin: PluginRecord, tmp_path: Path):
     """CLI create succeeds, writes the plugin file, and does NOT create statfile.
@@ -282,9 +295,7 @@ def test_cli_create_config_force_overwrites(dummy_plugin: PluginRecord, tmp_path
     assert "write=2" in plugin_cfg_path.read_text()
 
 
-def test_cli_create_config_unknown_plugin_exits_nonzero(
-    dummy_plugin: PluginRecord, tmp_path: Path
-):
+def test_cli_create_config_unknown_plugin_exits_nonzero(dummy_plugin: PluginRecord, tmp_path: Path):
     """Unknown plugin name causes a handled error exit (code 1, not a crash)."""
     cfg_path, _, _ = _write_cfg(tmp_path)
 
@@ -303,8 +314,10 @@ def test_cli_create_config_unknown_plugin_exits_nonzero(
 # 4. Factory validation: non-callable create_config raises TypeError
 # ---------------------------------------------------------------------------
 
+
 def test_sync_plugin_non_callable_create_config_raises_type_error():
     """sync_plugin with a non-callable, non-None create_config must raise TypeError."""
+
     def _noop_execute(package, logger):
         """No-op execute callable."""
 
@@ -314,6 +327,7 @@ def test_sync_plugin_non_callable_create_config_raises_type_error():
 
 def test_event_plugin_non_callable_create_config_raises_type_error():
     """event_plugin with a non-callable, non-None create_config must raise TypeError."""
+
     def _noop_setup() -> None:
         """No-op setup callable."""
 
@@ -323,6 +337,7 @@ def test_event_plugin_non_callable_create_config_raises_type_error():
 
 def test_status_plugin_non_callable_create_config_raises_type_error():
     """status_plugin with a non-callable, non-None create_config must raise TypeError."""
+
     def _extend(package) -> dict:
         """No-op stat field extender."""
         return {}

@@ -1,7 +1,7 @@
 """Tests for runninglog population and cleanup in mirror.sync.start()."""
+
 import logging
 import threading
-import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -80,10 +80,10 @@ def test_start_failure_clears_runninglog():
          patch("mirror.logger.get", return_value=MagicMock(handlers=[])), \
          patch("mirror.logger.close_logger", return_value=None), \
          patch("mirror.config.save_stat_data"), \
-         patch.object(mirror, "sync", sync_mod):
-        with patch.object(mirror.plugin, "get_record", return_value=None):
-            with pytest.raises(RuntimeError):
-                start(pkg)
+         patch.object(mirror, "sync", sync_mod), \
+         patch.object(mirror.plugin, "get_record", return_value=None), \
+         pytest.raises(RuntimeError):
+        start(pkg)
 
     assert pkg.statusinfo.runninglog is None
     assert pkg.status == "ERROR"
@@ -137,14 +137,8 @@ def test_post_listener_sees_runninglog_at_sync_transition():
              patch("mirror.config._write_status_outputs"), \
              patch.object(mirror, "sync", sync_mod):
             start(pkg)
+            assert received_event.wait(2.0), "POST listener was never called for SYNC transition"
 
-        # Poll for async delivery
-        for _ in range(40):
-            if received_event.is_set():
-                break
-            time.sleep(0.05)
-
-        assert received_event.is_set(), "POST listener was never called for SYNC transition"
         assert len(captured_runninglog) >= 1
         assert captured_runninglog[0] == log_path
     finally:
