@@ -122,7 +122,7 @@ fixture resources are shared.
 | `test_e2e_rsync.py` | Basic rsync; FFTS short-circuit when upstream unchanged; full sync when FFTS file changed |
 | `test_e2e_debmirror.py` | Signed HTTP option discovery, explicit subsets, updates and cleanup, and failure recovery |
 | `test_e2e_apt_mirror2.py` | Multiple signed flat repositories, source indexes, automatic cleanup, hash and key failures, and FTP discovery |
-| `test_e2e_npm.py` | Static initial and incremental npm sync, cold-cache installs, lockfiles, file repair, permanent withdrawals, manual maintenance and checkpoint recovery after a master restart |
+| `test_e2e_npm.py` | Ten random public npm packages, static initial and incremental sync, cold-cache installs, lockfiles, repairs, withdrawals, maintenance and checkpoint recovery after master and worker restarts |
 | `test_e2e_ftpsync.py` | Basic ftpsync; offline fallback exercises the embedded base64 archvsync (`mirror/sync/_ftpsync_script.py`) by forcing git clone failure while keeping fixture networking available |
 | `test_master_restart.py` | Master restart during a 200MB sync does not kill worker subprocess (PID stable); master reconnects and sync completes |
 | `test_worker_restart.py` | Worker restart recovery; master gracefully handles worker unavailability |
@@ -132,6 +132,36 @@ fixture resources are shared.
 | `test_log_rotation.py` | Per-package log file is gzip-compressed after sync completes |
 
 ## Fixtures
+
+### Public npm sample
+
+The regular `uv run pytest -m integration -v` run includes
+`test_npm_mirrors_ten_random_public_packages`. The **pytest host** needs
+HTTPS access to `registry.npmjs.org`. A failed download fails the test.
+
+Each run samples ten distinct roots from the small candidate lists in
+[`npm_snapshot.py`](npm_snapshot.py). One has transitive dependencies, two
+are scoped, and seven are other small packages. The collector follows runtime,
+optional and peer dependencies across all published versions. It rejects
+unexpected dependencies and limits the sample to 16 packages, 32 versions per
+package, 256 requests, 2 MiB per response and 32 MiB total. It stops starting
+requests after 120 seconds.
+
+The host verifies the tarballs and passes a temporary snapshot to
+`npm-fixture`. The real daemon reads the limited catalog and original package
+data over the fixture's HTTPS endpoints. The test compares every published
+archive and rewritten index with the snapshot. With the fixture offline and
+no public network, the client runs `npm install` and `npm ci` using separate
+empty caches, disabled lifecycle scripts and no audit. It checks the exact
+root versions, `npm ls --all` and the mirror URLs in the lockfile.
+
+The test prints the seed, selected versions and additional dependency names.
+Replay the same selection with the printed seed. Upstream versions can change
+between runs.
+
+```bash
+NPM_LIVE_SEED=0 uv run pytest -m integration -v tests/integration/test_e2e_npm.py::test_npm_mirrors_ten_random_public_packages
+```
 
 ### apt-fixture (`docker/apt-fixture/`)
 

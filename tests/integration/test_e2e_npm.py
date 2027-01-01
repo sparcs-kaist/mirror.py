@@ -1,16 +1,21 @@
 """End-to-end npm full-mirror tests against an isolated HTTPS registry."""
 
 import json
+import os
+import secrets
 import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 import pytest
 
 from .helpers import latest_package_log_text, run_fixture_python, write_container_config
+from .npm_snapshot import build_snapshot, sample_roots
 
 PACKAGE_ID = "npm"
 FIXTURE_CONTAINER = "npm-fixture"
@@ -65,10 +70,10 @@ def _sync(mirror_stack: Any, timeout: float = 120) -> float:
     return _wait_for_completion(mirror_stack, previous, timeout)
 
 
-def _run_client(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_client(*args: str, check: bool = True, user: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run a bounded command in the isolated npm client container."""
     return subprocess.run(
-        ["docker", "exec", CLIENT_CONTAINER, *args],
+        ["docker", "exec", *(["--user", user] if user else []), CLIENT_CONTAINER, *args],
         check=check,
         capture_output=True,
         text=True,
@@ -216,6 +221,92 @@ def npm_stack(mirror_stack: Any) -> Iterator[Any]:
     finally:
         write_container_config("mirror", original)
         mirror_stack.docker_exec("mirror", "config", "reload")
+
+
+@contextmanager
+def _serve_public_sample(snapshot: Path) -> Iterator[None]:
+    """Expose a completed sample only for this test and restore the synthetic registry."""
+    target = "/tmp/npm-sample.zip"
+    try:
+        subprocess.run(["docker", "cp", str(snapshot), f"{FIXTURE_CONTAINER}:{target}"], check=True, timeout=30)
+        _set_fixture_state("sample")
+        yield
+    finally:
+        _set_fixture_offline(False)
+        _set_fixture_state("v1")
+        run_fixture_python(FIXTURE_CONTAINER, "import sys; from pathlib import Path; Path(sys.argv[1]).unlink(missing_ok=True)", target)
+
+
+def _assert_public_sample(destination: Path, snapshot: Path, documents: dict[str, dict]) -> None:
+    """Compare all published versions to the verified upstream bytes and metadata."""
+    with ZipFile(snapshot) as upstream:
+        for name, original in documents.items():
+            expected = deepcopy(original)
+            for item in expected["versions"].values():
+                dist = item["dist"]
+                path = dist["tarball"].removeprefix("https://registry.npmjs.org/")
+                dist["tarball"] = f"https://mirror.test/npm/{path}"
+                assert (destination / path).read_bytes() == upstream.read("registry/" + path), path
+            assert json.loads((destination / name / "index.json").read_bytes()) == expected, name
+
+
+def _install_public_sample(roots: dict[str, str], documents: dict[str, dict]) -> None:
+    """Install from the static mirror as an unprivileged user with two empty caches."""
+    directory = _run_client("mktemp", "-d", "/tmp/npm-sample.XXXXXXXX", user="node").stdout.strip()
+    registry = "https://mirror.test/npm/"
+    try:
+        _run_client(
+            "node", "-e", "require('fs').writeFileSync(process.argv[1], process.argv[2])",
+            f"{directory}/package.json", json.dumps({"private": True, "dependencies": roots}), user="node",
+        )
+        for command in ("install", "ci"):
+            options = (
+                f"--prefix={directory}", f"--registry={registry}", f"--cache={directory}/cache-{command}",
+                "--ignore-scripts", "--no-audit", "--no-fund", "--fetch-retries=0",
+            )
+            installed = _run_client("npm", command, *options, user="node", check=False)
+            assert installed.returncode == 0, installed.stderr
+            listing = _run_client("npm", "ls", "--all", "--json", *options, user="node", check=False)
+            assert listing.returncode == 0, listing.stderr
+            tree = json.loads(listing.stdout)
+            assert {name: item["version"] for name, item in tree["dependencies"].items()} == roots
+            lock = json.loads(_run_client("cat", f"{directory}/package-lock.json", user="node").stdout)
+            packages = lock["packages"]
+            assert packages[""]["dependencies"] == roots
+            assert len(packages) > len(roots) + 1  # At least one transitive dependency.
+            for location, item in packages.items():
+                if location:
+                    name = location.rsplit("node_modules/", 1)[1]
+                    dist = documents[name]["versions"][item["version"]]["dist"]
+                    path = dist["tarball"].removeprefix("https://registry.npmjs.org/")
+                    assert item["resolved"] == registry + path
+            if command == "install":
+                _run_client("rm", "-rf", f"{directory}/node_modules", user="node")
+    finally:
+        _run_client("rm", "-rf", directory, user="node")
+
+
+@pytest.mark.integration
+def test_npm_mirrors_ten_random_public_packages(npm_stack: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Mirror ten random roots from a small public pool and install their dependency trees."""
+    seed = int(os.environ.get("NPM_LIVE_SEED", secrets.randbits(32)))
+    names = sample_roots(seed)
+    assert len(set(names)) == 10
+    snapshot = tmp_path / "sample.zip"
+    with capsys.disabled():
+        print(f"\nNPM_LIVE_SEED={seed} roots={names}", flush=True)
+    documents = build_snapshot(snapshot, names)
+    roots = {name: documents[name]["dist-tags"]["latest"] for name in names}
+    with capsys.disabled():
+        print(f"npm versions={roots} dependencies={sorted(documents.keys() - roots.keys())}", flush=True)
+    with _serve_public_sample(snapshot):
+        _sync(npm_stack)
+        progress = _npm_progress(npm_stack)
+        assert progress["phase"] == "incremental" and not progress["retry"]
+        assert progress["copied"] == len(documents)
+        _assert_public_sample(npm_stack.publish_dir / PACKAGE_ID, snapshot, documents)
+        _set_fixture_offline(True)
+        _install_public_sample(roots, documents)
 
 
 @pytest.mark.integration

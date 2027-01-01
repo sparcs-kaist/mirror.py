@@ -13,8 +13,10 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from zipfile import ZipFile
 
 STATE_PATH = Path("/srv/npm-state/version")
+SAMPLE_PATH = Path("/tmp/npm-sample.zip")
 REGISTRY_HOST = "registry.npmjs.org"
 REPLICATION_HOST = "replicate.npmjs.com"
 
@@ -68,6 +70,10 @@ def state_name() -> str:
 def state_data(name: str | None = None) -> tuple[int, dict[str, dict], list[dict]]:
     """Return update sequence, packuments and change records for a generation."""
     current = name or state_name()
+    if current == "sample":
+        with ZipFile(SAMPLE_PATH) as snapshot:
+            catalog = json.loads(snapshot.read("catalog.json"))
+        return len(catalog), catalog, []
     dep = {
         "name": "@test/dep",
         "_rev": "1-dep",
@@ -218,8 +224,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_registry(self, parsed: urllib.parse.SplitResult) -> None:
         """Serve packuments and tarballs."""
-        _, packages, _ = state_data()
         path = urllib.parse.unquote(parsed.path).strip("/")
+        if state_name() == "sample":
+            # Only exact registry entries are served. Never extract the ZIP.
+            with ZipFile(SAMPLE_PATH) as snapshot:
+                try:
+                    content = snapshot.read("registry/" + path)
+                except KeyError:
+                    self.send_json({"error": "not_found"}, 404)
+                    return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream" if path.endswith(".tgz") else "application/json")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
+        _, packages, _ = state_data()
         if "/-/" in path and path.endswith(".tgz"):
             package_name, filename = path.split("/-/", 1)
             version = filename.removeprefix(package_name.rsplit("/", 1)[-1] + "-").removesuffix(".tgz")
