@@ -8,6 +8,7 @@ const BUILTIN_METHODS = [
   'jigdo',
   'lftp',
   'local',
+  'npm',
   'rsync',
   'ubuntu',
 ];
@@ -259,6 +260,7 @@ test('renders method-specific option forms for all built-in methods', async ({ p
     debmirror: { method: 'https' },
     jigdo: { jigdo_file: 'rsync://example.com/images', debian_mirror: 'https://deb.example.com' },
     local: {},
+    npm: { concurrency: 16, scan_interval: 'P7D' },
     ubuntu: { trace: true },
     'apt-mirror2': {
       config: [{ src: 'https://apt.example.com/', dst: 'stable/' }],
@@ -270,11 +272,13 @@ test('renders method-specific option forms for all built-in methods', async ({ p
     lftp: 'max_retries',
     debmirror: 'method',
     jigdo: 'jigdo_file',
+    npm: 'concurrency',
     ubuntu: 'trace',
     'apt-mirror2': 'config',
   };
   const packages = Object.fromEntries(BUILTIN_METHODS.map((method) => {
     const entry = packageConfig(method, method);
+    if (method === 'npm') entry.settings.src = 'https://registry.npmjs.org';
     entry.settings.options = methodOptions[method];
     return [method, entry];
   }));
@@ -512,7 +516,7 @@ for (const method of BUILTIN_METHODS) {
     await dialog.getByLabel('New package ID').fill('created');
     await dialog.getByLabel('New package ID').press('Tab');
     await dialog.getByLabel('New package sync type').selectOption(method);
-    if (method !== 'local') {
+    if (method !== 'local' && method !== 'npm') {
       await fillFormField(page, ['packages', 'created', 'settings', 'src'], 'rsync://example.com/repository');
     }
     if (method === 'jigdo') {
@@ -539,6 +543,13 @@ for (const method of BUILTIN_METHODS) {
     expect(result.packages.created.id).toBe('created');
     expect(result.packages.created.synctype).toBe(method);
     expect(result.packages.created.settings.dst).toBe('/srv/mirror/created');
+    if (method === 'npm') {
+      expect(result.packages.created).toMatchObject({
+        disabled: true,
+        syncrate: 'PT1H',
+        settings: { src: 'https://registry.npmjs.org', options: { concurrency: 16, scan_interval: 'P7D' } },
+      });
+    }
   });
 }
 

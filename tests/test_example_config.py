@@ -47,6 +47,22 @@ def test_debmirror_example_separates_main_and_security_archives():
     assert "bookworm-security" not in main["settings"]["options"]["dist"]
 
 
+def test_npm_example_is_safe_and_disabled() -> None:
+    p = Path(__file__).parent.parent / "config-example.json"
+    config = json.loads(p.read_text())
+    package = config["packages"]["npm"]
+
+    assert package["disabled"] is True
+    assert package["syncrate"] == "PT1H"
+    assert package["href"] == "/npm"
+    assert package["settings"] == {
+        "hidden": False,
+        "src": "https://registry.npmjs.org",
+        "dst": "/srv/mirror/npm",
+        "options": {"concurrency": 16, "scan_interval": "P7D"},
+    }
+
+
 def test_load_config_example(setup_example_env):
     """
     Tests if config-example.json is loaded correctly based on its content.

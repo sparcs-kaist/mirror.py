@@ -144,6 +144,29 @@
                 "options": {}
             }
         },
+        "npm": {
+            "name": "npm",
+            "id": "npm",
+            "href": "/npm",
+            "synctype": "npm",
+            "syncrate": "PT1H",
+            "disabled": true,
+            "link": [
+                {
+                    "rel": "HOME",
+                    "href": "https://www.npmjs.com/"
+                }
+            ],
+            "settings": {
+                "hidden": false,
+                "src": "https://registry.npmjs.org",
+                "dst": "/srv/mirror/npm",
+                "options": {
+                    "concurrency": 16,
+                    "scan_interval": "P7D"
+                }
+            }
+        },
         "cuda": {
             "name": "CUDA", "id": "cuda",
             "href": "/cuda", "synctype": "apt-mirror2", "syncrate": "PT6H",

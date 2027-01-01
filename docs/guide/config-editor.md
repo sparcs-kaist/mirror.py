@@ -30,6 +30,9 @@ configuration, then download the result for installation on your mirror host.
 - Switching sync methods keeps existing options. Review any reported mismatch
   before downloading. Unknown fields and external plugin options remain in the
   JSON and can be edited there.
+- A newly added npm package is disabled by default because enabling it starts a
+  full public-registry mirror. Review storage, hostname, web path, and static
+  server setup before removing `disabled: true`.
 - Syntax errors, duplicate keys, and invalid settings block configuration
   downloads. During a syntax error, the form keeps its last valid view but is
   disabled. **Copy JSON** remains available to save an unfinished draft.

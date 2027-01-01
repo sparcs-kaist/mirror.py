@@ -8,6 +8,7 @@ const BUILTIN_METHODS = [
   "local",
   "debmirror",
   "apt-mirror2",
+  "npm",
 ];
 
 const RESERVED_PACKAGE_IDS = new Set([
@@ -129,6 +130,26 @@ export const methodSchemas = {
   }),
 
   bandersnatch: optionSchema("bandersnatch options", {}),
+
+  npm: optionSchema(
+    "npm options",
+    {
+      concurrency: {
+        type: "integer",
+        minimum: 1,
+        maximum: 64,
+        default: 16,
+        description: "Maximum concurrent metadata and tarball requests.",
+      },
+      scan_interval: {
+        type: "string",
+        default: "P7D",
+        description: "Positive ISO 8601 target duration for one rolling full scan.",
+      },
+    },
+    [],
+    false,
+  ),
 
   ubuntu: optionSchema("ubuntu options", {
     trace: { type: "boolean", default: true },
@@ -481,21 +502,26 @@ export function createPackage(id, method = "rsync") {
     options.debian_mirror = "";
   } else if (method === "apt-mirror2") {
     options.config = [];
+  } else if (method === "npm") {
+    options.concurrency = 16;
+    options.scan_interval = "P7D";
   }
-  return {
+  const packageValue = {
     name: id || "New Package",
     id,
     href: id ? `/${id}` : "",
     synctype: method,
-    syncrate: method === "local" ? "" : method === "ftpsync" ? "PUSH" : "PT6H",
+    syncrate: method === "local" ? "" : method === "ftpsync" ? "PUSH" : method === "npm" ? "PT1H" : "PT6H",
     link: [],
     settings: {
       hidden: false,
-      src: "",
+      src: method === "npm" ? "https://registry.npmjs.org" : "",
       dst: id ? `/srv/mirror/${id}` : "",
       options,
     },
   };
+  if (method === "npm") packageValue.disabled = true;
+  return packageValue;
 }
 
 function isObject(value) {
@@ -595,6 +621,75 @@ function validDuration(value) {
   if (!match.slice(1).some(Boolean)) return false;
   if (value.includes("T") && !match.slice(2).some(Boolean)) return false;
   return true;
+}
+
+function validPositiveDuration(value) {
+  if (!validDuration(value) || value === "" || value === "PUSH") return false;
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(value);
+  if (match === null) return false;
+  const [days, hours, minutes, seconds] = match.slice(1).map((part) => BigInt(part || 0));
+  const total = days * 86400n + hours * 3600n + minutes * 60n + seconds;
+  return total > 0n && total <= 9223372036854775807n;
+}
+
+function validDnsHostname(value) {
+  if (typeof value !== "string" || value.length > 253 || value.endsWith(".")) return false;
+  const labels = value.split(".");
+  return labels.every((label) => (
+    label.length >= 1
+    && label.length <= 63
+    && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)
+  ));
+}
+
+function validNpmWebPath(value) {
+  if (typeof value !== "string" || !value.startsWith("/") || value.includes("//")) return false;
+  if (value === "/") return true;
+  const path = value.endsWith("/") ? value.slice(0, -1) : value;
+  return path.slice(1).split("/").every((part) => (
+    part !== "." && part !== ".." && /^[A-Za-z0-9._~-]+$/.test(part)
+  ));
+}
+
+function validNpmDestination(value) {
+  if (typeof value !== "string" || value === "/" || !value.startsWith("/")) return false;
+  if (normalizeLinuxPath(value) !== value || /[\u0000-\u001f\u007f\\]/.test(value)) return false;
+  return value.slice(1).split("/").every((part) => (
+    part !== "." && part !== ".." && /^[A-Za-z0-9._~-]+$/.test(part)
+  ));
+}
+
+function validateNpm(packageValue, packagePath, configValue, issues) {
+  const settings = packageValue.settings;
+  if (!isObject(settings)) return;
+  if (!validDnsHostname(configValue.hostname)) {
+    issues.push({ path: ["hostname"], message: "npm requires a DNS hostname without a scheme, credentials, port, or path.", severity: "error" });
+  }
+  if (!validNpmWebPath(packageValue.href)) {
+    issues.push({ path: [...packagePath, "href"], message: "npm href must be an absolute web path containing safe ASCII components.", severity: "error" });
+  }
+  if (settings.src !== "https://registry.npmjs.org" && settings.src !== "https://registry.npmjs.org/") {
+    issues.push({ path: [...packagePath, "settings", "src"], message: "npm source must be https://registry.npmjs.org with an optional trailing slash.", severity: "error" });
+  }
+  if (!validNpmDestination(settings.dst)) {
+    issues.push({ path: [...packagePath, "settings", "dst"], message: "npm destination must be a normalized, non-root absolute path with safe ASCII components.", severity: "error" });
+  } else {
+    const privatePath = settings.dst.replace(/\/([^/]+)$/, "/.$1-private");
+    for (const [key, other] of Object.entries(configValue.packages)) {
+      const dst = other?.settings?.dst;
+      if (key === packagePath[1] || typeof dst !== "string" || !dst.startsWith("/")) continue;
+      const path = normalizeLinuxPath(dst);
+      if ([settings.dst, privatePath].some((root) => (
+        path === "/" || path === root || path.startsWith(`${root}/`) || root.startsWith(`${path}/`)
+      ))) {
+        issues.push({ path: [...packagePath, "settings", "dst"], message: `npm destination overlaps package ${key}.`, severity: "error" });
+      }
+    }
+  }
+  const scanInterval = settings.options?.scan_interval ?? "P7D";
+  if (!validPositiveDuration(scanInterval)) {
+    issues.push({ path: [...packagePath, "settings", "options", "scan_interval"], message: "npm scan_interval must be a positive ISO 8601 day/hour/minute/second duration.", severity: "error" });
+  }
 }
 
 function validLoggerFormat(value) {
@@ -870,7 +965,7 @@ export function validateConfig(value) {
     const methodSchema = typeof method === "string" && Object.hasOwn(methodSchemas, method) ? methodSchemas[method] : null;
     if (isObject(options) && methodSchema) {
       for (const option of Object.keys(options)) {
-        if (!Object.hasOwn(methodSchema.properties || {}, option) && method !== "apt-mirror2") {
+        if (!Object.hasOwn(methodSchema.properties || {}, option) && !["apt-mirror2", "npm"].includes(method)) {
           issues.push({ path: [...packagePath, "settings", "options", option], message: `Unknown ${method} option is preserved.`, severity: "warning" });
         }
       }
@@ -890,6 +985,7 @@ export function validateConfig(value) {
       issues.push({ path: [...packagePath, "settings", "dst"], message: "Destination is required.", severity: "error" });
     }
     if (method === "apt-mirror2") validateAptMirror(packageValue, packagePath, issues);
+    if (method === "npm") validateNpm(packageValue, packagePath, value, issues);
   }
   return issues;
 }

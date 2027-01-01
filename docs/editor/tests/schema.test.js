@@ -45,6 +45,42 @@ test('local packages require a destination directory', () => {
   )));
 });
 
+test('npm packages use safe disabled defaults', () => {
+  const packageValue = createPackage('npm', 'npm');
+  assert.equal(packageValue.disabled, true);
+  assert.equal(packageValue.syncrate, 'PT1H');
+  assert.equal(packageValue.settings.src, 'https://registry.npmjs.org');
+  assert.deepEqual(packageValue.settings.options, { concurrency: 16, scan_interval: 'P7D' });
+
+  const config = createDefaultConfig();
+  config.packages.npm = packageValue;
+  assert.deepEqual(validateConfig(config), []);
+});
+
+test('npm packages reject unsafe public and storage settings', () => {
+  const cases = [
+    [['hostname'], 'https://mirror.example.org'],
+    [['hostname'], 'mirror.example.org:443'],
+    [['packages', 'npm', 'href'], 'npm'],
+    [['packages', 'npm', 'href'], '/npm/../private'],
+    [['packages', 'npm', 'settings', 'src'], 'https://registry.npmjs.org/path'],
+    [['packages', 'npm', 'settings', 'dst'], '/srv/mirror/../npm'],
+    [['packages', 'npm', 'settings', 'options', 'concurrency'], 65],
+    [['packages', 'npm', 'settings', 'options', 'scan_interval'], 'PT0S'],
+    [['packages', 'npm', 'settings', 'options', 'scan_interval'], 'P999999999999999D'],
+  ];
+  for (const [path, value] of cases) {
+    const config = createDefaultConfig();
+    config.packages.npm = createPackage('npm', 'npm');
+    let target = config;
+    for (const part of path.slice(0, -1)) target = target[part];
+    target[path.at(-1)] = value;
+    assert.ok(validateConfig(config).some((issue) => (
+      issue.severity === 'error' && issue.path.join('.') === path.join('.')
+    )), path.join('.'));
+  }
+});
+
 test('an empty package map is valid but a missing one is not', () => {
   const config = createDefaultConfig();
   assert.deepEqual(validateConfig(config), []);

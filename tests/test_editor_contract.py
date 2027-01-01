@@ -23,6 +23,7 @@ BUILTIN_METHODS = (
     "local",
     "debmirror",
     "apt-mirror2",
+    "npm",
 )
 
 
@@ -131,6 +132,10 @@ def method_packages():
                 "check_gpg": False,
             }],
             "nthreads": 4,
+        }),
+        "npm": _package("npm", "npm", "https://registry.npmjs.org", {
+            "concurrency": 16,
+            "scan_interval": "P7D",
         }),
     }
 
@@ -253,6 +258,20 @@ def test_schema_exposes_all_builtin_method_option_schemas():
     assert exports["sameGlobal"] is True
 
 
+def test_editor_creates_disabled_npm_package_with_safe_defaults() -> None:
+    package = _run_schema("schema.createPackage('npm', 'npm')")
+
+    assert package["disabled"] is True
+    assert package["href"] == "/npm"
+    assert package["syncrate"] == "PT1H"
+    assert package["settings"] == {
+        "hidden": False,
+        "src": "https://registry.npmjs.org",
+        "dst": "/srv/mirror/npm",
+        "options": {"concurrency": 16, "scan_interval": "P7D"},
+    }
+
+
 @pytest.mark.parametrize("method", BUILTIN_METHODS)
 def test_representative_method_config_matches_editor_and_package_loader(monkeypatch, method_packages, method):
     config = _default_config()
@@ -357,3 +376,66 @@ def test_validation_reports_id_duration_and_apt_repository_conflicts():
     assert any("overlaps" in message for message in messages)
     assert any("keyring" in message for message in messages)
     assert any("Flat repositories" in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("hostname",), "https://mirror.example.org"),
+        (("hostname",), "mirror.example.org:443"),
+        (("hostname",), "-mirror.example.org"),
+        (("packages", "npm", "href"), "npm"),
+        (("packages", "npm", "href"), "/npm//registry"),
+        (("packages", "npm", "href"), "/npm/../private"),
+        (("packages", "npm", "settings", "src"), "http://registry.npmjs.org"),
+        (("packages", "npm", "settings", "src"), "https://registry.npmjs.org/path"),
+        (("packages", "npm", "settings", "dst"), "/"),
+        (("packages", "npm", "settings", "dst"), "/srv/mirror/../npm"),
+        (("packages", "npm", "settings", "dst"), "/srv/mirror/npm/"),
+        (("packages", "npm", "settings", "options", "concurrency"), 0),
+        (("packages", "npm", "settings", "options", "concurrency"), 65),
+        (("packages", "npm", "settings", "options", "scan_interval"), ""),
+        (("packages", "npm", "settings", "options", "scan_interval"), "PUSH"),
+        (("packages", "npm", "settings", "options", "scan_interval"), "PT0S"),
+        (("packages", "npm", "settings", "options", "scan_interval"), "P1W"),
+        (("packages", "npm", "settings", "options", "scan_interval"), "P999999999999999D"),
+    ],
+)
+def test_validation_rejects_unsafe_npm_settings(path: tuple[str, ...], value: object) -> None:
+    config = _default_config()
+    config["packages"] = {"npm": _package(
+        "npm",
+        "npm",
+        "https://registry.npmjs.org",
+        {"concurrency": 16, "scan_interval": "P7D"},
+    )}
+    _set_nested(config, path, value)
+
+    errors = [
+        issue for issue in _run_schema("schema.validateConfig(payload)", config)
+        if issue["severity"] == "error"
+    ]
+
+    assert any(issue["path"] == list(path) for issue in errors)
+
+
+def test_validation_accepts_npm_url_variants_and_option_defaults() -> None:
+    config = _default_config()
+    package = _package("npm", "npm", "https://registry.npmjs.org/", {})
+    package["href"] = "/nested/npm/"
+    config["packages"] = {"npm": package}
+
+    assert _run_schema("schema.validateConfig(payload)", config) == []
+
+
+@pytest.mark.parametrize("other", ["/srv/npm", "/srv/npm/src", "/srv/.npm-private", "/srv"])
+def test_validation_rejects_overlapping_npm_destinations(other: str) -> None:
+    config = _default_config()
+    config["packages"] = {
+        "npm": _package("npm", "npm", "https://registry.npmjs.org", {}),
+        "other": _package("other", "rsync", "rsync://example.test/", {}),
+    }
+    config["packages"]["npm"]["settings"]["dst"] = "/srv/npm"
+    config["packages"]["other"]["settings"]["dst"] = other
+    issues = _run_schema("schema.validateConfig(payload)", config)
+    assert any(issue["severity"] == "error" and "overlaps" in issue["message"] for issue in issues)
