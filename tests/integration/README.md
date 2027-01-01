@@ -1,6 +1,6 @@
 # Integration Tests
 
-End-to-end tests for `mirror.py` running against real rsync, ftpsync (archvsync), lftp, debmirror, and apt-mirror2 upstream fixtures in Docker. Verifies that the master-worker daemon pair correctly performs syncs, recovers from process restarts, and persists state — none of which is provable with the in-process unit suite under `tests/`.
+End-to-end tests for `mirror.py` running against real rsync, ftpsync (archvsync), lftp, debmirror, apt-mirror2, and npm upstream fixtures in Docker. Verifies that the master-worker daemon pair correctly performs syncs, recovers from process restarts, and persists state — none of which is provable with the in-process unit suite under `tests/`.
 
 These tests are **deselected by default** (`pyproject.toml` sets `addopts = -m 'not integration'`). Run them explicitly:
 
@@ -15,13 +15,14 @@ exercise in-progress changes immediately — no PyPI round-trip needed. The
 wheel is placed in `docker/mirror/dist/` (gitignored) and rebuilt only when
 the source SHA changes.
 
-First run builds the wheel and five Docker images. Subsequent
+First run builds the wheel and seven Docker images. Subsequent
 runs reuse both the wheel and cached images.
 
 ## Container topology
 
-Five containers share the default bridge network defined in `docker-compose.yml`:
-`mirror`, `rsync-fixture`, `ftpsync-fixture`, `lftp-fixture`, and `apt-fixture`.
+Seven containers use the Compose networks defined in `docker-compose.yml`:
+`mirror`, `rsync-fixture`, `ftpsync-fixture`, `lftp-fixture`, `apt-fixture`,
+`npm-fixture`, and `npm-client`.
 The diagram below shows the original rsync/ftpsync paths; the shared APT fixture
 serves both debmirror and apt-mirror2 over HTTP port 8000 and FTP port 2121.
 
@@ -49,6 +50,13 @@ serves both debmirror and apt-mirror2 over HTTP port 8000 and FTP port 2121.
 ```
 
 `${TMP}` is a per-session host temp dir (set as the `INTEGRATION_TMP` env var by `conftest.py`). pytest reads `stat.json`, package logs, and the published mirror tree directly from these bind-mounted paths.
+
+The npm fixture owns the isolated aliases `registry.npmjs.org` and
+`replicate.npmjs.com` and creates a short-lived test CA in a named volume.
+Only the mirror and npm-client containers trust it. The npm client runs Nginx
+at `https://mirror.test/npm/` over the read-only publish mount and has only an
+internal Docker network, so cold-cache `npm install` and `npm ci` cannot reach
+the public Internet.
 
 Container names are pinned (`container_name: mirror|rsync-fixture|ftpsync-fixture`) so `docker exec mirror …` works regardless of the compose project name.
 
@@ -114,6 +122,7 @@ fixture resources are shared.
 | `test_e2e_rsync.py` | Basic rsync; FFTS short-circuit when upstream unchanged; full sync when FFTS file changed |
 | `test_e2e_debmirror.py` | Signed HTTP option discovery, explicit subsets, updates and cleanup, and failure recovery |
 | `test_e2e_apt_mirror2.py` | Multiple signed flat repositories, source indexes, automatic cleanup, hash and key failures, and FTP discovery |
+| `test_e2e_npm.py` | Static initial and incremental npm sync, cold-cache installs, lockfiles, file repair, permanent withdrawals, manual maintenance and checkpoint recovery after a master restart |
 | `test_e2e_ftpsync.py` | Basic ftpsync; offline fallback exercises the embedded base64 archvsync (`mirror/sync/_ftpsync_script.py`) by forcing git clone failure while keeping fixture networking available |
 | `test_master_restart.py` | Master restart during a 200MB sync does not kill worker subprocess (PID stable); master reconnects and sync completes |
 | `test_worker_restart.py` | Worker restart recovery; master gracefully handles worker unavailability |

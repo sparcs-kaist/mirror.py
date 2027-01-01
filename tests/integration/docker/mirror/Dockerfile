@@ -11,6 +11,11 @@ RUN for wheel in /tmp/mirror_py-*.whl; do python3 -m pip install --no-cache-dir 
 
 RUN mirror setup
 
+# systemd services do not inherit the container's SSL_CERT_FILE environment.
+RUN mkdir -p /etc/systemd/system/mirror-worker.service.d && \
+    printf '[Service]\nEnvironment=SSL_CERT_FILE=/certs/ca.crt\nEnvironment=SSL_CERT_DIR=/certs\n' \
+        > /etc/systemd/system/mirror-worker.service.d/npm-test.conf
+
 COPY config.json /etc/mirror/config.json
 
 RUN systemctl enable mirror.service mirror-worker.service

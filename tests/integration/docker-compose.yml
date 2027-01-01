@@ -54,6 +54,42 @@ services:
       retries: 10
       start_period: 3s
 
+  npm-fixture:
+    container_name: npm-fixture
+    build:
+      context: docker/npm-fixture
+    expose:
+      - "443"
+    networks:
+      default:
+        aliases:
+          - registry.npmjs.org
+          - replicate.npmjs.com
+      npm-test-network:
+        aliases:
+          - registry.npmjs.org
+          - replicate.npmjs.com
+    volumes:
+      - npm-test-certificates:/certs
+      - npm-test-state:/srv/npm-state
+
+  npm-client:
+    container_name: npm-client
+    build:
+      context: docker/npm-client
+    depends_on:
+      npm-fixture:
+        condition: service_healthy
+    networks:
+      npm-test-network:
+        aliases:
+          - mirror.test
+    volumes:
+      - npm-test-certificates:/certs:ro
+      - "${INTEGRATION_TMP}/publish:/srv/publish:ro"
+    environment:
+      - NODE_EXTRA_CA_CERTS=/certs/ca.crt
+
   mirror:
     container_name: mirror
     build:
@@ -72,6 +108,10 @@ services:
         condition: service_healthy
       apt-fixture:
         condition: service_healthy
+      npm-fixture:
+        condition: service_healthy
+      npm-client:
+        condition: service_healthy
     volumes:
       - "${INTEGRATION_TMP}/publish:/srv/publish"
       - "${INTEGRATION_TMP}/state:/var/lib/mirror"
@@ -79,5 +119,15 @@ services:
       - "./docker/apt-fixture/keyring.gpg:/etc/mirror/debmirror-test.gpg:ro"
       - "./docker/apt-fixture/key-ubuntu2404.gpg:/etc/mirror/apt-mirror2-ubuntu2404.gpg:ro"
       - "./docker/apt-fixture/key-ubuntu2604.gpg:/etc/mirror/apt-mirror2-ubuntu2604.gpg:ro"
+      - "npm-test-certificates:/certs:ro"
     environment:
       - PYTHONUNBUFFERED=1
+      - SSL_CERT_FILE=/certs/ca.crt
+
+volumes:
+  npm-test-certificates:
+  npm-test-state:
+
+networks:
+  npm-test-network:
+    internal: true

@@ -1,0 +1,403 @@
+"""End-to-end npm full-mirror tests against an isolated HTTPS registry."""
+
+import json
+import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from .helpers import latest_package_log_text, run_fixture_python, write_container_config
+
+PACKAGE_ID = "npm"
+FIXTURE_CONTAINER = "npm-fixture"
+CLIENT_CONTAINER = "npm-client"
+
+
+def _set_fixture_state(state: str) -> None:
+    """Select one atomic fixture registry generation."""
+    subprocess.run(
+        ["docker", "exec", FIXTURE_CONTAINER, "python", "/server.py", "set", state],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _set_fixture_offline(offline: bool) -> None:
+    """Enable or disable the fixture's upstream failure gate."""
+    script = (
+        "import pathlib; "
+        "p=pathlib.Path('/srv/npm-state/deny'); "
+        + ("p.touch()" if offline else "p.unlink(missing_ok=True)")
+    )
+    run_fixture_python(FIXTURE_CONTAINER, script)
+
+
+def _wait_for_completion(mirror_stack: Any, previous_lastsync: float, timeout: float = 120) -> float:
+    """Wait for one new successful npm sync."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = mirror_stack.package_status(PACKAGE_ID)
+        lastsync = mirror_stack.package_lastsync(PACKAGE_ID)
+        if status == "ACTIVE" and lastsync > previous_lastsync:
+            return lastsync
+        if status == "ERROR" and lastsync > previous_lastsync:
+            raise AssertionError(
+                f"npm sync failed: {latest_package_log_text(mirror_stack, PACKAGE_ID)}"
+            )
+        time.sleep(0.25)
+    raise TimeoutError(
+        f"npm sync did not complete in {timeout}s: "
+        f"status={mirror_stack.package_status(PACKAGE_ID)!r}, "
+        f"lastsync={mirror_stack.package_lastsync(PACKAGE_ID)!r}"
+    )
+
+
+def _sync(mirror_stack: Any, timeout: float = 120) -> float:
+    """Trigger and wait for one successful npm generation."""
+    previous = mirror_stack.package_lastsync(PACKAGE_ID)
+    mirror_stack.trigger_sync(PACKAGE_ID)
+    return _wait_for_completion(mirror_stack, previous, timeout)
+
+
+def _run_client(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run a bounded command in the isolated npm client container."""
+    return subprocess.run(
+        ["docker", "exec", CLIENT_CONTAINER, *args],
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _assert_ready_state(mirror_stack: Any) -> None:
+    """Assert persisted npm state reached steady incremental mode."""
+    package = mirror_stack.stat_json()["packages"][PACKAGE_ID]
+    npm_state = package["status"]["statusinfo"]["npm"]
+    assert npm_state["phase"] == "incremental"
+
+
+def _npm_progress(mirror_stack: Any) -> dict[str, Any]:
+    """Return the persisted private progress for the configured npm mirror."""
+    package = mirror_stack.stat_json()["packages"][PACKAGE_ID]
+    return package["status"]["statusinfo"]["npm"]
+
+
+def _run_maintenance(mirror_stack: Any, mode: str) -> None:
+    """Run one npm standalone maintenance mode inside the mirror container."""
+    result = mirror_stack.docker_exec(
+        "mirror", "standalone", "npm",
+        "--config", "/etc/mirror/config.json",
+        "--id", PACKAGE_ID,
+        "--option", f"mode={mode}",
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"npm {mode} failed: stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+
+
+def _assert_private_storage_is_not_served(mirror_stack: Any) -> None:
+    """Verify private lock, marker and staging exist but have no HTTP mapping."""
+    private = "/srv/publish/.npm-private"
+    mirror_stack.docker_exec("test", "-f", f"{private}/owner.json")
+    mirror_stack.docker_exec("test", "-f", f"{private}/lock")
+    mirror_stack.docker_exec("test", "-d", f"{private}/staging")
+    paths = [
+        "/.npm-private/owner.json",
+        "/.npm-private/lock",
+        "/.npm-private/staging/",
+        "/npm/.npm-private/owner.json",
+        "/npm/%2e%2e/.npm-private/owner.json",
+    ]
+    script = (
+        "Promise.all(JSON.parse(process.argv[1]).map(p=>"
+        "fetch('https://mirror.test'+p).then(r=>r.status)))"
+        ".then(s=>{console.log(JSON.stringify(s));if(s.some(x=>x!==404))process.exit(1)})"
+    )
+    result = _run_client("node", "-e", script, json.dumps(paths), check=False)
+    assert result.returncode == 0, (
+        f"private npm storage was exposed: stdout={result.stdout!r} "
+        f"stderr={result.stderr!r}"
+    )
+
+
+def _assert_cold_client_install() -> None:
+    """Install and reproduce the fixture dependency graph from cold caches."""
+    _run_client(
+        "node", "-e",
+        "Promise.all(['demo','@test%2fdep'].map(async path=>{"
+        "const r=await fetch('https://mirror.test/npm/'+path);"
+        "if(!r.ok||!r.headers.get('content-type')?.startsWith('application/json'))process.exit(1);"
+        "const doc=await r.json();if(doc.name!==decodeURIComponent(path))process.exit(1)}))",
+    )
+    prepare = _run_client(
+        "sh", "-c",
+        "rm -rf /tmp/npm-e2e /tmp/npm-cache-install /tmp/npm-cache-ci /tmp/npm-cache-legacy && "
+        "mkdir -p /tmp/npm-e2e && cd /tmp/npm-e2e && npm init -y >/dev/null",
+    )
+    assert prepare.returncode == 0
+
+    _set_fixture_offline(True)
+    try:
+        install = _run_client(
+            "npm", "install", "demo@1.0.0",
+            "--prefix=/tmp/npm-e2e",
+            "--registry=https://mirror.test/npm/",
+            "--cache=/tmp/npm-cache-install",
+            "--ignore-scripts", "--no-audit", "--fetch-retries=0",
+        )
+        assert "added 2 packages" in install.stdout
+        _run_client(
+            "node", "-e",
+            "const d=require('/tmp/npm-e2e/node_modules/demo/package.json');"
+            "const s=require('/tmp/npm-e2e/node_modules/@test/dep/package.json');"
+            "if(d.version!=='1.0.0'||s.version!=='1.0.0')process.exit(1)",
+        )
+        lock = json.loads(_run_client("cat", "/tmp/npm-e2e/package-lock.json").stdout)
+        urls = {entry["resolved"] for entry in lock["packages"].values() if "resolved" in entry}
+        assert urls == {
+            "https://mirror.test/npm/demo/-/demo-1.0.0.tgz",
+            "https://mirror.test/npm/@test/dep/-/dep-1.0.0.tgz",
+        }
+
+        _run_client("rm", "-rf", "/tmp/npm-e2e/node_modules")
+        ci = _run_client(
+            "npm", "ci",
+            "--prefix=/tmp/npm-e2e",
+            "--registry=https://mirror.test/npm/",
+            "--cache=/tmp/npm-cache-ci",
+            "--ignore-scripts", "--no-audit", "--fetch-retries=0",
+        )
+        assert "added 2 packages" in ci.stdout
+
+        # Reproduce a lockfile made before switching to a prefixed mirror.
+        _run_client(
+            "node", "-e",
+            "const fs=require('fs'),p='/tmp/npm-e2e/package-lock.json';"
+            "fs.writeFileSync(p,fs.readFileSync(p,'utf8').replaceAll("
+            "'https://mirror.test/npm/','https://registry.npmjs.org/'))",
+        )
+        legacy = _run_client(
+            "npm", "ci", "--prefix=/tmp/npm-e2e", "--registry=https://mirror.test/npm/",
+            "--cache=/tmp/npm-cache-legacy", "--ignore-scripts", "--no-audit", "--fetch-retries=0",
+        )
+        assert "added 2 packages" in legacy.stdout
+    finally:
+        _set_fixture_offline(False)
+
+
+@pytest.fixture
+def npm_stack(mirror_stack: Any) -> Iterator[Any]:
+    """Install a manual-only npm package for the duration of this test."""
+    _set_fixture_offline(False)
+    _set_fixture_state("v1")
+    original = mirror_stack.docker_exec("cat", "/etc/mirror/config.json").stdout
+    config = json.loads(original)
+    config["packages"][PACKAGE_ID] = {
+        "name": PACKAGE_ID, "id": PACKAGE_ID, "href": "/npm", "link": [],
+        "synctype": "npm", "syncrate": "PT0S",
+        "settings": {
+            "hidden": False, "src": "https://registry.npmjs.org",
+            "dst": f"/srv/publish/{PACKAGE_ID}",
+            "options": {"concurrency": 2, "scan_interval": "PT1S"},
+        },
+    }
+    try:
+        write_container_config("mirror", json.dumps(config))
+        mirror_stack.docker_exec("mirror", "config", "reload")
+        yield mirror_stack
+    finally:
+        write_container_config("mirror", original)
+        mirror_stack.docker_exec("mirror", "config", "reload")
+
+
+@pytest.mark.integration
+def test_npm_static_mirror_updates_repairs_and_removes(npm_stack: Any) -> None:
+    """A real daemon sync produces a cold-installable and repairable static mirror."""
+    mirror_stack = npm_stack
+    _sync(mirror_stack)
+    _assert_ready_state(mirror_stack)
+
+    destination = mirror_stack.publish_dir / PACKAGE_ID
+    demo_v1 = destination / "demo/-/demo-1.0.0.tgz"
+    dep_v1 = destination / "@test/dep/-/dep-1.0.0.tgz"
+    assert demo_v1.is_file()
+    assert dep_v1.is_file()
+    metadata = json.loads((destination / "demo/index.json").read_text())
+    assert metadata["versions"]["1.0.0"]["dist"]["tarball"] == (
+        "https://mirror.test/npm/demo/-/demo-1.0.0.tgz"
+    )
+    _assert_cold_client_install()
+
+    _assert_private_storage_is_not_served(mirror_stack)
+
+    _set_fixture_state("v2")
+    _sync(mirror_stack)
+    demo_v2 = destination / "demo/-/demo-2.0.0.tgz"
+    assert demo_v1.is_file()
+    assert demo_v2.is_file()
+    metadata = json.loads((destination / "demo/index.json").read_text())
+    assert set(metadata["versions"]) == {"1.0.0", "2.0.0"}
+
+    mirror_stack.docker_exec("rm", "/srv/publish/npm/demo/-/demo-2.0.0.tgz")
+    assert not demo_v2.exists()
+    _sync(mirror_stack)
+    assert demo_v2.is_file()
+
+    _set_fixture_state("unpublished")
+    for _ in range(3):
+        _sync(mirror_stack)
+        if not demo_v1.exists():
+            break
+    assert not demo_v1.exists()
+    assert demo_v2.is_file()
+    metadata = json.loads((destination / "demo/index.json").read_text())
+    assert set(metadata["versions"]) == {"2.0.0"}
+
+    _set_fixture_state("removed")
+    demo_index = destination / "demo/index.json"
+    for _ in range(4):
+        _sync(mirror_stack)
+        if not demo_index.exists():
+            break
+    assert not demo_index.exists()
+    assert not demo_v2.exists()
+    assert not (destination / "demo").exists()
+    assert dep_v1.is_file()
+
+    # All internal state remains outside the directory Nginx maps to /npm/.
+    assert not list(destination.rglob("*.part"))
+    assert not list(destination.rglob("*checkpoint*"))
+
+
+@pytest.mark.integration
+def test_npm_manual_maintenance_repairs_without_advancing_state(npm_stack: Any) -> None:
+    """Standalone verify and refresh repair data without changing daemon progress."""
+    mirror_stack = npm_stack
+    _set_fixture_state("v2")
+    _sync(mirror_stack)
+    _assert_ready_state(mirror_stack)
+
+    destination = mirror_stack.publish_dir / PACKAGE_ID
+    tarball = destination / "demo/-/demo-2.0.0.tgz"
+    index = destination / "demo/index.json"
+    original_tarball = tarball.read_bytes()
+    original_progress = _npm_progress(mirror_stack)
+
+    corrupt_script = (
+        "from pathlib import Path; "
+        "p=Path('/srv/publish/npm/demo/-/demo-2.0.0.tgz'); "
+        "b=p.read_bytes(); p.write_bytes(b'X'*len(b))"
+    )
+    mirror_stack.docker_exec("python", "-c", corrupt_script)
+    assert tarball.stat().st_size == len(original_tarball)
+    assert tarball.read_bytes() != original_tarball
+
+    _run_maintenance(mirror_stack, "verify")
+    assert tarball.read_bytes() == original_tarball
+    assert _npm_progress(mirror_stack) == original_progress
+
+    remove_version_script = (
+        "import json; from pathlib import Path; "
+        "p=Path('/srv/publish/npm/demo/index.json'); "
+        "d=json.loads(p.read_text()); d['versions'].pop('1.0.0'); "
+        "p.write_text(json.dumps(d, separators=(',', ':')))"
+    )
+    mirror_stack.docker_exec("python", "-c", remove_version_script)
+    assert set(json.loads(index.read_text())["versions"]) == {"2.0.0"}
+
+    _run_maintenance(mirror_stack, "refresh")
+    assert set(json.loads(index.read_text())["versions"]) == {"1.0.0", "2.0.0"}
+    assert _npm_progress(mirror_stack) == original_progress
+    _assert_private_storage_is_not_served(mirror_stack)
+
+    # A public address change must rewrite unchanged indexes without refetching archives.
+    inode = tarball.stat().st_ino
+    config = json.loads(mirror_stack.docker_exec("cat", "/etc/mirror/config.json").stdout)
+    config["hostname"] = "new.test"
+    config["packages"][PACKAGE_ID]["href"] = "/mirrors/npm/"
+    write_container_config("mirror", json.dumps(config))
+    mirror_stack.docker_exec("mirror", "config", "reload")
+    _sync(mirror_stack)
+    dist = json.loads(index.read_text())["versions"]["2.0.0"]["dist"]
+    assert dist["tarball"] == "https://new.test/mirrors/npm/demo/-/demo-2.0.0.tgz"
+    assert tarball.stat().st_ino == inode
+
+
+@contextmanager
+def _hold_first_catalog_page(stack: Any) -> Iterator[dict]:
+    """Pause the initial job after persistence of its starting sequence."""
+    gate = "from pathlib import Path; root=Path('/srv/npm-state'); "
+    run_fixture_python(FIXTURE_CONTAINER, gate + "(root/'waiting').unlink(missing_ok=True); (root/'pause').touch()")
+    try:
+        stack.trigger_sync(PACKAGE_ID)
+        run_fixture_python(FIXTURE_CONTAINER, gate + """
+import time
+deadline = time.monotonic() + 15
+while not (root / 'waiting').exists():
+    assert time.monotonic() < deadline, 'worker did not reach the catalog'
+    time.sleep(0.1)
+""")
+        yield _npm_progress(stack)
+    finally:
+        run_fixture_python(FIXTURE_CONTAINER, gate + "(root/'pause').unlink(missing_ok=True)")
+
+
+@pytest.mark.integration
+def test_npm_worker_loss_resumes_from_persisted_sequence(npm_stack: Any) -> None:
+    """Losing a worker mid-page must retain the first registry sequence."""
+    stack = npm_stack
+    with _hold_first_catalog_page(stack) as initial:
+        assert initial["initial_seq"] == 2
+        stack.restart_process("worker")
+        stack.wait_for_worker_ready()
+    stack.wait_for_status(PACKAGE_ID, "ERROR", timeout=90)
+    assert _npm_progress(stack)["last_key"] == ""
+    _set_fixture_state("v2")
+    _sync(stack)
+    completed = _npm_progress(stack)
+    assert completed["run_id"] != initial["run_id"]
+    assert completed["initial_seq"] == 2
+    assert completed["last_seq"] == 3 and completed["phase"] == "incremental"
+    assert (stack.publish_dir / PACKAGE_ID / "demo/-/demo-2.0.0.tgz").is_file()
+
+
+@pytest.mark.integration
+def test_npm_master_restart_acknowledges_pending_batch(npm_stack: Any) -> None:
+    """Hold the catalog until the master stops, then observe a live pending checkpoint."""
+    stack = npm_stack
+    previous = stack.package_lastsync(PACKAGE_ID)
+    stopped = False
+    try:
+        with _hold_first_catalog_page(stack) as initial:
+            pid = stack.worker_progress(PACKAGE_ID)["info"]["pid"]
+            stack.stop_process("master")
+            stopped = True
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            progress = stack.worker_progress(PACKAGE_ID)
+            if "npm_checkpoint" in progress:
+                break
+            time.sleep(0.1)
+        assert progress["syncing"] and progress["info"]["pid"] == pid
+        pending = progress["npm_checkpoint"]
+        assert pending["run_id"] == initial["run_id"]
+        assert pending["batch"] == initial["batch"] + 1
+        assert _npm_progress(stack) == initial
+    finally:
+        if stopped:
+            stack.start_process("master")
+            stack.wait_for_master_ready()
+
+    _wait_for_completion(stack, previous)
+    completed = _npm_progress(stack)
+    assert completed["run_id"] == initial["run_id"]
+    assert completed["batch"] > pending["batch"]
+    assert completed["phase"] == "incremental"
