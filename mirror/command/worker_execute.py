@@ -27,6 +27,28 @@ def worker_execute_group() -> None:
     """Standalone worker-side syncs that run without the daemon."""
 
 
+@worker_execute_group.command("npm", no_args_is_help=True)
+@click.option("--dst", required=True)
+@click.option("--hostname", required=True)
+@click.option("--href", required=True)
+@click.option("--concurrency", type=click.IntRange(1, 64), required=True)
+@click.option("--scan-interval", type=click.IntRange(min=1), required=True)
+@click.option("--syncrate", type=click.IntRange(min=0), required=True)
+@click.option("--max-runtime", type=click.IntRange(min=0), required=True)
+@click.option("--mode", type=click.Choice(["sync", "verify", "refresh"]), required=True)
+def npm_cmd(dst: str, hostname: str, href: str, concurrency: int, scan_interval: int, syncrate: int, max_runtime: int, mode: str) -> None:
+    """Synchronize or verify a static public npm mirror."""
+    import logging
+
+    from mirror.sync.npm import run_worker
+
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s # %(message)s")
+    try:
+        run_worker(dst, hostname, href, concurrency, scan_interval, syncrate, max_runtime, mode)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @worker_execute_group.command("ubuntu", no_args_is_help=True)
 @click.option(
     "--src", required=True, type=str,

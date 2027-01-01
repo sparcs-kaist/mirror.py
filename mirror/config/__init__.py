@@ -241,6 +241,7 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
             with plugins:
                 candidate_packages = mirror.structure.Packages(final_stat_packages)
+                _validate_npm_settings(candidate_packages, candidate_conf.hostname)
                 for candidate in candidate_packages.values():
                     if not candidate.is_syncing():
                         continue
@@ -315,6 +316,17 @@ def _serialize_current_plugin_settings() -> dict:
     return out
 
 
+def _validate_npm_settings(packages: mirror.structure.Packages, hostname: str) -> None:
+    for package in packages.values():
+        if package.synctype == "npm":
+            from mirror.sync._npm_state import Settings
+
+            settings = Settings.from_package(package, hostname)
+            settings.check_destinations(
+                (other.pkgid, other.settings.dst) for other in packages.values() if other is not package
+            )
+
+
 def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packages:
     """Build candidate Packages from sanitized config without mutating state.
 
@@ -342,7 +354,9 @@ def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packa
         existing = current_stat_packages.get(pkgid)
         simulated[pkgid] = _merge_package_config_with_stat(pkg_config, existing)
 
-    return mirror.structure.Packages(simulated)
+    packages = mirror.structure.Packages(simulated)
+    _validate_npm_settings(packages, sanitized_dict.get("hostname", ""))
+    return packages
 
 
 def _perform_reload() -> dict:
@@ -684,14 +698,31 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
         "packages": packages_dict,
     }
 
-    return _apply_status_transform(full_stat, mirror.plugin._stat_transform_owner, "Stat")
+    result = _apply_status_transform(full_stat, mirror.plugin._stat_transform_owner, "Stat")
+    if result is not full_stat:
+        for pkg_id, data in packages_dict.items():
+            checkpoint = data["status"]["statusinfo"].get("npm")
+            if checkpoint is None:
+                continue
+            try:
+                persisted = result["packages"][pkg_id]["status"]["statusinfo"]["npm"]
+            except (KeyError, TypeError):
+                persisted = None
+            if persisted != checkpoint:
+                mirror.log.warning(f"Ignoring stat transform that changed the npm checkpoint for {pkg_id}")
+                return full_stat
+    return result
 
 
-def save_stat_data() -> None:
-    """Saves the current package states to the persistent stat file."""
+def save_stat_data() -> bool:
+    """Save the current package states.
+
+    Returns:
+        True only after the atomic replacement succeeded.
+    """
     if not STAT_DATA_PATH:
         mirror.log.error("Cannot save stat data, path not set.")
-        return
+        return False
 
     with _reload_state_lock:
         full_stat = _build_stat_payload(mirror.conf.name, mirror.packages)
@@ -699,6 +730,8 @@ def save_stat_data() -> None:
             _atomic_write_json(STAT_DATA_PATH, full_stat, mode=0o600)
         except (OSError, TypeError, ValueError) as e:
             mirror.log.error(f"Failed to save stat data to {STAT_DATA_PATH}: {e}")
+            return False
+        return True
 
 
 def _resolve_output_path(plugin_name: str, output: mirror.plugin.StatusOutput) -> Path:

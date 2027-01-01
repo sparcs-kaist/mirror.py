@@ -399,6 +399,7 @@ _BUILTIN_ENTRY_POINTS: list[tuple[str, str]] = [
     ("mirror.sync.ftpsync", "plugin"),
     ("mirror.sync.lftp", "plugin"),
     ("mirror.sync.bandersnatch", "plugin"),
+    ("mirror.sync.npm", "plugin"),
     ("mirror.sync.local", "plugin"),
     ("mirror.sync.ubuntu", "plugin"),
     ("mirror.sync.jigdo", "plugin"),

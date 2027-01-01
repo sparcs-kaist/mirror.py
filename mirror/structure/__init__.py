@@ -63,6 +63,7 @@ class Package:
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
         running_synctype: str | None = None
+        npm: dict | None = None
 
         @classmethod
         def from_dict(cls, data: dict) -> "Package.StatusInfo":
@@ -71,6 +72,7 @@ class Package:
                 "lastsuccesslog",
                 "runninglog",
                 "running_synctype",
+                "npm",
                 "errorcount",
                 "lastsuccesstime",
                 "lasterrortime",
@@ -195,6 +197,8 @@ class Package:
             "statusinfo": self.statusinfo.to_dict(),
         }
         info = package_dict["status"]["statusinfo"]
+        if info["npm"] is None:
+            info.pop("npm")
         if self.is_syncing():
             info["running_synctype"] = self.synctype
         else:
@@ -210,6 +214,8 @@ class Package:
         Returns:
             data(dict): Display and runtime status fields without package settings.
         """
+        info = self.statusinfo.to_dict()
+        info.pop("npm", None)
         return {
             "id": self.pkgid,
             "name": self.name,
@@ -222,7 +228,7 @@ class Package:
             "timestamp": self.timestamp,
             "status": {
                 "status": self.status,
-                "statusinfo": self.statusinfo.to_dict(),
+                "statusinfo": info,
             },
         }
 

@@ -233,7 +233,34 @@ def standalone(synctype: str, src: str | None, dst: str | None, option: tuple, o
     _validate_required_sync_paths(synctype, src, dst)
 
     # 2. Build or load config.
-    if config is not None:
+    if synctype == "npm":
+        from mirror.config import _read_config
+        from mirror.sync._npm_state import Settings
+
+        if not config or click.get_current_context().get_parameter_source("pkgid") is click.core.ParameterSource.DEFAULT:
+            raise click.UsageError("npm maintenance requires --config and --id")
+        if src is not None or dst is not None:
+            raise click.UsageError("npm maintenance uses the configured source and destination")
+        try:
+            data = _read_config(Path(config))
+            selected = data["packages"][pkgid]
+            if selected["synctype"] != "npm" or selected["id"] != pkgid:
+                raise ValueError("expected an npm package matching --id")
+            mirror.conf = mirror.structure.Config.load_from_dict(data)
+            settings = selected["settings"]
+            src, dst = settings["src"], settings["dst"]
+            href = selected["href"]
+            npm_settings = Settings.parse(src, dst, mirror.conf.hostname, href, settings.get("options", {}))
+            npm_settings.check_destinations(
+                (key, value["settings"]["dst"]) for key, value in data["packages"].items() if key != pkgid
+            )
+        except (KeyError, TypeError, ValueError, OSError, mirror.ConfigurationError) as exc:
+            raise click.UsageError(f"Invalid npm maintenance configuration: {exc}") from exc
+        if uid is None:
+            uid = mirror.conf.uid
+        if gid is None:
+            gid = mirror.conf.gid
+    elif config is not None:
         config_text = Path(config).read_text(encoding="utf-8")
         mirror.conf = mirror.structure.Config.load_from_dict(json.loads(config_text))
     else:
@@ -247,10 +274,14 @@ def standalone(synctype: str, src: str | None, dst: str | None, option: tuple, o
 
     # 3. Build options and ad-hoc package.
     opts = _parse_options(option, options_json)
+    if synctype == "npm":
+        if opts.keys() != {"mode"} or opts["mode"] not in ("verify", "refresh"):
+            raise click.UsageError("npm maintenance requires --option mode=verify or mode=refresh")
+        opts = {**settings.get("options", {}), **opts}
     cfg = {
         "id": pkgid,
         "name": pkgid,
-        "href": "",
+        "href": href if synctype == "npm" else "",
         "synctype": synctype,
         "syncrate": "",
         "link": [],

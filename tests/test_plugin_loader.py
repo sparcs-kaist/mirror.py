@@ -36,7 +36,7 @@ pytestmark = pytest.mark.usefixtures("clean_plugin_registry")
 
 def test_all_builtins_registered():
     """Phase A must populate valid records for all built-in sync types."""
-    expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
+    expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "npm", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
     assert expected == set(mirror.sync.methods)
     for name in expected:
         record = get_record(name)
@@ -47,8 +47,8 @@ def test_all_builtins_registered():
 
 
 def test_builtin_names_set_populated():
-    """_BUILTIN_NAMES must contain all nine canonical names after phase A."""
-    expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
+    """_BUILTIN_NAMES must contain all canonical names after phase A."""
+    expected = {"rsync", "ftpsync", "lftp", "bandersnatch", "npm", "local", "ubuntu", "jigdo", "debmirror", "apt-mirror2"}
     assert expected.issubset(mirror.plugin._BUILTIN_NAMES)
 
 
