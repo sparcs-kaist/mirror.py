@@ -38,6 +38,7 @@ master-worker service.
 | [jigdo](https://mirror-py.sparcs.org/sync-methods/jigdo.html) | Reconstruct Debian CD/DVD images from jigdo metadata and a package mirror | `jigdo-mirror`, `jigdo-file`, and supporting tools |
 | [debmirror](https://mirror-py.sparcs.org/sync-methods/debmirror.html) | Mirror a Debian-style archive with signed metadata discovery | `debmirror` |
 | [apt-mirror2](https://mirror-py.sparcs.org/sync-methods/apt-mirror2.html) | Mirror multiple regular or flat APT repositories under one scheduled job | Python `apt-mirror` via the optional extra |
+| [npm](https://mirror-py.sparcs.org/sync-methods/npm.html) | Full public npm registry mirror served as static metadata and tarballs | Built-in Python implementation |
 
 See each method's documentation for prerequisites, configuration examples,
 selection rules, and signature verification requirements.
@@ -256,7 +257,7 @@ Report bugs and feature requests through
 | `mirror/config/` | JSON config loading, package state persistence |
 | `mirror/structure/` | Dataclasses: Package, Config, PackageSettings, StatusInfo |
 | `mirror/socket/` | Unix socket IPC (protocol, base server/client, master, worker) |
-| `mirror/sync/` | Nine built-in sync method executors and shared sync lifecycle |
+| `mirror/sync/` | Ten built-in sync method executors and shared sync lifecycle |
 | `mirror/worker/` | Subprocess lifecycle management (create, track, prune) |
 | `mirror/event/` | Priority-based pub/sub event system |
 | `mirror/logger/` | Time-based log rotation, per-package log files, gzip compression |

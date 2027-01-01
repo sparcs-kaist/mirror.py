@@ -35,7 +35,7 @@ foreground process runner, and completion is returned to the CLI without
 persisting daemon status files.
 
 The `worker-execute` commands are another foreground path. They expose the
-specialized Ubuntu and jigdo workflows used as subprocess entry points by those
+specialized Ubuntu, jigdo and npm workflows used as subprocess entry points by those
 daemon sync methods. The apt-mirror2 and debmirror methods use private Python
 wrapper entry points instead, allowing repository discovery and native tool
 execution to happen under the worker's identity and environment.
@@ -62,6 +62,13 @@ The daemon also reconciles package state with worker jobs. It repairs a package
 whose worker job is running but whose status is stale, and eventually marks a
 stale `SYNC` package as `ERROR` when the worker no longer has its job. An
 optional global maximum runtime watchdog stops overlong worker jobs.
+
+For [npm](../sync-methods/npm.md) the worker also passes a private socket
+to the child. It retains one unacknowledged checkpoint for the master to
+collect through the authenticated worker connection. The master validates
+the active run, configuration and batch order under the reload lock, then
+atomically saves `stat.json` before acknowledging the batch. A disconnected
+master can reconnect and acknowledge the same batch without advancing twice.
 
 ## Client-facing master RPC
 
@@ -165,3 +172,4 @@ Plug-in status outputs are separate files owned by their plug-ins.
 | `jigdo` | Delegates the `worker-execute jigdo` template sync, image reconstruction, final ISO pull, and trace workflow. |
 | `debmirror` | Builds a native debmirror command, discovers omitted distributions, sections, and architectures inside the worker wrapper, and runs with isolated debmirror configuration. |
 | `apt-mirror2` | Resolves one or more APT repositories inside the worker wrapper, generates a temporary apt-mirror2 configuration, and runs the optional `apt-mirror==16` implementation. |
+| `npm` | Runs the resumable public npm registry synchronizer in the worker, with master-owned checkpoints and static output. |

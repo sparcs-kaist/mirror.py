@@ -205,7 +205,7 @@ These methods can delete files in the destination that are absent from the
 source. Missing or blank paths are rejected before synchronization.
 
 Built-in values of `SYNCTYPE` are `rsync`, `ftpsync`, `lftp`, `bandersnatch`,
-`local`, `ubuntu`, `jigdo`, `debmirror`, and `apt-mirror2`. The standalone
+`local`, `ubuntu`, `jigdo`, `debmirror`, `apt-mirror2`, and `npm`. The standalone
 command currently validates against the built-in registry before loading
 `--config`, so it does not discover external sync plug-ins.
 
@@ -216,11 +216,11 @@ command currently validates against the built-in registry before loading
 | `--dst VALUE` | empty | Local destination directory. |
 | `-o`, `--option KEY=VALUE` | none | Set a sync option. Repeat `key[]=value` to build a list. Boolean strings and integers are converted to their JSON scalar types. |
 | `--options-json JSON` | none | JSON object merged after `-o`; its keys take precedence. |
-| `--uid INTEGER` | Current UID | User ID used by delegated subprocesses. |
-| `--gid INTEGER` | Current GID | Group ID used by delegated subprocesses. |
+| `--uid INTEGER` | Current UID, configured UID for npm | User ID used by delegated subprocesses. |
+| `--gid INTEGER` | Current GID, configured GID for npm | Group ID used by delegated subprocesses. |
 | `--nice INTEGER` | `0` | Accepted niceness value. The current command does not propagate this value to the ad hoc package. |
-| `--config PATH` | none | Load global settings such as hostname and ftpsync settings from an existing main configuration instead of using temporary defaults. It does not discover external plug-ins. |
-| `--id PACKAGEID` | `standalone` | Internal package/job ID. |
+| `--config PATH` | none | Load global settings such as hostname and ftpsync settings from an existing main configuration instead of using temporary defaults. For npm maintenance it also supplies the selected package paths. It does not discover external plug-ins. |
+| `--id PACKAGEID` | `standalone` | Internal package/job ID. With npm maintenance, select an npm package from `--config`. |
 | `--state-dir PATH` | Writable `/var/lib/mirror`, otherwise a temporary directory | State and temporary workspace, notably for `ftpsync`. The path is created when explicitly supplied. |
 
 For example:
@@ -233,11 +233,23 @@ mirror standalone rsync \
   -o ffts=false
 ```
 
+npm provides manual verification and metadata refresh modes. They use the
+configured source, destination, hostname, and web path, share the daemon's
+destination lock, and do not write daemon state. The selected npm package
+must exist in the configuration. The command rejects `--src` and `--dst`
+overrides for these operations.
+
+```
+mirror standalone npm --config /etc/mirror/config.json --id npm --option mode=verify
+mirror standalone npm --config /etc/mirror/config.json --id npm --option mode=refresh
+```
+
 ## Worker-side workflow commands
 
 The `worker-execute` group contains specialized foreground workflows used by
-the `ubuntu` and `jigdo` sync plug-ins. They do not connect to the daemon or
-worker socket.
+the `ubuntu`, `jigdo` and `npm` sync plug-ins. Scheduled npm jobs require a
+private checkpoint socket passed by the worker. Use `mirror standalone npm`
+for manual npm maintenance.
 
 `apt-mirror2` and `debmirror` also perform repository discovery in the worker's
 environment, but they use private Python wrapper entry points created by their

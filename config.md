@@ -26,7 +26,7 @@ right information and emits a ready-to-use config block on its own.
 | Key          | Type   | Description                                              |
 |--------------|--------|----------------------------------------------------------|
 | `mirrorname` | string | Human-readable mirror name (shown in the web UI).        |
-| `hostname`   | string | This mirror's own FQDN. Used as the ftpsync trace host.  |
+| `hostname`   | string | This mirror's own FQDN. Used as the ftpsync trace host and as the HTTPS host for npm tarball URLs. |
 | `settings`   | object | Global daemon settings (see §2).                         |
 | `packages`   | object | Map of `package-id` to a package definition (see §3).    |
 
@@ -148,7 +148,7 @@ Every package — regardless of sync method — shares this shape:
 | `name`              | string  | Display name shown in the UI (this is the visible label).                   |
 | `id`                | string  | Internal identifier. Must equal the map key. Must not start with `_` or collide with reserved names (`get`, `items`, `keys`, `values`, `to_dict`). |
 | `href`              | string  | Web path for this mirror.                                                   |
-| `synctype`          | string  | A registered sync plugin. Built-ins: `rsync`, `ftpsync`, `lftp`, `bandersnatch`, `ubuntu`, `jigdo`, `local`, `debmirror`, `apt-mirror2`. |
+| `synctype`          | string  | A registered sync plugin. Built-ins: `rsync`, `ftpsync`, `lftp`, `bandersnatch`, `ubuntu`, `jigdo`, `local`, `debmirror`, `apt-mirror2`, `npm`. |
 | `syncrate`          | string  | Sync interval (see §3.1).                                                   |
 | `link`              | array   | List of `{ "rel", "href" }` reference links (e.g. upstream HOME).           |
 | `settings.hidden`   | bool    | Hide the package from the web UI when `true`.                               |
@@ -169,8 +169,8 @@ Every package — regardless of sync method — shares this shape:
 ## 4. Per-method `settings`
 
 Use the options documented for the selected method. Unknown-option handling
-depends on the method; `apt-mirror2` rejects unknown package and repository
-options. Do not rely on unrecognized keys being ignored.
+depends on the method; `apt-mirror2` and `npm` reject unknown options. Do not
+rely on unrecognized keys being ignored.
 
 ### 4.1 `rsync`
 
@@ -446,6 +446,34 @@ See the [apt-mirror2 reference](https://mirror-py.sparcs.org/sync-methods/apt-mi
 for full URL and path restrictions, discovery, cleanup behavior, and a complete
 package example.
 
+### 4.10 `npm`
+
+Maintain a read-only full mirror of the official public npm registry. The
+method writes static package metadata and tarballs. A separate HTTP server
+publishes the files.
+
+- `src`: exactly `https://registry.npmjs.org`, with an optional trailing slash.
+- `dst`: dedicated, normalized, non-root absolute path containing safe ASCII
+  components. It must be empty when npm mirroring first takes ownership. The
+  Worker UID/GID must be able to create it and a private sibling on the same
+  filesystem, or both must be pre-created with that ownership.
+- top-level `hostname`: DNS name used to serve the mirror, without a scheme,
+  port, credentials, or path.
+- `href`: non-empty absolute web path. The public registry URL is
+  `https://<hostname><href>/`; there is no separate public URL option.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `concurrency` | integer from 1 to 64 | `16` | Combined maximum for metadata and tarball requests. |
+| `scan_interval` | positive ISO 8601 duration | `P7D` | Target time for one rolling registry and local-file scan. |
+
+Unknown options are rejected. The initial sync mirrors every public package
+version and resumes over scheduled runs. Enable the package only after
+provisioning sufficient storage and a dedicated destination. See the
+[npm reference](https://mirror-py.sparcs.org/sync-methods/npm.html) for static
+server configuration, verification, deletion safeguards, and maintenance
+commands.
+
 ---
 
 ## 5. AI Assistant Protocol
@@ -465,6 +493,7 @@ user provides. Follow these steps:
    - Debian CD/ISO with jigdo -> `jigdo`.
    - Anonymous `ftp://` source -> `lftp`.
    - PyPI -> `bandersnatch`.
+   - Full public npm registry -> `npm`.
    - This host is the origin / no upstream -> `local`.
 
 2. **Collect the required inputs** for that method:
@@ -481,6 +510,9 @@ user provides. Follow these steps:
    - **ubuntu**: trace on/off; extra excludes if any.
    - **jigdo**: `jigdo_file` and `debian_mirror` (both required).
    - **bandersnatch**: note the separate bandersnatch config file is required.
+   - **npm**: use only the official source, collect `hostname` and a safe
+     absolute `href`, and confirm the operator intends to provision a full
+     registry mirror before setting `disabled: false`.
    - **local**: confirm `dst` is an existing directory; `src` empty.
 
 3. **Apply naming conventions exactly as the user states them.** If the user
@@ -489,8 +521,8 @@ user provides. Follow these steps:
    in kebab-case.
 
 4. **Pick a sane `syncrate`** if the user did not give one: `PT1H` for most
-   rsync/lftp mirrors, `"PUSH"` for Debian ftpsync, `""` for `local`. State the
-   assumption.
+   rsync/lftp/npm mirrors, `"PUSH"` for Debian ftpsync, `""` for `local`. State
+   the assumption.
 
 5. **Validate before output**:
    - `id` equals the map key, does not start with `_`, and is not a reserved

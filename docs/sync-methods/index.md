@@ -18,6 +18,7 @@ narrative, including global configuration keys such as `settings.ftpsync`, lives
 | [ubuntu](ubuntu.md) | Two-stage Ubuntu archive mirror | `rsync` | Yes |
 | [jigdo](jigdo.md) | Debian CD/DVD image assembly | `rsync` + `jigdo-mirror` | Yes |
 | [bandersnatch](bandersnatch.md) | PyPI mirror | `bandersnatch` | No (uses bandersnatch's own config) |
+| [npm](npm.md) | Full public npm registry mirror | none | Yes |
 | [local](local.md) | No remote fetch; serve an existing local directory | none | No |
 
 ## How to choose
@@ -37,5 +38,7 @@ narrative, including global configuration keys such as `settings.ftpsync`, lives
 - Use **jigdo** to assemble Debian CD/DVD ISO images from jigdo template files.
 - Use **bandersnatch** for PyPI mirrors; all mirroring policy is configured in
   bandersnatch's own config file, not in mirror.py's package config.
+- Use **npm** for a read-only full copy of the official public npm registry,
+  served as static package metadata and tarballs.
 - Use **local** when the data already exists on disk and only needs to be registered with
   the daemon for status tracking.

@@ -114,6 +114,7 @@ Install the tools that correspond to the sync methods you intend to use.
 | `ubuntu` | `rsync` | Two-stage Ubuntu archive mirroring |
 | `jigdo` | `jigdo-mirror` | Required for Debian CD jigdo mirroring |
 | `bandersnatch` | `bandersnatch` | Included as a Python dependency; mirrors PyPI |
+| `npm` | none | Uses the Python standard library; requires a separate static HTTP server for clients |
 | `local` | none | Registers existing local data; performs no copying |
 
 `bandersnatch` is listed as a direct Python dependency in `pyproject.toml` and

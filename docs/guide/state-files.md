@@ -11,7 +11,7 @@ written to separate files under `/var/lib/mirror/` and `/var/www/mirror/`.
 | Path | Purpose | Writable by daemon? |
 |------|---------|---------------------|
 | `/etc/mirror/config.json` | Main configuration | **No** — read-only at runtime |
-| `/var/lib/mirror/stat.json` | Persistent package state | Yes (atomic rewrite on each status change) |
+| `/var/lib/mirror/stat.json` | Persistent package state | Yes (atomic rewrite on status changes and npm checkpoints) |
 | `/var/run/mirror/` | Unix sockets (`master.sock`, `worker.sock`) and PID files | Yes |
 | `/var/log/mirror/` | Daemon logs; per-package logs under `packages/` | Yes |
 | `/var/www/mirror/status.json` | Web-accessible status JSON for the mirror UI | Yes |
@@ -103,6 +103,11 @@ These fields are defined in `Package.StatusInfo` in `mirror/structure/__init__.p
 | `errorcount` | integer | Number of consecutive errors since the last successful sync. Reset to 0 on `ACTIVE`. |
 | `lastsuccesstime` | float | Unix timestamp (seconds) of the last successful sync completion. `0.0` if never succeeded. |
 | `lasterrortime` | float | Unix timestamp (seconds) of the last error. `0.0` initially and after a successful sync. |
+| `npm` | object, optional | Private [npm synchronization](../sync-methods/npm.md) progress, including configuration fingerprints, run and batch IDs, cursors, bounded retries and pending removals. |
+
+Only the master writes npm checkpoints. They are excluded from the public
+web status and normal package status RPC responses. If a stat transform
+changes or drops a checkpoint, the master falls back to the original payload.
 
 ---
 
