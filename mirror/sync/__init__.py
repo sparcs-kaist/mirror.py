@@ -6,8 +6,63 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Thread
+
+import click
+
+# Hard-coded built-in entry-point references (module_path:attr)
+_BUILTIN_ENTRY_POINTS: list[tuple[str, str]] = [
+    ("mirror.sync.rsync", "plugin"),
+    ("mirror.sync.ftpsync", "plugin"),
+    ("mirror.sync.lftp", "plugin"),
+    ("mirror.sync.bandersnatch", "plugin"),
+    ("mirror.sync.npm", "plugin"),
+    ("mirror.sync.local", "plugin"),
+    ("mirror.sync.ubuntu", "plugin"),
+    ("mirror.sync.jigdo", "plugin"),
+    ("mirror.sync.debmirror", "plugin"),
+    ("mirror.sync.apt_mirror2", "plugin"),
+]
+
+
+@dataclass(frozen=True)
+class BuiltinHooks:
+    """Optional operations provided by trusted built-in sync modules."""
+
+    validate_settings: Callable[[mirror.structure.Package, mirror.structure.Packages, str], None] | None = None
+    standalone: Callable[[str | None, str | None, dict], mirror.structure.Config] | None = None
+    worker_command: click.Command | None = None
+    checkpoint: Callable[[mirror.structure.Package, dict], bool] | None = None
+
+
+_builtin_hooks: dict[str, BuiltinHooks] = {}
+_no_hooks = BuiltinHooks()
+
+
+def get_hooks(method: str) -> BuiltinHooks:
+    """Resolve built-in operations without importing a user-supplied method name."""
+    record = mirror.plugin.get_record(method)
+    if record is None or record.type != "sync":
+        return _no_hooks
+    return _builtin_hooks.get(method, _no_hooks)
+
+
+def acknowledge_checkpoint(package: mirror.structure.Package, checkpoint: dict) -> None:
+    """Acknowledge a batch only after the owning sync method confirms persistence."""
+    import mirror.socket.worker
+
+    accepted = False
+    try:
+        handler = get_hooks(package.synctype).checkpoint
+        if handler is None:
+            raise ValueError(f"{package.synctype} does not support checkpoints")
+        accepted = handler(package, checkpoint) is True
+    except Exception as exc:
+        mirror.log.error(f"Rejected checkpoint for {package.pkgid}: {exc}", exc_info=mirror.debug)
+    mirror.socket.worker.ack_checkpoint(package.pkgid, checkpoint["run_id"], checkpoint["batch"], accepted)
+
 
 methods = []
 _ALLOWED_EXTRA_ENV_KEYS = frozenset({"SSH_ORIGINAL_COMMAND", "SSH_CONNECTION"})

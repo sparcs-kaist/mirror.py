@@ -1,26 +1,40 @@
-"""Tests for durable npm checkpoints retained by the worker."""
+"""Tests for durable checkpoints retained by the worker."""
 
 import os
 import socket
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+import mirror.plugin
+import mirror.sync
+from mirror.socket import worker as worker_module
 from mirror.socket.base import RPCError
 from mirror.socket.protocol import recv_message, send_message
 from mirror.socket.worker import WorkerClient, WorkerServer
+from mirror.structure import Package
 from mirror.worker import process
 from mirror.worker.checkpoint import CheckpointClient, MAX_CHECKPOINT_SIZE
 
 
 @pytest.fixture(autouse=True)
-def isolated_checkpoint_jobs() -> Iterator[None]:
+def isolated_checkpoint_jobs(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Stop and remove jobs created by checkpoint tests."""
+    monkeypatch.setitem(
+        mirror.sync._builtin_hooks,
+        "sample",
+        mirror.sync.BuiltinHooks(checkpoint=lambda package, pending: True),
+    )
+    monkeypatch.setitem(
+        mirror.plugin._registry,
+        "sample",
+        mirror.plugin.sync_plugin(name="sample", execute=lambda package, logger: None),
+    )
     yield
     with process._jobs_lock:
         jobs = list(process._jobs.values())
@@ -29,11 +43,50 @@ def isolated_checkpoint_jobs() -> Iterator[None]:
         job.stop(timeout=0.2)
 
 
+def test_private_state_follows_running_method_only(reload_package_factory: Callable) -> None:
+    cfg = reload_package_factory("job")
+    state = {"cursor": "private"}
+    info = {"sample": state, "unknown": state, "running_synctype": "sample"}
+    cfg["status"] = {"status": "SYNC", "statusinfo": info}
+    job = Package.from_dict(cfg)
+    assert job.statusinfo.sync_state == {"sample": state}
+    assert "private" not in str(job.to_status_dict())
+    cfg["status"]["status"] = "ACTIVE"
+    assert Package.from_dict(cfg).statusinfo.sync_state == {}
+    assert Package.StatusInfo.from_dict({"sample": []}, "sample").sync_state == {}
+    assert Package.StatusInfo.from_dict(info, "unknown").sync_state == {}
+
+
+@pytest.mark.parametrize("method", ["plugins", "runninglog", "sync_state", "pending_removal"])
+def test_checkpoint_cannot_claim_reserved_fields(method: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(mirror.sync._builtin_hooks, method, mirror.sync.get_hooks("sample"))
+    monkeypatch.setitem(mirror.plugin._registry, method, mirror.plugin.get_record("sample"))
+    assert Package.StatusInfo.from_dict({method: {"cursor": "value"}}, method).sync_state == {}
+
+
+def test_master_rejects_missing_or_failed_checkpoint_handler(reload_package_factory: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
+    job = Package.from_dict(reload_package_factory("job"))
+    pending = {"run_id": "run", "batch": 1, "state": {}}
+    with patch.object(worker_module, "ack_checkpoint") as ack:
+        mirror.sync.acknowledge_checkpoint(job, pending)
+        ack.assert_called_once_with("job", "run", 1, False)
+        job.synctype = "sample"
+        mirror.sync.acknowledge_checkpoint(job, pending)
+        ack.assert_called_with("job", "run", 1, True)
+
+        def fail(package: Package, message: dict) -> bool:
+            raise OSError("disk full")
+
+        monkeypatch.setitem(mirror.sync._builtin_hooks, "sample", mirror.sync.BuiltinHooks(checkpoint=fail))
+        mirror.sync.acknowledge_checkpoint(job, pending)
+        ack.assert_called_with("job", "run", 1, False)
+
+
 def _wait_for_checkpoint(client: WorkerClient, job_id: str) -> dict:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         progress = client.get_progress(job_id)
-        checkpoint = progress.get("npm_checkpoint")
+        checkpoint = progress.get("checkpoint")
         if checkpoint is not None:
             return checkpoint
         time.sleep(0.01)
@@ -67,15 +120,15 @@ def test_checkpoint_survives_master_disconnect_until_ack(tmp_path: Path) -> None
         first = WorkerClient(socket_path)
         first.connect()
         first.execute_command(
-            job_id="npm",
+            job_id="sample",
             commandline=_checkpoint_child(),
             env={},
-            sync_method="npm",
+            sync_method="sample",
             uid=os.getuid(),
             gid=os.getgid(),
-            npm_checkpoint={"run_id": "run-1", "state": {"cursor": "old"}},
+            checkpoint={"run_id": "run-1", "state": {"cursor": "old"}},
         )
-        checkpoint = _wait_for_checkpoint(first, "npm")
+        checkpoint = _wait_for_checkpoint(first, "sample")
         assert checkpoint == {
             "run_id": "run-1",
             "batch": 1,
@@ -84,14 +137,14 @@ def test_checkpoint_survives_master_disconnect_until_ack(tmp_path: Path) -> None
         first.disconnect()
 
         with WorkerClient(socket_path) as second:
-            assert second.get_progress("npm")["npm_checkpoint"] == checkpoint
-            assert second.ack_npm_checkpoint("npm", "run-1", 1, True) == {
+            assert second.get_progress("sample")["checkpoint"] == checkpoint
+            assert second.ack_checkpoint("sample", "run-1", 1, True) == {
                 "status": "acknowledged",
                 "run_id": "run-1",
                 "batch": 1,
             }
-            assert second.ack_npm_checkpoint("npm", "run-1", 1, True)["status"] == "already_acknowledged"
-        job = process.get("npm")
+            assert second.ack_checkpoint("sample", "run-1", 1, True)["status"] == "already_acknowledged"
+        job = process.get("sample")
         assert job is not None
         assert job.process.wait(timeout=5) == 0
     finally:
@@ -100,13 +153,13 @@ def test_checkpoint_survives_master_disconnect_until_ack(tmp_path: Path) -> None
 
 def test_rejected_checkpoint_reaches_child() -> None:
     job = process.create(
-        "npm-rejected",
+        "sample-rejected",
         _checkpoint_child(exit_on_rejection=True),
         {},
         os.getuid(),
         os.getgid(),
         0,
-        npm_checkpoint={"run_id": "run-rejected", "state": {"cursor": "old"}},
+        checkpoint={"run_id": "run-rejected", "state": {"cursor": "old"}},
     )
     deadline = time.monotonic() + 5
     while job.checkpoint_snapshot() is None and time.monotonic() < deadline:
@@ -143,37 +196,51 @@ def test_stale_checkpoint_ack_is_rejected(tmp_path: Path) -> None:
     try:
         with WorkerClient(socket_path) as client:
             client.execute_command(
-                job_id="npm-stale",
+                job_id="sample-stale",
                 commandline=_checkpoint_child(),
                 env={},
-                sync_method="npm",
+                sync_method="sample",
                 uid=os.getuid(),
                 gid=os.getgid(),
-                npm_checkpoint={"run_id": "current", "state": {"cursor": "old"}},
+                checkpoint={"run_id": "current", "state": {"cursor": "old"}},
             )
-            _wait_for_checkpoint(client, "npm-stale")
+            _wait_for_checkpoint(client, "sample-stale")
             with pytest.raises(RPCError, match="run_id does not match"):
-                client.ack_npm_checkpoint("npm-stale", "stale", 1, True)
-            client.ack_npm_checkpoint("npm-stale", "current", 1, True)
+                client.ack_checkpoint("sample-stale", "stale", 1, True)
+            client.ack_checkpoint("sample-stale", "current", 1, True)
     finally:
         server.stop()
 
 
-def test_checkpoint_payload_is_bounded_and_npm_only(tmp_path: Path) -> None:
+def test_checkpoint_payload_is_bounded_and_requires_support(tmp_path: Path) -> None:
     oversized = {"value": "x" * MAX_CHECKPOINT_SIZE}
     with pytest.raises(ValueError, match="exceeds"):
-        process.Job("large", ["true"], {}, os.getuid(), os.getgid(), 0, npm_checkpoint={"run_id": "r", "state": oversized})
+        process.Job("large", ["true"], {}, os.getuid(), os.getgid(), 0, checkpoint={"run_id": "r", "state": oversized})
 
     server = WorkerServer(tmp_path / "worker.sock")
-    with pytest.raises(ValueError, match="only valid for the npm"):
+    with pytest.raises(ValueError, match="unavailable for sync method 'rsync'"):
         server._handle_execute_command(
-            job_id="not-npm",
+            job_id="unsupported",
             commandline=["true"],
             env={},
             sync_method="rsync",
             uid=os.getuid(),
             gid=os.getgid(),
-            npm_checkpoint={"run_id": "r", "state": {}},
+            checkpoint={"run_id": "r", "state": {}},
+        )
+
+
+def test_checkpoint_is_unavailable_in_standalone_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mirror.sync, "_standalone_mode", True)
+    with pytest.raises(ValueError, match="unavailable in standalone mode"):
+        worker_module.execute_command(
+            job_id="sample",
+            commandline=["true"],
+            env={},
+            sync_method="sample",
+            uid=os.getuid(),
+            gid=os.getgid(),
+            checkpoint={"run_id": "run", "state": {}},
         )
 
 
@@ -185,7 +252,7 @@ def test_checkpoint_descriptors_close_when_process_start_fails() -> None:
         os.getuid(),
         os.getgid(),
         0,
-        npm_checkpoint={"run_id": "failed", "state": {}},
+        checkpoint={"run_id": "failed", "state": {}},
     )
     with patch("mirror.worker.process.subprocess.Popen", side_effect=OSError("spawn failed")):
         with pytest.raises(OSError, match="spawn failed"):

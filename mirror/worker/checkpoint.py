@@ -9,7 +9,7 @@ from typing import Any
 from mirror.socket.protocol import ProtocolError, recv_message, send_message
 
 
-CHECKPOINT_FD_ENV = "MIRROR_NPM_CHECKPOINT_FD"
+CHECKPOINT_FD_ENV = "MIRROR_CHECKPOINT_FD"
 MAX_CHECKPOINT_SIZE = 2 * 1024 * 1024
 
 
@@ -23,18 +23,18 @@ def normalize_checkpoint_state(state: object) -> dict[str, Any]:
         A JSON-safe detached checkpoint mapping.
     """
     if not isinstance(state, dict):
-        raise ValueError("npm checkpoint state must be an object")
+        raise ValueError("checkpoint state must be an object")
     try:
         encoded = json.dumps(state, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise ValueError("npm checkpoint state must be JSON serializable") from exc
+        raise ValueError("checkpoint state must be JSON serializable") from exc
     if len(encoded) > MAX_CHECKPOINT_SIZE:
         raise ValueError(
-            f"npm checkpoint state exceeds {MAX_CHECKPOINT_SIZE} bytes"
+            f"checkpoint state exceeds {MAX_CHECKPOINT_SIZE} bytes"
         )
     decoded = json.loads(encoded.decode("utf-8"))
     if not isinstance(decoded, dict):
-        raise ValueError("npm checkpoint state must be an object")
+        raise ValueError("checkpoint state must be an object")
     return decoded
 
 
@@ -48,14 +48,14 @@ def normalize_run_id(run_id: object) -> str:
         Validated run identifier.
     """
     if not isinstance(run_id, str) or not run_id or len(run_id) > 128:
-        raise ValueError("npm checkpoint run_id must be a non-empty string up to 128 characters")
+        raise ValueError("checkpoint run_id must be a non-empty string up to 128 characters")
     if any(ord(character) < 32 or ord(character) == 127 for character in run_id):
-        raise ValueError("npm checkpoint run_id must not contain control characters")
+        raise ValueError("checkpoint run_id must not contain control characters")
     return run_id
 
 
 class CheckpointClient:
-    """Read and persist npm checkpoints through a worker-owned private socket.
+    """Read and persist checkpoints through a worker-owned private socket.
 
     Args:
         fd: Inherited socket descriptor. When omitted, read it from the worker
@@ -69,13 +69,13 @@ class CheckpointClient:
         if fd is None:
             raw_fd = os.environ.get(CHECKPOINT_FD_ENV)
             if raw_fd is None:
-                raise OSError("npm checkpoint channel is unavailable")
+                raise OSError("checkpoint channel is unavailable")
             try:
                 fd = int(raw_fd)
             except ValueError as exc:
-                raise OSError("npm checkpoint descriptor is invalid") from exc
+                raise OSError("checkpoint descriptor is invalid") from exc
         if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
-            raise OSError("npm checkpoint descriptor is invalid")
+            raise OSError("checkpoint descriptor is invalid")
         self._fd = fd
         self._socket: socket.socket | None = None
         self._run_id: str | None = None
@@ -83,12 +83,12 @@ class CheckpointClient:
 
     def __enter__(self) -> "CheckpointClient":
         if self._socket is not None:
-            raise RuntimeError("npm checkpoint client is already open")
+            raise RuntimeError("checkpoint client is already open")
         try:
             self._socket = socket.socket(fileno=self._fd)
             message = recv_message(self._socket)
             if message.get("type") != "init":
-                raise ProtocolError("Expected npm checkpoint init message")
+                raise ProtocolError("Expected checkpoint init message")
             self._run_id = normalize_run_id(message.get("run_id"))
             self.state = normalize_checkpoint_state(message.get("state"))
             return self
@@ -127,7 +127,7 @@ class CheckpointClient:
             OSError: The worker connection closes or persistence is rejected.
         """
         if self._socket is None or self._run_id is None:
-            raise OSError("npm checkpoint client is not open")
+            raise OSError("checkpoint client is not open")
         normalized = normalize_checkpoint_state(state)
         try:
             send_message(
@@ -136,14 +136,14 @@ class CheckpointClient:
             )
             response = recv_message(self._socket)
         except (ConnectionError, OSError, ProtocolError, TimeoutError) as exc:
-            raise OSError("npm checkpoint worker connection was lost") from exc
+            raise OSError("checkpoint worker connection was lost") from exc
         if response.get("type") != "ack" or response.get("run_id") != self._run_id:
-            raise OSError("npm checkpoint worker returned an invalid acknowledgement")
+            raise OSError("checkpoint worker returned an invalid acknowledgement")
         batch = response.get("batch")
         if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
-            raise OSError("npm checkpoint worker returned an invalid batch")
+            raise OSError("checkpoint worker returned an invalid batch")
         if response.get("success") is not True:
-            raise OSError("npm checkpoint persistence was rejected")
+            raise OSError("checkpoint persistence was rejected")
         self.state = normalized
 
 

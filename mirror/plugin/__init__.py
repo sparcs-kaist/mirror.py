@@ -393,21 +393,6 @@ _stat_transform_owner: tuple | None = None  # (plugin_name, callable)
 _web_status_transform_owner: tuple | None = None  # (plugin_name, callable)
 _status_outputs: dict = {}  # output_name -> (plugin_name, StatusOutput)
 
-# Hard-coded built-in entry-point references (module_path:attr)
-_BUILTIN_ENTRY_POINTS: list[tuple[str, str]] = [
-    ("mirror.sync.rsync", "plugin"),
-    ("mirror.sync.ftpsync", "plugin"),
-    ("mirror.sync.lftp", "plugin"),
-    ("mirror.sync.bandersnatch", "plugin"),
-    ("mirror.sync.npm", "plugin"),
-    ("mirror.sync.local", "plugin"),
-    ("mirror.sync.ubuntu", "plugin"),
-    ("mirror.sync.jigdo", "plugin"),
-    ("mirror.sync.debmirror", "plugin"),
-    ("mirror.sync.apt_mirror2", "plugin"),
-]
-
-
 # ---------------------------------------------------------------------------
 # Internal registration helpers
 # ---------------------------------------------------------------------------
@@ -597,7 +582,9 @@ def load_builtin_plugins() -> None:
     a successful import that yields a malformed PluginRecord raises immediately
     (that is a programmer error, not a deployment error).
     """
-    for module_path, attr in _BUILTIN_ENTRY_POINTS:
+    import mirror.sync
+
+    for module_path, attr in mirror.sync._BUILTIN_ENTRY_POINTS:
         try:
             mod = importlib.import_module(module_path)
         except ImportError as exc:
@@ -621,6 +608,8 @@ def load_builtin_plugins() -> None:
 
         _REGISTER_DISPATCH[record.type](record)
         _BUILTIN_NAMES.add(record.name)
+        if record.type == "sync":
+            mirror.sync._builtin_hooks[record.name] = getattr(mod, "SYNC_HOOKS", mirror.sync.BuiltinHooks())
 
         if record.setup is not None and record.type != "event":
             # event plug-ins have setup() called inside _register_event;

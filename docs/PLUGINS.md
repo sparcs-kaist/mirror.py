@@ -410,7 +410,7 @@ The legacy list-of-strings shape (`"plugins": ["/path/to/plugin.py", ...]`) used
 
 Plug-in registration happens in two phases:
 
-1. **Phase A — built-ins, at package import time.** `mirror/__init__.py` calls `mirror.plugin.load_builtin_plugins()`, which registers all ten built-in synctypes (`rsync`, `ftpsync`, `lftp`, `bandersnatch`, `local`, `ubuntu`, `jigdo`, `debmirror`, `apt-mirror2`, `npm`). The module references are declared in `mirror.plugin._BUILTIN_ENTRY_POINTS` and published in `pyproject.toml` under the `mirror.sync` entry-point group.
+1. **Phase A — built-ins, at package import time.** `mirror/__init__.py` calls `mirror.plugin.load_builtin_plugins()`, which registers all ten built-in synctypes (`rsync`, `ftpsync`, `lftp`, `bandersnatch`, `local`, `ubuntu`, `jigdo`, `debmirror`, `apt-mirror2`, `npm`). The module references are declared in `mirror.sync._BUILTIN_ENTRY_POINTS` and published in `pyproject.toml` under the `mirror.sync` entry-point group.
 
 2. **Phase B — externals + disable, inside `mirror.config.load()`.** After `Config.load_from_dict` parses the raw config but before `Packages` validates each package's synctype, the loader:
    1. Removes built-ins that the operator disabled in config.

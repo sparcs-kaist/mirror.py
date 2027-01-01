@@ -474,11 +474,11 @@ def test_npm_master_restart_acknowledges_pending_batch(npm_stack: Any) -> None:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             progress = stack.worker_progress(PACKAGE_ID)
-            if "npm_checkpoint" in progress:
+            if "checkpoint" in progress:
                 break
             time.sleep(0.1)
         assert progress["syncing"] and progress["info"]["pid"] == pid
-        pending = progress["npm_checkpoint"]
+        pending = progress["checkpoint"]
         assert pending["run_id"] == initial["run_id"]
         assert pending["batch"] == initial["batch"] + 1
         assert _npm_progress(stack) == initial

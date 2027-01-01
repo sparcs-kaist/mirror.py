@@ -240,10 +240,8 @@ def daemon(config: str) -> None:
                         if worker_syncing:
                             _clear_mismatch(package.pkgid)
                             _watchdog_check(package, progress)
-                            if progress and "npm_checkpoint" in progress:
-                                from mirror.sync.npm import acknowledge_checkpoint
-
-                                acknowledge_checkpoint(package, progress["npm_checkpoint"])
+                            if progress and "checkpoint" in progress:
+                                mirror.sync.acknowledge_checkpoint(package, progress["checkpoint"])
                             continue
                         # Worker has no job for this package. Either we're still in setup
                         # (sync.start ran but execute_command hasn't been called yet) or the

@@ -241,7 +241,7 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
             plugins = mirror.plugin.startup_plugins(candidate_conf.plugins) if load_plugins else nullcontext()
             with plugins:
                 candidate_packages = mirror.structure.Packages(final_stat_packages)
-                _validate_npm_settings(candidate_packages, candidate_conf.hostname)
+                _validate_sync_settings(candidate_packages, candidate_conf.hostname)
                 for candidate in candidate_packages.values():
                     if not candidate.is_syncing():
                         continue
@@ -270,7 +270,7 @@ def _load_from_dict(config_dict: dict, *, source_path: Path | None = None, load_
                             synctype=info["running_synctype"], syncrate=0, status="SYNC",
                             settings=mirror.structure.PackageSettings(hidden=True, src="", dst=""),
                             timestamp=saved.get("timestamp", 0), lastsync=saved.get("lastsync", 0),
-                            statusinfo=mirror.structure.Package.StatusInfo.from_dict(info),
+                            statusinfo=mirror.structure.Package.StatusInfo.from_dict(info, info["running_synctype"]),
                         )
                         candidate_packages._defer_reload(pending)
                 for key in deferred_removals:
@@ -316,15 +316,12 @@ def _serialize_current_plugin_settings() -> dict:
     return out
 
 
-def _validate_npm_settings(packages: mirror.structure.Packages, hostname: str) -> None:
+def _validate_sync_settings(packages: mirror.structure.Packages, hostname: str) -> None:
+    """Validate each sync method before publishing a configuration snapshot."""
     for package in packages.values():
-        if package.synctype == "npm":
-            from mirror.sync._npm_state import Settings
-
-            settings = Settings.from_package(package, hostname)
-            settings.check_destinations(
-                (other.pkgid, other.settings.dst) for other in packages.values() if other is not package
-            )
+        validate = mirror.sync.get_hooks(package.synctype).validate_settings
+        if validate is not None:
+            validate(package, packages, hostname)
 
 
 def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packages:
@@ -355,7 +352,7 @@ def _validate_candidate_packages(sanitized_dict: dict) -> mirror.structure.Packa
         simulated[pkgid] = _merge_package_config_with_stat(pkg_config, existing)
 
     packages = mirror.structure.Packages(simulated)
-    _validate_npm_settings(packages, sanitized_dict.get("hostname", ""))
+    _validate_sync_settings(packages, sanitized_dict.get("hostname", ""))
     return packages
 
 
@@ -700,16 +697,18 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
 
     result = _apply_status_transform(full_stat, mirror.plugin._stat_transform_owner, "Stat")
     if result is not full_stat:
-        for pkg_id, data in packages_dict.items():
-            checkpoint = data["status"]["statusinfo"].get("npm")
+        for pkg_id in packages_dict:
+            package = packages.get(pkg_id)
+            method = package.synctype
+            checkpoint = package.statusinfo.sync_state.get(method)
             if checkpoint is None:
                 continue
             try:
-                persisted = result["packages"][pkg_id]["status"]["statusinfo"]["npm"]
+                persisted = result["packages"][pkg_id]["status"]["statusinfo"][method]
             except (KeyError, TypeError):
                 persisted = None
             if persisted != checkpoint:
-                mirror.log.warning(f"Ignoring stat transform that changed the npm checkpoint for {pkg_id}")
+                mirror.log.warning(f"Ignoring stat transform that changed the {method} checkpoint for {pkg_id}")
                 return full_stat
     return result
 

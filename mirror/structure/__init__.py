@@ -63,22 +63,28 @@ class Package:
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
         running_synctype: str | None = None
-        npm: dict | None = None
+        sync_state: dict[str, dict] = field(default_factory=dict)
 
         @classmethod
-        def from_dict(cls, data: dict) -> "Package.StatusInfo":
+        def from_dict(cls, data: dict, method: str | None = None) -> "Package.StatusInfo":
+            """Restore private state only for the job's registered checkpoint handler."""
             known_fields = {
                 "lasterrorlog",
                 "lastsuccesslog",
                 "runninglog",
                 "running_synctype",
-                "npm",
                 "errorcount",
                 "lastsuccesstime",
                 "lasterrortime",
             }
             filtered_data = {k: v for k, v in data.items() if k in known_fields}
-            return cls(**filtered_data)
+            info = cls(**filtered_data)
+            if (isinstance(method, str) and method not in known_fields
+                    and method not in {"plugins", "pending_removal", "lastsync", "sync_state"}
+                    and isinstance(data.get(method), dict)
+                    and mirror.sync.get_hooks(method).checkpoint is not None):
+                info.sync_state[method] = data[method]
+            return info
 
     pkgid: str
     name: str
@@ -115,6 +121,7 @@ class Package:
         # Prefer the current top-level stat field, with legacy statusinfo fallback.
         lastsync = config.get("lastsync", statusinfo_dict.get("lastsync", 0.0))
 
+        method = statusinfo_dict.get("running_synctype") if status == "SYNC" else None
         return Package(
             pkgid=config["id"],
             name=config["name"],
@@ -127,7 +134,7 @@ class Package:
             lastsync=lastsync,
             disabled=bool(config.get("disabled", False)),
             timestamp=config.get("timestamp", 0.0),
-            statusinfo=Package.StatusInfo.from_dict(statusinfo_dict),
+            statusinfo=Package.StatusInfo.from_dict(statusinfo_dict, method or synctype),
         )
 
     def __str__(self) -> str:
@@ -197,8 +204,9 @@ class Package:
             "statusinfo": self.statusinfo.to_dict(),
         }
         info = package_dict["status"]["statusinfo"]
-        if info["npm"] is None:
-            info.pop("npm")
+        private = info.pop("sync_state")
+        if self.synctype in private:
+            info[self.synctype] = private[self.synctype]
         if self.is_syncing():
             info["running_synctype"] = self.synctype
         else:
@@ -215,7 +223,7 @@ class Package:
             data(dict): Display and runtime status fields without package settings.
         """
         info = self.statusinfo.to_dict()
-        info.pop("npm", None)
+        info.pop("sync_state")
         return {
             "id": self.pkgid,
             "name": self.name,

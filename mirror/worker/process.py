@@ -152,7 +152,7 @@ class Job:
         nice: int,
         log_path: Optional[Path] = None,
         log_helper_command: Optional[list[str]] = None,
-        npm_checkpoint: dict[str, object] | None = None,
+        checkpoint: dict[str, object] | None = None,
     ) -> None:
         self.id = job_id
         self.commandline = commandline
@@ -162,7 +162,7 @@ class Job:
         self.nice = nice
         self.log_path = log_path
         self.log_helper_command = log_helper_command
-        self._checkpoint_spec = self._normalize_checkpoint_spec(npm_checkpoint)
+        self._checkpoint_spec = self._normalize_checkpoint_spec(checkpoint)
         self.process: Optional[subprocess.Popen] = None
         self.log_helper_process: Optional[subprocess.Popen] = None
         self.start_time: Optional[float] = None
@@ -188,17 +188,17 @@ class Job:
             )
 
     @staticmethod
-    def _normalize_checkpoint_spec(npm_checkpoint: dict[str, object] | None) -> dict[str, object] | None:
-        """Validate an optional npm checkpoint bootstrap payload."""
-        if npm_checkpoint is None:
+    def _normalize_checkpoint_spec(checkpoint: dict[str, object] | None) -> dict[str, object] | None:
+        """Validate an optional checkpoint bootstrap payload."""
+        if checkpoint is None:
             return None
-        if not isinstance(npm_checkpoint, dict) or set(npm_checkpoint) != {"run_id", "state"}:
-            raise ValueError("npm_checkpoint must contain only run_id and state")
+        if not isinstance(checkpoint, dict) or set(checkpoint) != {"run_id", "state"}:
+            raise ValueError("checkpoint must contain only run_id and state")
         from mirror.worker.checkpoint import normalize_checkpoint_state, normalize_run_id
 
         return {
-            "run_id": normalize_run_id(npm_checkpoint["run_id"]),
-            "state": normalize_checkpoint_state(npm_checkpoint["state"]),
+            "run_id": normalize_run_id(checkpoint["run_id"]),
+            "state": normalize_checkpoint_state(checkpoint["state"]),
         }
 
     def start(self) -> None:
@@ -309,7 +309,7 @@ class Job:
         )
         self._checkpoint_thread = threading.Thread(
             target=self._serve_checkpoint_channel,
-            name=f"npm-checkpoint-{self.id}",
+            name=f"checkpoint-{self.id}",
             daemon=True,
         )
         self._checkpoint_thread.start()
@@ -327,16 +327,16 @@ class Job:
                         return
                 message = recv_message(sock)
                 if message.get("type") != "checkpoint":
-                    raise ProtocolError("Expected npm checkpoint message")
+                    raise ProtocolError("Expected checkpoint message")
                 run_id = message.get("run_id")
                 if self._checkpoint_spec is None or run_id != self._checkpoint_spec["run_id"]:
-                    raise ProtocolError("npm checkpoint run_id does not match the job")
+                    raise ProtocolError("checkpoint run_id does not match the job")
                 state = normalize_checkpoint_state(message.get("state"))
                 with self._checkpoint_condition:
                     if self._checkpoint_closed:
                         return
                     if self._checkpoint_pending is not None:
-                        raise ProtocolError("Only one npm checkpoint may be pending")
+                        raise ProtocolError("Only one checkpoint may be pending")
                     self._checkpoint_batch += 1
                     batch = self._checkpoint_batch
                     self._checkpoint_ack_result = None
@@ -364,7 +364,7 @@ class Job:
                 self._close_checkpoint_locked()
 
     def checkpoint_snapshot(self) -> dict[str, object] | None:
-        """Read the unacknowledged npm checkpoint.
+        """Read the unacknowledged checkpoint.
 
         Returns:
             An independent snapshot, or None while the child is working.
@@ -385,7 +385,7 @@ class Job:
         """Acknowledge a checkpoint after master persistence completes.
 
         Args:
-            run_id: Identifier of the active npm run.
+            run_id: Identifier of the active run.
             batch: Sequence number of the pending checkpoint.
             success: Whether the master saved the checkpoint.
 
@@ -393,12 +393,12 @@ class Job:
             The acknowledgement status, run identifier and batch number.
         """
         if not isinstance(success, bool):
-            raise ValueError("npm checkpoint success must be a boolean")
+            raise ValueError("checkpoint success must be a boolean")
         if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
-            raise ValueError("npm checkpoint batch must be a positive integer")
+            raise ValueError("checkpoint batch must be a positive integer")
         with self._checkpoint_condition:
             if self._checkpoint_spec is None or run_id != self._checkpoint_spec["run_id"]:
-                raise ValueError("npm checkpoint run_id does not match the job")
+                raise ValueError("checkpoint run_id does not match the job")
             pending = self._checkpoint_pending
             if pending is not None and pending["batch"] == batch:
                 self._checkpoint_ack_result = success
@@ -408,7 +408,7 @@ class Job:
                 return {"status": "acknowledged", "run_id": run_id, "batch": batch}
             if self._checkpoint_last_ack == (batch, success):
                 return {"status": "already_acknowledged", "run_id": run_id, "batch": batch}
-            raise ValueError("npm checkpoint batch is not pending")
+            raise ValueError("checkpoint batch is not pending")
 
     def _close_checkpoint_child_socket_locked(self) -> None:
         child = self._checkpoint_child_socket
@@ -703,7 +703,7 @@ def create(
     nice: int,
     log_path: Optional[Path] = None,
     log_helper_command: Optional[list[str]] = None,
-    npm_checkpoint: dict[str, object] | None = None,
+    checkpoint: dict[str, object] | None = None,
 ) -> Job:
     """Create and start a new worker.
 
@@ -731,7 +731,7 @@ def create(
         nice,
         log_path,
         log_helper_command,
-        npm_checkpoint,
+        checkpoint,
     )
     # Publish the reservation before spawning, but serialize stop with launch.
     with job._lock:
