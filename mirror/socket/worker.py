@@ -123,16 +123,19 @@ class WorkerServer(BaseServer):
         nice: int = 0,
         log_path: Optional[str] = None,
         log_helper_command: Optional[list[str]] = None,
+        npm_checkpoint: Optional[dict[str, object]] = None,
     ) -> dict:
         """Execute a shell command for a job"""
         import mirror.worker.process as process
 
         if uid is None or gid is None:
             raise ValueError("execute_command requires explicit uid and gid")
+        if npm_checkpoint is not None and sync_method != "npm":
+            raise ValueError("npm_checkpoint is only valid for the npm sync method")
 
         process.prune_finished()
 
-        job = process.create(
+        create_kwargs = dict(
             job_id=job_id,
             commandline=commandline,
             env=env,
@@ -142,6 +145,9 @@ class WorkerServer(BaseServer):
             log_path=Path(log_path) if log_path else None,
             log_helper_command=log_helper_command,
         )
+        if npm_checkpoint is not None:
+            create_kwargs["npm_checkpoint"] = npm_checkpoint
+        job = process.create(**create_kwargs)
 
         return {
             "job_id": job_id,
@@ -181,12 +187,16 @@ class WorkerServer(BaseServer):
         if job_id:
             job = process.get(job_id)
             if job:
-                return {
+                result = {
                     "job_id": job_id,
                     "syncing": job.is_running,
                     "progress": 0,
                     "info": job.info(),
                 }
+                checkpoint = job.checkpoint_snapshot()
+                if checkpoint is not None:
+                    result["npm_checkpoint"] = checkpoint
+                return result
             return {"job_id": job_id, "syncing": False, "status": "not_found"}
 
         jobs = process.get_all()
@@ -194,6 +204,16 @@ class WorkerServer(BaseServer):
             "syncing": any(j.is_running for j in jobs),
             "jobs": {j.id: {"running": j.is_running, "info": j.info()} for j in jobs},
         }
+
+    @expose("ack_npm_checkpoint")
+    def _handle_ack_npm_checkpoint(self, job_id: str, run_id: str, batch: int, success: bool) -> dict:
+        """Deliver a durable-persistence acknowledgement to an npm job."""
+        import mirror.worker.process as process
+
+        job = process.get(job_id)
+        if job is None:
+            raise ValueError(f"Worker with ID '{job_id}' does not exist")
+        return job.acknowledge_checkpoint(run_id, batch, success)
 
 
 class WorkerClient(BaseClient):
@@ -237,12 +257,12 @@ class WorkerClient(BaseClient):
         nice: int = 0,
         log_path: Optional[str] = None,
         log_helper_command: Optional[list[str]] = None,
+        npm_checkpoint: Optional[dict[str, object]] = None,
     ) -> dict:
         """Execute a shell command on the worker"""
         if uid is None or gid is None:
             raise ValueError("execute_command requires explicit uid and gid")
-        return self.send_command(
-            "execute_command",
+        kwargs = dict(
             job_id=job_id,
             commandline=commandline,
             env=env,
@@ -253,6 +273,9 @@ class WorkerClient(BaseClient):
             log_path=log_path,
             log_helper_command=log_helper_command,
         )
+        if npm_checkpoint is not None:
+            kwargs["npm_checkpoint"] = npm_checkpoint
+        return self.send_command("execute_command", **kwargs)
 
     def stop_command(self, job_id: Optional[str] = None) -> dict:
         """Stop a job on the worker"""
@@ -261,6 +284,26 @@ class WorkerClient(BaseClient):
     def get_progress(self, job_id: Optional[str] = None) -> dict:
         """Get current sync progress"""
         return self.send_command("get_progress", job_id=job_id)
+
+    def ack_npm_checkpoint(self, job_id: str, run_id: str, batch: int, success: bool) -> dict:
+        """Acknowledge an npm checkpoint after durable master persistence.
+
+        Args:
+            job_id: Worker job identifier.
+            run_id: Active npm run identifier.
+            batch: Pending checkpoint batch number.
+            success: Whether the master persisted the checkpoint.
+
+        Returns:
+            Worker acknowledgement status.
+        """
+        return self.send_command(
+            "ack_npm_checkpoint",
+            job_id=job_id,
+            run_id=run_id,
+            batch=batch,
+            success=success,
+        )
 
 
 class WorkerClientSupervisor:
@@ -463,6 +506,23 @@ def get_progress(job_id: Optional[str] = None, socket_path: Optional[Path | str]
         return c.get_progress(job_id)
 
 
+def ack_npm_checkpoint(job_id: str, run_id: str, batch: int, success: bool, socket_path: Optional[Path | str] = None) -> dict:
+    """Acknowledge an npm checkpoint via the worker client.
+
+    Args:
+        job_id: Worker job identifier.
+        run_id: Active npm run identifier.
+        batch: Pending checkpoint batch number.
+        success: Whether the master persisted the checkpoint.
+        socket_path: Optional worker socket override.
+
+    Returns:
+        Worker acknowledgement status.
+    """
+    with _worker_client(socket_path) as client:
+        return client.ack_npm_checkpoint(job_id, run_id, batch, success)
+
+
 def execute_command(
     job_id: str,
     commandline: list[str],
@@ -474,10 +534,13 @@ def execute_command(
     log_path: Optional[Path | str] = None,
     log_helper_command: Optional[list[str]] = None,
     socket_path: Optional[Path | str] = None,
+    npm_checkpoint: Optional[dict[str, object]] = None,
 ) -> dict:
     """Execute a shell command via the persistent or a temporary client"""
     import mirror.sync
     if mirror.sync._standalone_mode:
+        if npm_checkpoint is not None:
+            raise ValueError("npm checkpoints are unavailable in standalone mode")
         import mirror.worker.process as process
         rc = process.run_foreground(
             job_id,
@@ -495,10 +558,7 @@ def execute_command(
     if uid is None or gid is None:
         raise ValueError("execute_command requires explicit uid and gid")
     with _worker_client(socket_path) as c:
-        return c.execute_command(
-            job_id,
-            commandline,
-            env,
+        client_kwargs = dict(
             sync_method=sync_method,
             uid=uid,
             gid=gid,
@@ -506,6 +566,9 @@ def execute_command(
             log_path=str(log_path) if log_path else None,
             log_helper_command=log_helper_command,
         )
+        if npm_checkpoint is not None:
+            client_kwargs["npm_checkpoint"] = npm_checkpoint
+        return c.execute_command(job_id, commandline, env, **client_kwargs)
 
 
 def is_worker_running(job_id: Optional[str] = None) -> bool:
@@ -540,5 +603,6 @@ __all__ = [
     "is_worker_running",
     "stop_command",
     "get_progress",
+    "ack_npm_checkpoint",
     "execute_command",
 ]
