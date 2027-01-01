@@ -4,6 +4,95 @@ mirror.py maintains local copies of remote package repositories on Linux. Its
 normal service mode separates scheduling and state management from subprocess
 execution. It also offers foreground commands for one-off synchronization.
 
+## Design principles
+
+A sync method can check a local directory, run a single command, or rebuild
+and verify disk images. All three fit the same job lifecycle. The complexity
+of a repository protocol should stay within the method that implements it.
+
+### Keep sync methods independent
+
+The core defines the plug-in interface. Each method owns its options, validation,
+discovery, transfer strategy, verification, recovery rules, and cleanup. Methods
+may use shared utilities but must not depend on one another's implementations.
+
+The registry maps method names to plug-ins. Outside registration, shared code
+must call the registered hooks without importing a specific method or branching
+on its name. Keep method-specific CLI options, RPCs, environment variables, and
+state fields out of shared interfaces.
+
+Adding a method should not require a worker upgrade or a socket protocol
+change. As a design check, remove the method and its registration. The other
+methods should still work without changes to the scheduler, configuration
+loader, or clients. Existing exceptions do not justify new ones.
+
+### Justify changes to the core
+
+Use the existing plug-in interface first. Extend the core only for a concrete
+runtime responsibility that can be described and tested independently of the
+method that needs it. Jobs that do not use an optional capability should
+require no extra state, threads, or communication channels.
+
+For example, a method that needs checkpoints owns their format, validation,
+acknowledgement rules, and recovery logic. Keep that protocol inside the
+method. Renaming a method-specific RPC does not make it reusable. If the core
+needs to store or transport private state, it must treat the contents as opaque.
+
+### Separate scheduling from execution
+
+The master owns scheduling and package state. Scheduled, manual, and
+push-triggered syncs share a limit of one active job per package. Duplicate
+requests must leave the running job and its log intact. A failure in one job,
+event handler, or optional status output must leave unrelated jobs running.
+
+Keep command construction free of network and filesystem operations. Run
+long-lived workflows in a worker-managed subprocess, including any discovery
+that requires the job's identity or environment. The worker supervises
+processes without interpreting repository data. The method keeps temporary
+resources available throughout the run and cleans them up when it ends.
+
+Standalone execution reuses the method's implementation and returns the
+result to the caller without updating daemon state.
+
+### Preserve running work across changes
+
+Restarting the master must leave jobs already running under the worker intact.
+On reconnect, the master reconciles recorded state with the worker's active
+jobs. If the worker is unreachable, the outcome is unknown. Mark a missing
+job as `ERROR` only after preparation ends and the worker consistently reports
+its absence beyond the grace periods. The worker limits retries for completion
+notifications. The master ignores duplicates for resolved jobs.
+
+Validate a configuration reload before applying it. If a package changes sync
+methods during a run, let the original method complete its cleanup before the
+replacement takes effect. Report changes that require a service restart.
+
+### Separate configuration, recovery state, and public status
+
+Operators own `config.json`. The master and worker treat it as read-only.
+The master saves private runtime state in `stat.json` under the state lock
+and replaces the file atomically. Derive `status.json` and status RPC responses
+from the fields their readers need. Keep credentials and private recovery data
+out of both.
+
+Clients should be able to inspect and control jobs through the master API
+without installing the corresponding sync plug-in.
+
+### Protect the published repository
+
+Each method defines what makes a repository usable. Verify required content
+before publishing metadata that refers to it. A failed request or partial
+listing cannot establish that an upstream file was removed. Preserve existing
+data until the method can confirm that deletion is safe. Report success only
+after the required checks pass.
+
+### Keep deployment simple
+
+Prefer the host's filesystem, Unix sockets, and existing tools. Keep optional
+dependencies local to the methods that need them. Operators should be able
+to serve repository files directly from disk even when both mirror.py
+services are stopped.
+
 ## Runtime modes
 
 ```
