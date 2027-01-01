@@ -1,4 +1,5 @@
 import { configSchema, methodSchemas, packageSchema, createPackage, validateConfig } from "./schema.js";
+import { transitionSyncPackage } from "./sync/index.js";
 
 const hasOwn = (value, key) =>
   value !== null &&
@@ -684,7 +685,7 @@ function renderAddDialog(parent, packages, context) {
   const method = element("select", "ce-input"); method.setAttribute("aria-label", "New package sync type");
   for (const key of Object.keys(methodSchemas)) { const option = element("option", "", key); option.value = key; method.append(option); }
   let draft = createPackage("", method.value);
-  let beforeNpm;
+  const transitionState = {};
   const fields = element("div");
   const error = errorElement(); error.hidden = true;
   const draftContext = { ...context, onShowJson: null, onChange(path, next) {
@@ -734,19 +735,8 @@ function renderAddDialog(parent, packages, context) {
     const invalid = [...fields.querySelectorAll("input")].find((node) => !node.checkValidity());
     if (invalid) { method.value = draft.synctype; invalid.reportValidity(); return; }
     const next = createPackage(id.value.trim(), method.value);
-    if (method.value === "npm") {
-      beforeNpm = { src: draft.settings.src, options: draft.settings.options, disabled: draft.disabled };
-      draft.disabled = next.disabled;
-      next.settings = { ...draft.settings, src: next.settings.src, options: next.settings.options };
-    } else {
-      if (draft.synctype === "npm" && beforeNpm) {
-        draft.disabled = beforeNpm.disabled;
-        draft.settings.src = beforeNpm.src;
-        draft.settings.options = beforeNpm.options;
-      }
-      next.settings = { ...draft.settings, options: { ...next.settings.options, ...draft.settings.options } };
-    }
-    draft = { ...draft, synctype: method.value, syncrate: next.syncrate, settings: next.settings };
+    const transitioned = transitionSyncPackage(draft, next, transitionState);
+    draft = { ...draft, synctype: method.value, syncrate: transitioned.syncrate, settings: transitioned.settings };
     renderDraft();
   });
   id.addEventListener("change", () => {
