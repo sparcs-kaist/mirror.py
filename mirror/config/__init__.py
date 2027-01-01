@@ -700,15 +700,15 @@ def _build_stat_payload(name: str, packages: mirror.structure.Packages) -> dict:
         for pkg_id in packages_dict:
             package = packages.get(pkg_id)
             method = package.synctype
-            checkpoint = package.statusinfo.sync_state.get(method)
-            if checkpoint is None:
+            private = package.statusinfo.sync_state
+            if not private or method not in private:
                 continue
             try:
                 persisted = result["packages"][pkg_id]["status"]["statusinfo"][method]
             except (KeyError, TypeError):
                 persisted = None
-            if persisted != checkpoint:
-                mirror.log.warning(f"Ignoring stat transform that changed the {method} checkpoint for {pkg_id}")
+            if persisted != private[method]:
+                mirror.log.warning(f"Ignoring stat transform that changed private {method} state for {pkg_id}")
                 return full_stat
     return result
 

@@ -1,11 +1,10 @@
 import os
 import signal
-import socket
 import subprocess
 import threading
 import time
 import logging
-from typing import BinaryIO, Optional
+from typing import Optional
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -152,8 +151,7 @@ class Job:
         nice: int,
         log_path: Optional[Path] = None,
         log_helper_command: Optional[list[str]] = None,
-        checkpoint: dict[str, object] | None = None,
-    ) -> None:
+    ):
         self.id = job_id
         self.commandline = commandline
         self.env = env
@@ -162,7 +160,6 @@ class Job:
         self.nice = nice
         self.log_path = log_path
         self.log_helper_command = log_helper_command
-        self._checkpoint_spec = self._normalize_checkpoint_spec(checkpoint)
         self.process: Optional[subprocess.Popen] = None
         self.log_helper_process: Optional[subprocess.Popen] = None
         self.start_time: Optional[float] = None
@@ -172,34 +169,11 @@ class Job:
         self._helper_stop_requested_at: Optional[float] = None
         self._lock = threading.RLock()
         self._process_group_id: Optional[int] = None
-        self._checkpoint_condition = threading.Condition(self._lock)
-        self._checkpoint_socket: socket.socket | None = None
-        self._checkpoint_child_socket: socket.socket | None = None
-        self._checkpoint_thread: threading.Thread | None = None
-        self._checkpoint_closed = False
-        self._checkpoint_batch = 0
-        self._checkpoint_pending: dict[str, object] | None = None
-        self._checkpoint_ack_result: bool | None = None
-        self._checkpoint_last_ack: tuple[int, bool] | None = None
 
         if nice < 0 and os.geteuid() != 0:
             raise PermissionError(
                 f"Job {job_id}: negative nice ({nice}) requires root EUID"
             )
-
-    @staticmethod
-    def _normalize_checkpoint_spec(checkpoint: dict[str, object] | None) -> dict[str, object] | None:
-        """Validate an optional checkpoint bootstrap payload."""
-        if checkpoint is None:
-            return None
-        if not isinstance(checkpoint, dict) or set(checkpoint) != {"run_id", "state"}:
-            raise ValueError("checkpoint must contain only run_id and state")
-        from mirror.worker.checkpoint import normalize_checkpoint_state, normalize_run_id
-
-        return {
-            "run_id": normalize_run_id(checkpoint["run_id"]),
-            "state": normalize_checkpoint_state(checkpoint["state"]),
-        }
 
     def start(self) -> None:
         """Spawn the subprocess with the configured command, uid, gid, and niceness."""
@@ -229,7 +203,6 @@ class Job:
             stderr_dest = subprocess.STDOUT
 
         try:
-            checkpoint_fd = self._open_checkpoint_channel(run_env)
             with self._lock:
                 if self.log_helper_command:
                     self.log_helper_process = subprocess.Popen(
@@ -241,11 +214,9 @@ class Job:
                         ),
                     )
 
-                popen_kwargs = self._popen_kwargs(run_env, stdout_dest, stderr_dest, checkpoint_fd)
+                popen_kwargs = self._popen_kwargs(run_env, stdout_dest, stderr_dest)
                 self.process = subprocess.Popen(self.commandline, start_new_session=True, **popen_kwargs)
                 self._process_group_id = self.process.pid
-                self._close_checkpoint_child_socket_locked()
-                self._start_checkpoint_thread_locked()
 
             # Close our handle to the log file now that subprocess has it
             if log_file_handle:
@@ -256,15 +227,11 @@ class Job:
             if log_file_handle:
                 log_file_handle.close()
             self._stop_log_helper(timeout=1)
-            with self._lock:
-                self._close_checkpoint_locked()
-                if self._process_group_id is not None:
-                    self._stop_process_group_locked(timeout=1)
             logger.error(f"Failed to start worker: {e}")
             self.end_time = time.time()
             raise e
 
-    def _popen_kwargs(self, env: dict[str, str], stdout_dest: BinaryIO | int, stderr_dest: BinaryIO | int, checkpoint_fd: int | None = None) -> dict:
+    def _popen_kwargs(self, env, stdout_dest, stderr_dest) -> dict:
         popen_kwargs = {
             "env": env,
             "stdin": subprocess.DEVNULL,
@@ -275,160 +242,7 @@ class Job:
         # Popen has user/group support but no nice kwarg; only use
         # preexec_fn when a niceness adjustment is actually needed.
         popen_kwargs.update(_identity_popen_kwargs(self.uid, self.gid, self.nice))
-        if checkpoint_fd is not None:
-            popen_kwargs["pass_fds"] = (checkpoint_fd,)
         return popen_kwargs
-
-    def _open_checkpoint_channel(self, run_env: dict[str, str]) -> int | None:
-        """Create the private socketpair and export its child descriptor."""
-        if self._checkpoint_spec is None:
-            return None
-        from mirror.worker.checkpoint import CHECKPOINT_FD_ENV
-
-        if CHECKPOINT_FD_ENV in run_env:
-            raise ValueError(f"{CHECKPOINT_FD_ENV} is reserved by the worker")
-        with self._lock:
-            self._checkpoint_socket, self._checkpoint_child_socket = socket.socketpair()
-            child_fd = self._checkpoint_child_socket.fileno()
-            run_env[CHECKPOINT_FD_ENV] = str(child_fd)
-            return child_fd
-
-    def _start_checkpoint_thread_locked(self) -> None:
-        """Send bootstrap state and start receiving child checkpoints."""
-        if self._checkpoint_spec is None or self._checkpoint_socket is None:
-            return
-        from mirror.socket.protocol import send_message
-
-        send_message(
-            self._checkpoint_socket,
-            {
-                "type": "init",
-                "run_id": self._checkpoint_spec["run_id"],
-                "state": self._checkpoint_spec["state"],
-            },
-        )
-        self._checkpoint_thread = threading.Thread(
-            target=self._serve_checkpoint_channel,
-            name=f"checkpoint-{self.id}",
-            daemon=True,
-        )
-        self._checkpoint_thread.start()
-
-    def _serve_checkpoint_channel(self) -> None:
-        """Receive one child checkpoint at a time and await a master ACK."""
-        from mirror.socket.protocol import ProtocolError, recv_message, send_message
-        from mirror.worker.checkpoint import normalize_checkpoint_state
-
-        try:
-            while True:
-                with self._lock:
-                    sock = self._checkpoint_socket
-                    if self._checkpoint_closed or sock is None:
-                        return
-                message = recv_message(sock)
-                if message.get("type") != "checkpoint":
-                    raise ProtocolError("Expected checkpoint message")
-                run_id = message.get("run_id")
-                if self._checkpoint_spec is None or run_id != self._checkpoint_spec["run_id"]:
-                    raise ProtocolError("checkpoint run_id does not match the job")
-                state = normalize_checkpoint_state(message.get("state"))
-                with self._checkpoint_condition:
-                    if self._checkpoint_closed:
-                        return
-                    if self._checkpoint_pending is not None:
-                        raise ProtocolError("Only one checkpoint may be pending")
-                    self._checkpoint_batch += 1
-                    batch = self._checkpoint_batch
-                    self._checkpoint_ack_result = None
-                    self._checkpoint_pending = {
-                        "run_id": run_id,
-                        "batch": batch,
-                        "state": state,
-                    }
-                    while self._checkpoint_ack_result is None and not self._checkpoint_closed:
-                        self._checkpoint_condition.wait()
-                    if self._checkpoint_closed:
-                        return
-                    success = self._checkpoint_ack_result
-                send_message(
-                    sock,
-                    {"type": "ack", "run_id": run_id, "batch": batch, "success": success},
-                )
-        except (ConnectionError, OSError, ProtocolError, TimeoutError, ValueError) as exc:
-            with self._lock:
-                closing = self._checkpoint_closed
-            if not closing:
-                logger.warning("Job %s checkpoint channel failed: %s", self.id, exc)
-        finally:
-            with self._lock:
-                self._close_checkpoint_locked()
-
-    def checkpoint_snapshot(self) -> dict[str, object] | None:
-        """Read the unacknowledged checkpoint.
-
-        Returns:
-            An independent snapshot, or None while the child is working.
-        """
-        from mirror.worker.checkpoint import normalize_checkpoint_state
-
-        with self._lock:
-            pending = self._checkpoint_pending
-            if pending is None:
-                return None
-            return {
-                "run_id": pending["run_id"],
-                "batch": pending["batch"],
-                "state": normalize_checkpoint_state(pending["state"]),
-            }
-
-    def acknowledge_checkpoint(self, run_id: str, batch: int, success: bool) -> dict[str, object]:
-        """Acknowledge a checkpoint after master persistence completes.
-
-        Args:
-            run_id: Identifier of the active run.
-            batch: Sequence number of the pending checkpoint.
-            success: Whether the master saved the checkpoint.
-
-        Returns:
-            The acknowledgement status, run identifier and batch number.
-        """
-        if not isinstance(success, bool):
-            raise ValueError("checkpoint success must be a boolean")
-        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
-            raise ValueError("checkpoint batch must be a positive integer")
-        with self._checkpoint_condition:
-            if self._checkpoint_spec is None or run_id != self._checkpoint_spec["run_id"]:
-                raise ValueError("checkpoint run_id does not match the job")
-            pending = self._checkpoint_pending
-            if pending is not None and pending["batch"] == batch:
-                self._checkpoint_ack_result = success
-                self._checkpoint_pending = None
-                self._checkpoint_last_ack = (batch, success)
-                self._checkpoint_condition.notify_all()
-                return {"status": "acknowledged", "run_id": run_id, "batch": batch}
-            if self._checkpoint_last_ack == (batch, success):
-                return {"status": "already_acknowledged", "run_id": run_id, "batch": batch}
-            raise ValueError("checkpoint batch is not pending")
-
-    def _close_checkpoint_child_socket_locked(self) -> None:
-        child = self._checkpoint_child_socket
-        self._checkpoint_child_socket = None
-        if child is not None:
-            child.close()
-
-    def _close_checkpoint_locked(self) -> None:
-        """Close channel descriptors and wake a blocked checkpoint thread."""
-        self._checkpoint_closed = True
-        self._checkpoint_condition.notify_all()
-        self._close_checkpoint_child_socket_locked()
-        sock = self._checkpoint_socket
-        self._checkpoint_socket = None
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            sock.close()
 
     def _missing_directories(self, directory: Path) -> list[Path]:
         missing = []
@@ -500,7 +314,6 @@ class Job:
                 self._stop_process_group_locked(timeout)
 
             self._stop_log_helper_locked(timeout=timeout)
-            self._close_checkpoint_locked()
 
             if self.process:
                 self.end_time = time.time()
@@ -556,7 +369,6 @@ class Job:
             main_done = main_done or main_failed_to_start
             if main_done and self._main_finished_at is None:
                 self._main_finished_at = time.time()
-                self._close_checkpoint_locked()
 
             helper = self.log_helper_process
             if helper is None:
@@ -703,7 +515,6 @@ def create(
     nice: int,
     log_path: Optional[Path] = None,
     log_helper_command: Optional[list[str]] = None,
-    checkpoint: dict[str, object] | None = None,
 ) -> Job:
     """Create and start a new worker.
 
@@ -722,17 +533,7 @@ def create(
     Raises:
         ValueError: If a job with the given ID already exists
     """
-    job = Job(
-        job_id,
-        commandline,
-        env,
-        uid,
-        gid,
-        nice,
-        log_path,
-        log_helper_command,
-        checkpoint,
-    )
+    job = Job(job_id, commandline, env, uid, gid, nice, log_path, log_helper_command)
     # Publish the reservation before spawning, but serialize stop with launch.
     with job._lock:
         with _jobs_lock:

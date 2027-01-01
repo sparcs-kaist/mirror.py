@@ -94,6 +94,53 @@ def _npm_progress(mirror_stack: Any) -> dict[str, Any]:
     return package["status"]["statusinfo"]["npm"]
 
 
+def _checkpoint_snapshot(mirror_stack: Any, run_id: str) -> dict[str, Any] | None:
+    """Read one npm-private checkpoint directory through the container."""
+    script = r'''import json, stat, sys
+from pathlib import Path
+
+root = Path("/run/mirror-npm")
+matches = [path for path in root.iterdir() if path.is_dir() and path.name.endswith("-" + sys.argv[1])]
+if not matches:
+    raise SystemExit(3)
+assert len(matches) == 1, matches
+run = matches[0]
+pending = run / "request" / "pending.json"
+
+def details(path):
+    value = path.stat(follow_symlinks=False)
+    assert stat.S_ISDIR(value.st_mode) if path.is_dir() else stat.S_ISREG(value.st_mode)
+    return {"mode": stat.S_IMODE(value.st_mode), "uid": value.st_uid, "gid": value.st_gid}
+
+result = {
+    "path": str(run),
+    "root": details(root),
+    "run": details(run),
+    "request": details(run / "request"),
+    "init": details(run / "init.json"),
+    "ack": details(run / "ack.json") if (run / "ack.json").exists() else None,
+    "pending_file": details(pending) if pending.exists() else None,
+    "pending": json.loads(pending.read_text()) if pending.exists() else None,
+}
+print(json.dumps(result))'''
+    result = mirror_stack.docker_exec("python", "-c", script, run_id, check=False)
+    if result.returncode == 3:
+        return None
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _wait_for_pending_checkpoint(mirror_stack: Any, run_id: str, timeout: float = 10) -> dict[str, Any]:
+    """Wait until the npm subprocess publishes one private checkpoint request."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snapshot = _checkpoint_snapshot(mirror_stack, run_id)
+        if snapshot is not None and snapshot["pending"] is not None:
+            return snapshot
+        time.sleep(0.1)
+    raise TimeoutError(f"npm checkpoint request for run {run_id} did not appear")
+
+
 def _run_maintenance(mirror_stack: Any, mode: str) -> None:
     """Run one npm standalone maintenance mode inside the mirror container."""
     result = mirror_stack.docker_exec(
@@ -462,26 +509,42 @@ def test_npm_worker_loss_resumes_from_persisted_sequence(npm_stack: Any) -> None
 
 @pytest.mark.integration
 def test_npm_master_restart_acknowledges_pending_batch(npm_stack: Any) -> None:
-    """Hold the catalog until the master stops, then observe a live pending checkpoint."""
+    """A private pending checkpoint survives a master restart and resumes the job."""
     stack = npm_stack
     previous = stack.package_lastsync(PACKAGE_ID)
     stopped = False
     try:
         with _hold_first_catalog_page(stack) as initial:
-            pid = stack.worker_progress(PACKAGE_ID)["info"]["pid"]
+            progress = stack.worker_progress(PACKAGE_ID)
+            assert "checkpoint" not in progress
+            pid = progress["info"]["pid"]
             stack.stop_process("master")
             stopped = True
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            progress = stack.worker_progress(PACKAGE_ID)
-            if "checkpoint" in progress:
-                break
-            time.sleep(0.1)
+        snapshot = _wait_for_pending_checkpoint(stack, initial["run_id"])
+        progress = stack.worker_progress(PACKAGE_ID)
         assert progress["syncing"] and progress["info"]["pid"] == pid
-        pending = progress["checkpoint"]
+        assert "checkpoint" not in progress
+        pending = snapshot["pending"]
         assert pending["run_id"] == initial["run_id"]
         assert pending["batch"] == initial["batch"] + 1
+        assert pending["state"]["batch"] == pending["batch"]
         assert _npm_progress(stack) == initial
+        assert snapshot["path"].startswith("/run/mirror-npm/")
+        assert snapshot["path"].endswith("-" + initial["run_id"])
+        assert snapshot["root"]["mode"] == 0o711
+        assert snapshot["run"]["mode"] == 0o710
+        assert snapshot["request"]["mode"] == 0o700
+        assert snapshot["init"]["mode"] == 0o640
+        assert snapshot["pending_file"]["mode"] == 0o600
+        if snapshot["ack"] is not None:
+            assert snapshot["ack"]["mode"] == 0o640
+            assert snapshot["ack"]["uid"] == snapshot["run"]["uid"]
+            assert snapshot["ack"]["gid"] == snapshot["run"]["gid"]
+        assert snapshot["root"]["uid"] == snapshot["run"]["uid"]
+        assert snapshot["run"]["uid"] == snapshot["init"]["uid"]
+        assert snapshot["run"]["gid"] == snapshot["init"]["gid"]
+        assert snapshot["request"]["uid"] == snapshot["pending_file"]["uid"]
+        assert snapshot["request"]["gid"] == snapshot["pending_file"]["gid"]
     finally:
         if stopped:
             stack.start_process("master")
@@ -492,3 +555,7 @@ def test_npm_master_restart_acknowledges_pending_batch(npm_stack: Any) -> None:
     assert completed["run_id"] == initial["run_id"]
     assert completed["batch"] > pending["batch"]
     assert completed["phase"] == "incremental"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and _checkpoint_snapshot(stack, initial["run_id"]) is not None:
+        time.sleep(0.1)
+    assert _checkpoint_snapshot(stack, initial["run_id"]) is None

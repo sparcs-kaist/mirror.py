@@ -63,11 +63,11 @@ class Package:
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
         running_synctype: str | None = None
-        sync_state: dict[str, dict] = field(default_factory=dict)
+        sync_state: dict[str, dict] | None = None
 
         @classmethod
         def from_dict(cls, data: dict, method: str | None = None) -> "Package.StatusInfo":
-            """Restore private state only for the job's registered checkpoint handler."""
+            """Restore opaque state only for the method that owns it."""
             known_fields = {
                 "lasterrorlog",
                 "lastsuccesslog",
@@ -82,8 +82,8 @@ class Package:
             if (isinstance(method, str) and method not in known_fields
                     and method not in {"plugins", "pending_removal", "lastsync", "sync_state"}
                     and isinstance(data.get(method), dict)
-                    and mirror.sync.get_hooks(method).checkpoint is not None):
-                info.sync_state[method] = data[method]
+                    and mirror.sync.get_hooks(method).private_state):
+                info.sync_state = {method: data[method]}
             return info
 
     pkgid: str
@@ -205,7 +205,7 @@ class Package:
         }
         info = package_dict["status"]["statusinfo"]
         private = info.pop("sync_state")
-        if self.synctype in private:
+        if private and self.synctype in private:
             info[self.synctype] = private[self.synctype]
         if self.is_syncing():
             info["running_synctype"] = self.synctype

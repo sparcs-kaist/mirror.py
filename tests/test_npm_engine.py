@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
@@ -99,6 +99,30 @@ class _Harness:
         worker = self.worker()
         worker.save = None
         worker.maintain(mode)
+
+
+class _CheckpointHarness:
+    """Model acknowledged state while exercising the top-level worker entry point."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.saved = [asdict(Progress.start(settings, None))]
+        self.paths: list[Path] = []
+
+    def client(self, path: Path) -> "_CheckpointHarness":
+        self.paths.append(path)
+        return self
+
+    def __enter__(self) -> "_CheckpointHarness":
+        self.state = deepcopy(self.saved[-1])
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def save(self, state: dict) -> None:
+        persisted = deepcopy(state)
+        persisted["batch"] = self.saved[-1]["batch"] + 1
+        self.saved.append(persisted)
 
 
 @pytest.fixture
@@ -478,6 +502,65 @@ def test_run_limit_does_not_advance_partial_page(job: _Harness, monkeypatch: pyt
     assert not job.index.exists()
     job.sync()
     assert job.index.exists()
+
+
+def test_top_level_run_replays_a_budget_limited_partial_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings.parse(
+        REGISTRY,
+        str(tmp_path / "npm"),
+        "mirror.test",
+        "/npm",
+        {"concurrency": 1, "scan_interval": "PT1H"},
+    )
+    remote = _Upstream()
+    remote.publish("a")
+    remote.publish("b")
+    checkpoint = _CheckpointHarness(settings)
+    download = remote.download
+
+    def stop_on_second_package(archive: Tarball, output: BinaryIO) -> None:
+        if archive.path.startswith("b/"):
+            raise RunLimit
+        download(archive, output)
+
+    monkeypatch.setattr(engine, "CheckpointClient", checkpoint.client)
+    monkeypatch.setattr(engine, "Registry", lambda *args: remote)
+    monkeypatch.setattr(remote, "download", stop_on_second_package)
+
+    run_dir = tmp_path / "run"
+    engine.run(settings, 3600, 0, "sync", run_dir)
+    assert checkpoint.paths == [run_dir]
+    assert checkpoint.saved[-1]["last_key"] == ""
+    assert (settings.dst / "a/-/a-1.tgz").is_file()
+    assert not (settings.dst / "b/-/b-1.tgz").exists()
+
+    monkeypatch.setattr(remote, "download", download)
+    engine.run(settings, 3600, 0, "sync", run_dir)
+    assert checkpoint.saved[-1]["phase"] == "incremental"
+    assert (settings.dst / "b/-/b-1.tgz").is_file()
+    assert remote.downloads["a/-/a-1.tgz"] == 1
+
+
+def test_scheduled_run_requires_a_checkpoint_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings.parse(REGISTRY, str(tmp_path / "npm"), "mirror.test", "/npm", {})
+    monkeypatch.setattr(engine, "Store", Mock(side_effect=AssertionError("unexpected storage access")))
+
+    with pytest.raises(ValueError, match="checkpoint run directory"):
+        engine.run(settings, 3600, 0, "sync")
+
+
+@pytest.mark.parametrize("mode", ["verify", "refresh"])
+def test_standalone_run_does_not_open_a_checkpoint_channel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    settings = Settings.parse(REGISTRY, str(tmp_path / "npm"), "mirror.test", "/npm", {})
+    remote = _Upstream()
+    monkeypatch.setattr(engine, "CheckpointClient", Mock(side_effect=AssertionError("unexpected checkpoint")))
+    monkeypatch.setattr(engine, "Registry", lambda *args: remote)
+
+    engine.run(settings, 3600, 0, mode)
 
 
 def test_rate_limit_survives_a_worker_restart(job: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:

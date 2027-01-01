@@ -1,5 +1,4 @@
-from mirror.worker.checkpoint import CheckpointClient
-
+from ._npm_checkpoint import CheckpointClient
 from ._npm_registry import PAGE_SIZE, Missing, RateLimited, Registry, RegistryError, RunLimit, Tarball, package_name, parse_files
 from ._npm_state import MAX_DELETIONS, MAX_RETRIES, Progress, Settings
 from ._npm_storage import Store
@@ -12,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass
 from itertools import islice
+from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
 _MAX_LOCAL = 100_000
@@ -455,7 +455,13 @@ class _Mirror:
             after = page[-1][0]
 
 
-def run(settings: Settings, syncrate: int, max_runtime: int, mode: str) -> None:
+def run(
+    settings: Settings,
+    syncrate: int,
+    max_runtime: int,
+    mode: str,
+    run_dir: Path | None = None,
+) -> None:
     """Perform one exclusive worker run or one-shot maintenance operation.
 
     Args:
@@ -463,15 +469,19 @@ def run(settings: Settings, syncrate: int, max_runtime: int, mode: str) -> None:
         syncrate: Scheduling interval used to apportion rolling scan work.
         max_runtime: Global watchdog limit in seconds or zero when disabled.
         mode: Scheduled sync, full metadata refresh or digest verification.
+        run_dir: Private npm checkpoint channel for scheduled synchronization.
 
     Returns:
         None after all work for this run is safely committed.
     """
+    if mode == "sync" and run_dir is None:
+        raise ValueError("npm sync requires a checkpoint run directory")
     with Store(settings.dst) as store, ThreadPoolExecutor(max_workers=settings.concurrency) as pool:
         if mode != "sync":
             _Mirror(settings, store, Registry(), pool, Progress.start(settings, None), None).maintain(mode)
             return
-        with CheckpointClient() as client:
+        assert run_dir is not None
+        with CheckpointClient(run_dir) as client:
             state = Progress.load(client.state)
             if state.identity != settings.identity or state.publication != settings.publication:
                 raise ValueError("npm worker checkpoint does not match its parameters")
@@ -483,3 +493,9 @@ def run(settings: Settings, syncrate: int, max_runtime: int, mode: str) -> None:
                 _Mirror(settings, store, registry, pool, state, client.save).sync(syncrate or 3600)
             except RunLimit:
                 _LOG.info("npm run budget reached, resuming from last acknowledged batch next time")
+
+
+if __name__ == "__main__":
+    from .npm import npm_cmd
+
+    npm_cmd()

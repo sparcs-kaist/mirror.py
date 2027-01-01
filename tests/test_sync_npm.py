@@ -1,7 +1,10 @@
 """npm configuration, delegation and master-owned recovery state."""
 
 import json
+import os
+import subprocess
 import sys
+import time
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -12,11 +15,14 @@ import pytest
 from click.testing import CliRunner
 
 import mirror.config
+import mirror.event
 import mirror.plugin
 import mirror.socket.worker
 import mirror.sync
 from mirror.command.standalone import standalone
+from mirror.command.worker_execute import worker_execute_group
 from mirror.structure import Config, Package, Packages
+from mirror.sync import _npm_checkpoint as channel
 from mirror.sync import npm
 from mirror.sync._npm_registry import REGISTRY
 from mirror.sync._npm_state import Progress, Settings
@@ -35,6 +41,7 @@ def npm_config(tmp_path: Path, reload_config_factory: Callable, reload_package_f
     monkeypatch.setattr(mirror, "status", {}, raising=False)
     monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", None)
     monkeypatch.setattr(mirror, "STATE_PATH", tmp_path)
+    monkeypatch.setattr(channel, "ROOT", tmp_path / "channels")
     monkeypatch.setattr(mirror.sync, "_standalone_mode", False)
     monkeypatch.setattr(mirror.sync, "_standalone_result", {})
     mirror.packages.npm.status = "SYNC"
@@ -88,10 +95,12 @@ def test_invalid_settings_leave_live_config_and_checkpoint_intact(npm_config: di
 
 
 def test_command_and_delegation_preserve_worker_identity(npm_config: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert "npm" not in worker_execute_group.commands
     package = mirror.packages.npm
-    command = npm.build_command(package, "test.local", 0)
+    run_dir = tmp_path / "private"
+    command = npm.build_command(package, "test.local", 0, run_dir=run_dir)
     assert command == [
-        sys.executable, "-m", "mirror", "worker-execute", "npm",
+        sys.executable, "-m", "mirror.sync._npm_engine", "--run-dir", str(run_dir),
         "--dst", str(tmp_path / "npm"), "--hostname", "test.local", "--href", "/mirrors/npm/",
         "--concurrency", "16", "--scan-interval", "604800",
         "--syncrate", "3600", "--max-runtime", "0", "--mode", "sync",
@@ -99,6 +108,8 @@ def test_command_and_delegation_preserve_worker_identity(npm_config: dict, monke
     assert not (tmp_path / "npm").exists()
     assert not (tmp_path / "stat.json").exists()
     worker, done = Mock(), Mock()
+    monkeypatch.setattr(channel, "create", Mock(return_value=run_dir))
+    monkeypatch.setattr(npm, "_watch", Mock())
     monkeypatch.setattr(mirror.socket.worker, "execute_command", worker)
     monkeypatch.setattr(mirror.logger, "get_log_path", lambda _: tmp_path / "job.log")
     monkeypatch.setattr(mirror.sync, "on_sync_done", done)
@@ -107,7 +118,7 @@ def test_command_and_delegation_preserve_worker_identity(npm_config: dict, monke
     assert state["phase"] == "initial" and state["batch"] == 0
     worker.assert_called_once_with(
         job_id="npm", sync_method="npm", env={}, commandline=command, uid=1000, gid=1000,
-        log_path=tmp_path / "job.log", checkpoint={"run_id": state["run_id"], "state": state},
+        log_path=tmp_path / "job.log",
     )
     done.assert_not_called()
     package.settings.src = "https://example.org"
@@ -122,25 +133,22 @@ def test_failed_initial_checkpoint_blocks_delegation(npm_config: dict, monkeypat
     monkeypatch.setattr(mirror.sync, "on_sync_done", done)
     monkeypatch.setattr(mirror.config, "save_stat_data", lambda: False)
     npm.execute(mirror.packages.npm, mirror.log)
-    assert mirror.packages.npm.statusinfo.sync_state == {}
+    assert mirror.packages.npm.statusinfo.sync_state is None
     done.assert_called_once_with("npm", success=False, returncode=None)
     worker.assert_not_called()
 
 
 def _start(package: Package) -> dict:
-    return npm._start_checkpoint(package, Settings.from_package(package, mirror.conf.hostname))
+    state = npm._start_checkpoint(package, Settings.from_package(package, mirror.conf.hostname))
+    return {"run_id": state.run_id, "batch": 1, "state": asdict(replace(state, batch=1))}
 
 
 def test_restart_recovers_persisted_batch_and_rejects_stale_messages(npm_config: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    ack = Mock()
-    monkeypatch.setattr(mirror.socket.worker, "ack_checkpoint", ack)
     package = mirror.packages.npm
     message = _start(package)
     run_id = message["run_id"]
-    message["batch"] = 1
     message["state"].update(initial_seq=12, last_seq=12, last_key="@test/demo")
-    mirror.sync.acknowledge_checkpoint(package, message)
-    ack.assert_called_with("npm", run_id, 1, True)
+    npm._save_checkpoint(package, message)
     saved = json.loads((tmp_path / "stat.json").read_text())["packages"]
     assert saved["npm"]["status"]["statusinfo"]["npm"]["batch"] == 1
     assert "npm" not in saved["other"]["status"]["statusinfo"]
@@ -153,47 +161,160 @@ def test_restart_recovers_persisted_batch_and_rejects_stale_messages(npm_config:
     assert run_id not in (tmp_path / "status.json").read_text()
     with monkeypatch.context() as patch:
         patch.setattr(mirror.config, "save_stat_data", Mock(side_effect=AssertionError("duplicate write")))
-        mirror.sync.acknowledge_checkpoint(active, message)
-        ack.assert_called_with("npm", run_id, 1, True)
-    mirror.sync.acknowledge_checkpoint(package, message)
-    ack.assert_called_with("npm", run_id, 1, False)
+        npm._save_checkpoint(active, message)
+    with pytest.raises(ValueError, match="Inactive"):
+        npm._save_checkpoint(package, message)
     message["state"]["last_key"] = "other"
-    mirror.sync.acknowledge_checkpoint(active, message)
-    ack.assert_called_with("npm", run_id, 1, False)
-    mirror.sync.acknowledge_checkpoint(active, dict(message, batch=3))
-    ack.assert_called_with("npm", run_id, 3, False)
+    with pytest.raises(ValueError, match="Out-of-order"):
+        npm._save_checkpoint(active, message)
+    with pytest.raises(ValueError, match="Out-of-order"):
+        npm._save_checkpoint(active, dict(message, batch=3, state=dict(message["state"], batch=3)))
     mirror.conf.hostname = "new.test"
-    mirror.sync.acknowledge_checkpoint(active, dict(message, batch=2))
-    ack.assert_called_with("npm", run_id, 2, False)
+    with pytest.raises(ValueError, match="Stale"):
+        npm._save_checkpoint(active, dict(message, batch=2, state=dict(message["state"], batch=2)))
     next_run = _start(active)
     assert next_run["run_id"] != run_id
     assert next_run["state"]["last_key"] == "@test/demo"
     assert next_run["state"]["scan_phase"] == "rewrite"
-    mirror.sync.acknowledge_checkpoint(active, dict(message, batch=1))
-    ack.assert_called_with("npm", run_id, 1, False)
+    with pytest.raises(ValueError, match="Stale"):
+        npm._save_checkpoint(active, message)
 
 
 def test_failed_write_rolls_back_and_transform_cannot_discard_state(npm_config: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    ack = Mock()
-    monkeypatch.setattr(mirror.socket.worker, "ack_checkpoint", ack)
     package = mirror.packages.npm
     message = _start(package)
-    message["batch"] = 1
     message["state"].update(initial_seq=10, last_seq=10)
     previous = deepcopy(package.statusinfo.sync_state["npm"])
     stat = tmp_path / "stat.json"
     contents = stat.read_bytes()
     with monkeypatch.context() as patch:
         patch.setattr(mirror.config, "_atomic_write_json", Mock(side_effect=OSError("no space")))
-        mirror.sync.acknowledge_checkpoint(package, message)
-    ack.assert_called_with("npm", message["run_id"], 1, False)
+        with pytest.raises(OSError, match="persist"):
+            npm._save_checkpoint(package, message)
     assert package.statusinfo.sync_state["npm"] == previous
     assert stat.read_bytes() == contents
     monkeypatch.setattr(mirror.plugin, "_stat_transform_owner", ("legacy", lambda _: {"packages": {}}))
-    mirror.sync.acknowledge_checkpoint(package, message)
-    ack.assert_called_with("npm", message["run_id"], 1, True)
+    npm._save_checkpoint(package, message)
     assert json.loads(stat.read_text())["packages"]["npm"]["status"]["statusinfo"]["npm"]["last_seq"] == 10
     assert stat.stat().st_mode & 0o777 == 0o600
+
+
+def _wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("outcome", ["pending", "committed", "failed", "unavailable", "reload"])
+def test_resume_pending_request(npm_config: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str) -> None:
+    package = mirror.packages.npm
+    message = _start(package)
+    run_id = message["run_id"]
+    mirror.conf.uid, mirror.conf.gid = os.geteuid(), os.getegid()
+    path = channel.create("npm", npm._saved(package), mirror.conf.uid, mirror.conf.gid)
+    request = path / "request" / "pending.json"
+    request.write_text(json.dumps(message))
+    request.chmod(0o600)
+    if outcome == "committed":
+        npm._save_checkpoint(package, message)
+        monkeypatch.setattr(mirror.config, "save_stat_data", Mock(side_effect=AssertionError("duplicate write")))
+    if outcome == "failed":
+        monkeypatch.setattr(mirror.config, "save_stat_data", lambda: False)
+
+    def progress(pkgid: str) -> dict:
+        if outcome == "reload":
+            with mirror.config._reload_state_lock:
+                mirror.packages = Packages({"npm": package.to_dict()})
+        return {"syncing": True}
+
+    worker = Mock(side_effect=OSError("unavailable") if outcome == "unavailable" else progress)
+    monkeypatch.setattr(mirror.socket.worker, "get_progress", worker)
+    mirror.event.post_event("MASTER.INIT.PRE", wait=True)
+    try:
+        monitor = npm._monitors["npm", run_id]
+        npm._resume()
+        assert npm._monitors["npm", run_id] is monitor
+        if outcome == "unavailable":
+            _wait_until(lambda: worker.called)
+            assert request.exists() and not (path / "ack.json").exists()
+            assert npm._saved(package)["batch"] == 0
+            worker.side_effect = progress
+        _wait_until(lambda: (path / "ack.json").exists())
+        assert json.loads((path / "ack.json").read_text()) == {
+            "run_id": run_id, "batch": 1, "success": outcome != "failed",
+        }
+        saved = json.loads((tmp_path / "stat.json").read_text())["packages"]["npm"]
+        assert saved["status"]["statusinfo"]["npm"]["batch"] == (0 if outcome == "failed" else 1)
+        if outcome == "reload":
+            assert mirror.packages.npm is not package
+            assert npm._saved(mirror.packages.npm)["batch"] == 1
+    finally:
+        npm._on_done(mirror.packages.npm, mirror.log, False, 1)
+        _wait_until(lambda: ("npm", run_id) not in npm._monitors)
+    assert not path.exists()
+
+
+def test_inactive_method_needs_no_private_state_or_monitor(npm_config: dict) -> None:
+    cfg = npm_config["packages"]["other"]
+    cfg["status"] = {"status": "SYNC", "statusinfo": {"npm": {"cursor": "private"}, "rsync": {}}}
+    mirror.packages = Packages({"other": cfg})
+    npm._resume()
+    assert mirror.packages.other.statusinfo.sync_state is None
+    assert not npm._monitors
+    assert not channel.ROOT.exists()
+
+
+def test_other_methods_load_without_npm_modules(clean_plugin_registry: None) -> None:
+    """Exercise normal startup with no npm code available to the interpreter."""
+    script = """
+import sys
+class NoNpm:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "mirror.sync.npm" or fullname.startswith("mirror.sync._npm"):
+            raise ModuleNotFoundError(fullname)
+sys.meta_path.insert(0, NoNpm())
+import mirror.sync
+from mirror.command.worker_execute import worker_execute_group
+from mirror.socket.worker import WorkerServer
+assert "npm" not in worker_execute_group.commands
+assert "ack_checkpoint" not in WorkerServer("unused")._handlers
+print(*sorted(mirror.sync.methods))
+"""
+    output = subprocess.check_output([sys.executable, "-B", "-c", script], text=True)
+    assert output.strip().splitlines()[-1].split() == sorted(set(mirror.sync.methods) - {"npm"})
+
+
+def test_monitor_cleans_up_after_lost_job(npm_config: dict) -> None:
+    package = mirror.packages.npm
+    run_id = _start(package)["run_id"]
+    mirror.conf.uid, mirror.conf.gid = os.geteuid(), os.getegid()
+    path = channel.create("npm", npm._saved(package), mirror.conf.uid, mirror.conf.gid)
+    npm._resume()
+    assert ("npm", run_id) in npm._monitors
+    with mirror.config._reload_state_lock:
+        package.status = "ERROR"
+    _wait_until(lambda: ("npm", run_id) not in npm._monitors)
+    assert not path.exists()
+
+
+def test_restart_closes_unclaimed_channels_even_when_worker_is_unavailable(npm_config: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = mirror.packages.npm
+    _start(package)
+    mirror.conf.uid, mirror.conf.gid = os.geteuid(), os.getegid()
+    active = channel.create("npm", npm._saved(package), mirror.conf.uid, mirror.conf.gid)
+    removed = channel.create("removed", npm._saved(package), mirror.conf.uid, mirror.conf.gid)
+    (removed / "request" / "pending.json").touch(mode=0o600)
+    worker = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(mirror.socket.worker, "get_progress", worker)
+    npm._resume()
+    try:
+        assert active.exists()
+        assert not removed.exists()
+        worker.assert_not_called()
+    finally:
+        npm._on_done(package, mirror.log, True, 0)
+        _wait_until(lambda: not active.exists())
 
 
 def test_progress_resets_on_destination_change_and_validates_untrusted_payload(npm_config: dict, tmp_path: Path) -> None:

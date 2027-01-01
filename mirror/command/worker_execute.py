@@ -5,8 +5,6 @@ from typing import Optional
 
 import click
 
-import mirror.sync
-
 
 class _NonEmptyPath(click.Path):
     """Click path type that rejects empty and whitespace-only values."""
@@ -201,9 +199,3 @@ def jigdo_cmd(
         rsync_bin=rsync_bin,
         jigdo_mirror_bin=jigdo_mirror_bin,
     )
-
-
-for _method in mirror.sync.methods:
-    _command = mirror.sync.get_hooks(_method).worker_command
-    if _command is not None:
-        worker_execute_group.add_command(_command)
