@@ -31,9 +31,13 @@ spreads a full filesystem and registry scan across normal scheduled runs.
   The private directory must have mode `0700`. On a dedicated
   mount, put both directories under the mount point for atomic publication.
 
-The Master stores resumable cursors and retry state only in
-`/var/lib/mirror/stat.json`. It does not write checkpoint files beside mirror
-content.
+The master stores durable cursors and retry state in
+`/var/lib/mirror/stat.json`. The master and the npm subprocess must share
+`/run/mirror-npm/` outside the web root. The master creates this directory
+with mode `0711`. If it cannot create directories under `/run`, provision
+the directory with the master's ownership and mode `0711` at boot.
+The subprocess needs access to the installed npm module through the same
+Python interpreter used by the master. No worker protocol change is required.
 
 The synchronizer uses only Python standard-library networking. No database or
 external synchronization executable is required.
@@ -108,8 +112,8 @@ that initial population is still underway.
 
 Each scheduled run has a budget of 250,000 requests and observes the global
 runtime limit. A successful checkpoint includes the cursor and failed package
-IDs together. The worker waits for the master to persist it, including across
-master restarts. A worker restart replays the last unfinished batch. Long
+IDs together. Reaching either limit reports an error if package failures
+remain. A worker restart replays the last unfinished batch. Long
 HTTP 429 pauses are stored in `retry_at`. If 1,024 outstanding retry entries
 are already in use, the job reports an error and retains the previous cursor.
 
@@ -117,6 +121,22 @@ Use the job log to track the current sequence, scan progress, overdue scans
 and the oldest outstanding retry. Measure the request volume, storage,
 inode usage and scan duration on the intended filesystem before increasing
 concurrency.
+
+### Checkpoint recovery
+
+For each scheduled run, the npm module creates a private directory under
+`/run/mirror-npm/`. The master writes the starting state to `init.json`.
+The npm subprocess submits one batch at a time in `request/pending.json`
+and waits for the master to save it in `stat.json` before accepting
+`ack.json`. The worker only supervises the process.
+
+Do not remove these files while a job is running. After a master restart,
+the npm module resumes the same exchange. If a batch was already saved,
+an exact retry receives the same acknowledgement. After a reboot the next
+run starts from `stat.json`. At startup the module closes exchanges without
+a matching active run, so a job removed while the master was offline cannot
+wait indefinitely for acknowledgement. Standalone maintenance does not use
+this channel.
 
 ## Static Nginx configuration
 

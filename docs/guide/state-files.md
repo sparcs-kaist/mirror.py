@@ -13,6 +13,7 @@ written to separate files under `/var/lib/mirror/` and `/var/www/mirror/`.
 | `/etc/mirror/config.json` | Main configuration | **No** — read-only at runtime |
 | `/var/lib/mirror/stat.json` | Persistent package state | Yes (atomic rewrite on status changes and npm checkpoints) |
 | `/var/run/mirror/` | Unix sockets (`master.sock`, `worker.sock`) and PID files | Yes |
+| `/run/mirror-npm/` | Temporary [npm checkpoint exchange](../sync-methods/npm.md#checkpoint-recovery) | Only during scheduled npm runs |
 | `/var/log/mirror/` | Daemon logs; per-package logs under `packages/` | Yes |
 | `/var/www/mirror/status.json` | Web-accessible status JSON for the mirror UI | Yes |
 
@@ -93,7 +94,8 @@ migration. Web `status.json` and separate plug-in outputs remain `0644`.
 
 ### statusinfo fields
 
-These fields are defined in `Package.StatusInfo` in `mirror/structure/__init__.py`.
+`Package.StatusInfo` in `mirror/structure/__init__.py` holds the shared fields.
+A method that opts into private state stores it under its own name in `stat.json`.
 
 | Field | Type | Description |
 |-------|------|-------------|

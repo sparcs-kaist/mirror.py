@@ -246,10 +246,10 @@ mirror standalone npm --config /etc/mirror/config.json --id npm --option mode=re
 
 ## Worker-side workflow commands
 
-The `worker-execute` group contains specialized foreground workflows used by
-the `ubuntu`, `jigdo` and `npm` sync plug-ins. Scheduled npm jobs require a
-private checkpoint socket passed by the worker. Use `mirror standalone npm`
-for manual npm maintenance.
+The `worker-execute` group exposes specialized foreground workflows for
+`ubuntu` and `jigdo`. Scheduled npm jobs use the module's private Python
+entry point and a run directory prepared by the master. Use
+`mirror standalone npm` for manual npm maintenance.
 
 `apt-mirror2` and `debmirror` also perform repository discovery in the worker's
 environment, but they use private Python wrapper entry points created by their

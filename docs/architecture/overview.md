@@ -35,7 +35,7 @@ foreground process runner, and completion is returned to the CLI without
 persisting daemon status files.
 
 The `worker-execute` commands are another foreground path. They expose the
-specialized Ubuntu, jigdo and npm workflows used as subprocess entry points by those
+specialized Ubuntu and jigdo workflows used as subprocess entry points by those
 daemon sync methods. The apt-mirror2 and debmirror methods use private Python
 wrapper entry points instead, allowing repository discovery and native tool
 execution to happen under the worker's identity and environment.
@@ -63,12 +63,12 @@ whose worker job is running but whose status is stale, and eventually marks a
 stale `SYNC` package as `ERROR` when the worker no longer has its job. An
 optional global maximum runtime watchdog stops overlong worker jobs.
 
-For [npm](../sync-methods/npm.md) the worker also passes a private socket
-to the child. It retains one unacknowledged checkpoint for the master to
-collect through the authenticated worker connection. The master validates
-the active run, configuration and batch order under the reload lock, then
-atomically saves `stat.json` before acknowledging the batch. A disconnected
-master can reconnect and acknowledge the same batch without advancing twice.
+The [npm module](../sync-methods/npm.md#checkpoint-recovery) launches its
+Python entry point through the same worker interface. The module exchanges
+one pending batch at a time through private files under `/run/mirror-npm/`.
+Its master-side monitor validates and saves the batch in `stat.json` before
+acknowledging it. After a master restart the monitor can acknowledge an
+already saved batch without advancing twice.
 
 ## Client-facing master RPC
 
