@@ -21,6 +21,16 @@ _REQUEST_BUDGET = 250_000
 _MAX_ACTIVE_PACKAGES = 4
 
 
+def _raise_retry_failures(state: Progress) -> None:
+    """Reject a completed run while package failures remain outstanding."""
+    failures = [item["since"] for item in state.retry.values() if item["attempts"]]
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)} npm packages awaiting retry, "
+            f"oldest {int(time.time()) - min(failures)}s"
+        )
+
+
 @dataclass(frozen=True)
 class _Task:
     name: str
@@ -435,9 +445,7 @@ class _Mirror:
             self._changes(target, one_page=True)
             self._scan(total, interval)
             self._changes(target)
-        failures = [item["since"] for item in self.state.retry.values() if item["attempts"]]
-        if failures:
-            raise RuntimeError(f"{len(failures)} npm packages awaiting retry, oldest {int(time.time()) - min(failures)}s")
+        _raise_retry_failures(self.state)
 
     def maintain(self, mode: str) -> None:
         """Run a standalone verification or refresh without daemon state."""
@@ -492,6 +500,7 @@ def run(
             try:
                 _Mirror(settings, store, registry, pool, state, client.save).sync(syncrate or 3600)
             except RunLimit:
+                _raise_retry_failures(state)
                 _LOG.info("npm run budget reached, resuming from last acknowledged batch next time")
 
 

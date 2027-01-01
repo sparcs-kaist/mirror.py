@@ -541,6 +541,31 @@ def test_top_level_run_replays_a_budget_limited_partial_page(tmp_path: Path, mon
     assert remote.downloads["a/-/a-1.tgz"] == 1
 
 
+def test_top_level_run_does_not_hide_failures_at_the_budget_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings.parse(REGISTRY, str(tmp_path / "npm"), "mirror.test", "/npm", {"concurrency": 1})
+    remote = _Upstream()
+    remote.publish()
+    checkpoint = _CheckpointHarness(settings)
+    calls = 0
+
+    def finite_catalog(after: str, limit: int) -> tuple[list[tuple[str, str]], bool]:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RunLimit
+        return [("demo", "1-abc")], False
+
+    monkeypatch.setattr(engine, "CheckpointClient", checkpoint.client)
+    monkeypatch.setattr(engine, "Registry", lambda *args: remote)
+    monkeypatch.setattr(remote, "catalog", finite_catalog)
+    monkeypatch.setattr(remote, "document", Mock(side_effect=RegistryError("HTTP 503")))
+
+    with pytest.raises(RuntimeError, match="1 npm packages awaiting retry"):
+        engine.run(settings, 3600, 0, "sync", tmp_path / "run")
+    assert checkpoint.saved[-1]["last_key"] == "demo"
+    assert checkpoint.saved[-1]["retry"]["demo"]["attempts"] == 1
+
+
 def test_scheduled_run_requires_a_checkpoint_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings.parse(REGISTRY, str(tmp_path / "npm"), "mirror.test", "/npm", {})
     monkeypatch.setattr(engine, "Store", Mock(side_effect=AssertionError("unexpected storage access")))
