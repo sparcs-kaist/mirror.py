@@ -121,7 +121,7 @@ class Scheduler:
                 if routes and self.config.with_name("upstreams.json").is_file():
                     replication.refresh_replica(self.config, package, state)
             elif hosts and package.status == "ACTIVE" and not state.get("unverified"):
-                if not state.get("revision") and not state.get("generation") and package.statusinfo.lastsuccesstime:
+                if "revision" not in state and not state.get("generation") and package.statusinfo.lastsuccesstime:
                     state.update(revision=package.statusinfo.lastsuccesstime, terminal=True)
                 replication.prepare_generation(package, state)
             if state.get("dataset") and (

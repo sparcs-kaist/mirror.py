@@ -164,3 +164,22 @@ def test_removed_interrupted_route_keeps_resume_references(delivery: tuple) -> N
     assert state["targets"]["old"]["stage"] == "suspended"
     assert target["transfer"] == "reserved"
     worker.acknowledge_result.assert_called_once_with("completed")
+
+
+def test_first_ffts_noop_does_not_bootstrap(delivery: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mirror.sync
+    from mirror.downstream.routes import Route
+
+    dispatcher, package, worker = delivery
+    package.status = "SYNC"
+    package.statusinfo.delivery.clear()
+    monkeypatch.setattr(mirror.logger, "close_logger", lambda logger: None)
+    monkeypatch.setattr(mirror.event, "post_event", Mock())
+    mirror.sync.on_sync_done(package.pkgid, True, 0, unchanged=True)
+    assert package.statusinfo.lastsuccesstime > 0
+    dispatcher.routes = {"debian": {"peer": Route("peer", "mirror", "/key", 22, "mirrorpy", "zfs")}}
+    create = Mock()
+    monkeypatch.setattr(scheduler.zfs, "resolve_dataset", create)
+    dispatcher.tick()
+    create.assert_not_called()
+    worker.execute_pipeline.assert_not_called()

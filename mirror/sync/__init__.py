@@ -457,7 +457,11 @@ def on_sync_done(pkgid: str, success: bool, returncode: int | None, *, unchanged
             delivery["revision"] = package.lastsync
             delivery["terminal"] = incoming
             delivery.pop("unverified", None)
-        elif not success:
+        elif success:
+            # set_status updates lastsuccesstime even when FFTS skipped the sync.
+            delivery.setdefault("revision", package.statusinfo.lastsuccesstime)
+            delivery.setdefault("terminal", True)
+        else:
             delivery["unverified"] = True
         package.set_status("ACTIVE" if success else "ERROR", logfile=logpath)
 
