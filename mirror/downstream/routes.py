@@ -1,6 +1,7 @@
 """Load host subscriptions and build SSH argument vectors."""
 
 import base64
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -18,6 +19,11 @@ class Route:
     protocol: str
     method: str
 
+    @property
+    def identity(self) -> str:
+        """Distinguish host reuse without persisting SSH configuration."""
+        return hashlib.sha256(repr(self).encode()).hexdigest()
+
     def command(self, package: str, op: str, **fields: object) -> list[str]:
         """Construct a single forced command with no remote shell interpolation."""
         _identifier(package)
@@ -27,7 +33,7 @@ class Route:
             remote = f"sync:archive:{package} sync:all"
         else:
             payload = json.dumps(dict(fields, op=op, package=package), separators=(",", ":"))
-            remote = "mirrorpy " + base64.urlsafe_b64encode(payload.encode()).decode()
+            remote = "mirrorpy " + base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
         return [
             "ssh", "-T", "-F", "/dev/null", "-o", "BatchMode=yes",
             "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",

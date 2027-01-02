@@ -293,6 +293,19 @@ def test_publish_generation_rejects_symlink_chain_outside_snapshot(tmp_path: Pat
         publish_generation(tmp_path / "published", "123", archive)
 
 
+def test_publish_generation_rejects_external_symlink_that_bounces_inside(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    inside = archive / "inside"
+    inside.write_text("inside")
+    outside_link = tmp_path / "outside-link"
+    outside_link.symlink_to(inside)
+    (archive / "bounce").symlink_to(outside_link)
+
+    with pytest.raises(ValueError, match="escapes the snapshot"):
+        publish_generation(tmp_path / "published", "123", archive)
+
+
 def test_publish_generation_rejects_special_file(tmp_path: Path) -> None:
     archive = tmp_path / "archive"
     archive.mkdir()

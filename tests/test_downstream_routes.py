@@ -20,7 +20,7 @@ def test_host_map_and_ssh_protocols(tmp_path: Path) -> None:
     assert "StrictHostKeyChecking=yes" in cmd and "BatchMode=yes" in cmd
     cmd = routes["debian"]["b"].command("debian", "hello")
     assert "2222" in cmd
-    assert json.loads(base64.urlsafe_b64decode(cmd[-1].split()[1])) == {"package": "debian", "op": "hello"}
+    assert json.loads(base64.urlsafe_b64decode(cmd[-1].split()[1] + "===")) == {"package": "debian", "op": "hello"}
 
 
 @pytest.mark.parametrize("field,value", [
