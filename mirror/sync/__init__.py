@@ -355,13 +355,14 @@ def cleanup_orphan(pkgid: str, synctype: str | None = None) -> None:
         _watchdog_fired.discard(pkgid)
 
 
-def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
+def on_sync_done(pkgid: str, success: bool, returncode: int | None, *, unchanged: bool = False) -> None:
     """Handle sync completion: log result, call per-module hook, update package status.
 
     Args:
         pkgid(str): Package identifier.
         success(bool): Whether the sync succeeded.
         returncode(int, optional): Process return code, or None if unavailable.
+        unchanged(bool): A successful pre-check skipped the actual transfer.
     """
     import mirror.config
     import mirror.sync
@@ -446,6 +447,10 @@ def on_sync_done(pkgid: str, success: bool, returncode: int | None) -> None:
         logpath = mirror.logger.close_logger(pkglogger)
         package.lastsync = time.time()
         package.statusinfo.runninglog = None
+        if success and not unchanged:
+            package.statusinfo.delivery["revision"] = package.lastsync
+        elif not success:
+            package.statusinfo.delivery.pop("revision", None)
         package.set_status("ACTIVE" if success else "ERROR", logfile=logpath)
 
         with _start_lock:

@@ -63,6 +63,13 @@ class Package:
         lastsuccesstime: float = 0.0
         lasterrortime: float = 0.0
         running_synctype: str | None = None
+        delivery: dict = field(default_factory=dict)
+
+        def to_dict(self) -> dict:
+            """Keep private delivery state out of public status responses."""
+            data = asdict(self)
+            data.pop("delivery")
+            return data
 
         @classmethod
         def from_dict(cls, data: dict) -> "Package.StatusInfo":
@@ -71,6 +78,7 @@ class Package:
                 "lastsuccesslog",
                 "runninglog",
                 "running_synctype",
+                "delivery",
                 "errorcount",
                 "lastsuccesstime",
                 "lasterrortime",
@@ -195,6 +203,8 @@ class Package:
             "statusinfo": self.statusinfo.to_dict(),
         }
         info = package_dict["status"]["statusinfo"]
+        if self.statusinfo.delivery:
+            info["delivery"] = asdict(self.statusinfo)["delivery"]
         if self.is_syncing():
             info["running_synctype"] = self.synctype
         else:
@@ -454,6 +464,7 @@ class Config:
     localtimezone: str
     logger: dict
     max_runtime_seconds: int = 0
+    zfs_snapshot_keep: int = 3
     plugins: dict[str, PluginSettings] = field(default_factory=dict)
     socket: "Config.SocketSettings" = field(default_factory=lambda: Config.SocketSettings())
 
@@ -499,6 +510,9 @@ class Config:
         """
         from mirror.toolbox import parse_iso_duration
 
+        keep = config["settings"].get("zfs_snapshot_keep", 3)
+        if type(keep) is not int or keep < 1:
+            raise mirror.ConfigurationError("settings.zfs_snapshot_keep must be a positive integer")
         raw_plugins = config["settings"].get("plugins")
         max_runtime_seconds = parse_iso_duration(config["settings"].get("max_runtime", ""))
         # 6 hours; many real syncs (initial Debian, large rsync) legitimately
@@ -535,6 +549,7 @@ class Config:
             localtimezone=config["settings"]["localtimezone"],
             logger=config["settings"]["logger"],
             max_runtime_seconds=max_runtime_seconds,
+            zfs_snapshot_keep=keep,
             plugins=Config._parse_plugins(raw_plugins),
             socket=Config.SocketSettings.from_dict(config["settings"].get("socket", {})),
         )
@@ -565,6 +580,7 @@ class Config:
                 "localtimezone": self.localtimezone,
                 "errorcontinuetime": self.errorcontinuetime,
                 "max_runtime": format_iso_duration(self.max_runtime_seconds),
+                "zfs_snapshot_keep": self.zfs_snapshot_keep,
                 "maintainer": self.maintainer,
                 "gid": self.gid,
                 "uid": self.uid,

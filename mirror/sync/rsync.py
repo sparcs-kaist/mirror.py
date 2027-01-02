@@ -84,7 +84,7 @@ def execute(package: mirror.structure.Package, pkg_logger: logging.Logger, trigg
         # 2. FFTS Check
         if ffts_val and not check_ffts_update(package, pkg_logger):
             pkg_logger.info("FFTS check: Up to date. Skipping sync.")
-            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0)
+            mirror.sync.on_sync_done(package.pkgid, success=True, returncode=0, unchanged=True)
             return
 
         # 3. Prepare command and env
