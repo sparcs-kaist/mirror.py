@@ -337,16 +337,18 @@ class Client:
             raise ValueError("Expected npm object")
         return result
 
-    async def metadata(self, name: str) -> dict:
+    async def metadata(self, name: str, *, revalidate: bool = False) -> dict:
         """Fetch full registry metadata.
 
         Args:
             name: Package identifier.
+            revalidate: Ask npm to revalidate its cached packument.
 
         Returns:
             Public packument.
         """
-        return await self._json(REGISTRY + "/" + quote(name, safe="@"))
+        url = REGISTRY + "/" + quote(name, safe="@")
+        return await self._json(url + "?write=true" if revalidate else url)
 
     async def catalog(self, path: str = "") -> dict:
         """Read a replication endpoint.
@@ -1044,15 +1046,28 @@ def _candidate_rows(store: Any, statuses: tuple[str, ...]) -> list[tuple[Any, ..
     ).fetchall()
 
 
+async def _revalidate_metadata(client: Any, name: str) -> dict:
+    """Retry a suspect packument once without treating conflicting responses as deletion."""
+    try:
+        return await client.metadata(name, revalidate=True)
+    except NotFound as exc:
+        raise ValueError(f"npm metadata disappeared during revalidation for {name}") from exc
+
+
 async def _current_metadata(client: Any, name: str) -> dict:
-    """Reject unproven metadata, including on the final restoration read."""
+    """Require a fresh catalog check after each read, including during restoration."""
     document = await client.metadata(name)
-    if not isinstance(document, dict) or document.get("name") != name:
-        raise ValueError(f"invalid current npm metadata for {name}")
-    revision = document.get("_rev")
-    if not isinstance(revision, str) or not revision or (await client.lookup([name])).get(name) != revision:
-        raise ValueError(f"catalog and metadata revisions disagree for {name}")
-    return document
+    for attempt in range(2):
+        if not isinstance(document, dict) or document.get("name") != name:
+            raise ValueError(f"invalid current npm metadata for {name}")
+        expected = (await client.lookup([name])).get(name)
+        if not expected:
+            break
+        if document.get("_rev") == expected:
+            return document
+        if attempt == 0:
+            document = await _revalidate_metadata(client, name)
+    raise ValueError(f"catalog and metadata revisions disagree for {name}")
 
 
 async def _collect_evidence(store: Any, client: Any, name: str, *, retain_document: bool = False) -> Evidence | None:
@@ -1714,6 +1729,8 @@ class Sync:
                     store.db.execute("DELETE FROM retry WHERE name=?", (name,))
                     return
                 raise
+            if revision is not None and doc.get("_rev") != revision:
+                doc = await _revalidate_metadata(self.client, name)
             actual = _field(doc, "_rev")
             if revision != actual:
                 raise ValueError("Catalog and metadata revisions differ")

@@ -892,7 +892,7 @@ def test_restoration_rechecks_final_packument_revision(store: Store) -> None:
     class ChangedDuringRestore(WithdrawalClient):
         calls = 0
 
-        async def metadata(self, name: str) -> dict:
+        async def metadata(self, name: str, *, revalidate: bool = False) -> dict:
             self.calls += 1
             document = await super().metadata(name)
             return document if self.calls == 1 else dict(document, _rev="2-stale")
@@ -926,7 +926,7 @@ class Fixture:
             raise page
         return page
 
-    async def metadata(self, name: str) -> dict:
+    async def metadata(self, name: str, *, revalidate: bool = False) -> dict:
         self.names.append(name)
         return {"_rev": "0-stale"}
 
@@ -941,7 +941,7 @@ def test_disappearing_boundary_and_restart(destination):
     client = Fixture([catalog("b", "c"), catalog("c"), dict(info, update_seq=29)])
     with Store(destination) as store:
         asyncio.run(Sync(store, client, "https://host/", 2).bootstrap())
-        assert client.names == ["b", "c"]
+        assert sorted(client.names) == ["b", "b", "c", "c"]
         assert store.get("cursor") == 23 and store.get("target") == 29
         assert store.db.execute("SELECT count(*) FROM retry").fetchone()[0] == 3
         assert not store.db.execute("SELECT 1 FROM packages WHERE revision IS NOT NULL").fetchone()
@@ -961,7 +961,7 @@ def test_partial_feed_duplicate_and_crossing(destination):
     page = {"results": [event(2, "a"), event(4, "a"), event(7, "b")], "last_seq": 7}
     client = Fixture([page])
 
-    async def interrupted(name: str) -> dict:
+    async def interrupted(name: str, *, revalidate: bool = False) -> dict:
         if name == "b":
             raise Pause()
         client.names.append(name)
@@ -973,7 +973,7 @@ def test_partial_feed_duplicate_and_crossing(destination):
         store.set("target", 5)
         with pytest.raises(Pause):
             asyncio.run(Sync(store, client, "https://host/", 2)._feed())
-        assert client.names == ["a"]
+        assert client.names == ["a", "a"]
         assert store.get("cursor") == 4 and store.get("target") == 5
     with Store(destination) as store:
         client = Fixture([{"results": [event(7, "b")], "last_seq": 7}])
@@ -1074,13 +1074,61 @@ def test_archive_404_is_not_a_withdrawal(destination):
         assert not store.db.execute("SELECT name FROM removal_candidates").fetchall()
 
 
-@pytest.mark.parametrize("rev", [None, "1-older"])
+@pytest.mark.parametrize("rev", [None, "1-older", "2-wrong", "2-current"])
+def test_metadata_revalidates_only_unproven_revisions(destination, rev):
+    name = "@scope/pkg"
+    doc, archives = make_doc(name, {"1.0.0": b"verified"})
+    url = "https://registry.npmjs.org/@scope%2Fpkg"
+    requests = []
+
+    class Registry:
+        @asynccontextmanager
+        async def request(self, method, target, **kwargs):
+            assert method == "GET" and not kwargs["allow_redirects"]
+            requests.append(target)
+            if target == url:
+                body = dict(doc, _rev=rev) if rev else doc
+            elif target == url + "?write=true":
+                body = dict(doc, _rev="2-current", description="revalidated")
+            else:
+                yield Response(200, archives[target])
+                return
+            yield Response(200, json.dumps(body).encode())
+
+    with Store(destination) as store:
+        client = npm.Client(store, Registry(), time.monotonic() + 10)
+        asyncio.run(Sync(store, client, "https://host/", 1)._batch([(name, "2-current")], 1))
+        refreshed = rev != "2-current"
+        assert requests == [url] + ([url + "?write=true"] if refreshed else []) + list(archives)
+        assert read_index(store, name).get("description") == ("revalidated" if refreshed else None)
+        assert store.db.execute("SELECT revision FROM packages").fetchone() == ("2-current",)
+        assert not store.db.execute("SELECT name FROM retry").fetchall()
+
+
+def test_withdrawal_rechecks_catalog_after_revalidation():
+    class Registry(WithdrawalClient):
+        checks = 0
+
+        async def metadata(self, name, *, revalidate=False):
+            return {"name": name, "_rev": "2-current" if revalidate else "1-old"}
+
+        async def lookup(self, names):
+            self.checks += 1
+            return {"pkg": "2-current" if self.checks == 1 else "3-newer"}
+
+    with pytest.raises(ValueError, match="revisions disagree"):
+        _run(npm._current_metadata(Registry({}), "pkg"))
+
+
+@pytest.mark.parametrize("rev", [None, "1-older", "404"])
 def test_unproven_metadata_never_replaces_published_package(destination, rev):
     original, responses = make_doc("pkg", {"1.0.0": b"original"})
     original["_rev"] = "1-original"
 
     class Unproven(Fixture):
-        async def metadata(self, name: str) -> dict:
+        async def metadata(self, name: str, *, revalidate: bool = False) -> dict:
+            if revalidate and rev == "404":
+                raise NotFound("HTTP 404")
             doc, _ = make_doc(name, {"1.0.0": b"original", "2.0.0": b"new"})
             if rev is not None:
                 doc["_rev"] = rev

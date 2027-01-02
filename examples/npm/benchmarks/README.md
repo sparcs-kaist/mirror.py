@@ -34,12 +34,13 @@ pull the two named official images when they are absent locally.
 
 ## Interpreting coverage
 
-The sample saves official catalog revisions in `catalog.json` and metadata
-and archive bytes in `snapshot/`. It performs two separate replays.
+The sample saves official catalog revisions in `catalog.json` and the first
+packument for each package in `snapshot/<package>/index.json`. If the revision
+is absent or differs, it captures one `GET ?write=true` response in
+`revalidated.json` and downloads archives for the verified document.
 
-- `catalog-replay/` uses the replication service's actual revisions. The report
-  lists each published and deferred package. A missing or mismatched packument
-  revision must leave the package unpublished and queued.
-- `publish/` uses a controlled catalog whose revisions match the captured
-  packuments. This isolates all-version byte fidelity and client routing. It
-  cannot establish live catalog coverage. The TLS check serves only this tree.
+The sync code replays these responses against the official revisions. The
+sample fails if any package remains pending, the catalog changes during the
+run or the published files differ from the captured content. The TLS client
+uses this verified `publish/` tree. See `official_catalog_revalidated` in
+`report.json` for the packages that required a second read.

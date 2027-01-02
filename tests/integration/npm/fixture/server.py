@@ -163,6 +163,12 @@ class Handler(BaseHTTPRequestHandler):
         if package is None:
             self.send_json({"error": "not_found"}, 404)
             return
+        if parsed.query != "write=true":
+            package = package.copy()
+            if path == "demo":
+                package["_rev"] = "0-stale"
+            else:
+                package.pop("_rev")
         self.send_json(package)
 
 

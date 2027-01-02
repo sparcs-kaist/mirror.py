@@ -85,8 +85,9 @@ class Snapshot:
         if time.monotonic() >= self.deadline:
             raise TimeoutError("sample budget exhausted")
 
-    async def metadata(self, name: str) -> dict:
-        return json.loads((self.root / name / "index.json").read_bytes())
+    async def metadata(self, name: str, *, revalidate: bool = False) -> dict:
+        filename = "revalidated.json" if revalidate else "index.json"
+        return json.loads((self.root / name / filename).read_bytes())
 
     async def stream(self, url: str) -> AsyncIterator[bytes]:
         with (self.root / url.removeprefix(REGISTRY + "/")).open("rb") as stream:
@@ -153,9 +154,11 @@ def collect_locked_versions(lock_path: Path) -> dict[str, set[str]]:
     return selected
 
 
-async def fetch_json(session: aiohttp.ClientSession, name: str) -> dict:
+async def fetch_json(session: aiohttp.ClientSession, name: str, *, revalidate: bool = False) -> dict:
     """Fetch one bounded full packument from the official registry."""
-    encoded = urllib.parse.quote(name, safe="")
+    encoded = urllib.parse.quote(name, safe="@")
+    if revalidate:
+        encoded += "?write=true"
     headers = {"Accept": "application/json"}
     async with session.get(f"{REGISTRY}/{encoded}", headers=headers, allow_redirects=False) as response:
         response.raise_for_status()
@@ -282,40 +285,40 @@ async def build_sample(output: Path, npm: str) -> dict:
         provision_destination(destination)
         client = LiveClient(session, deadline)
         snapshot = output / "snapshot"
-        for name, doc in documents.items():
-            paths = archive_paths(doc)
-            directory = package_path(snapshot, name)
-            (directory / "-").mkdir(parents=True)
-            (directory / "index.json").write_text(json.dumps(doc))
-            for relative in sorted(paths):
-                client.check()
-                with (snapshot / relative).open("xb") as stream:
-                    async for chunk in client.stream(REGISTRY + "/" + relative):
-                        stream.write(chunk)
-
-        strict = output / "catalog-replay"
-        provision_destination(strict)
-        with Store(strict) as store:
-            revisions = await Client(store, session, deadline).lookup(list(documents))
+        with Store(destination) as store:
+            registry = Client(store, session, deadline)
+            revisions = await registry.lookup(list(documents))
             if revisions.keys() != documents.keys():
                 raise ValueError("missing live catalog rows")
             (output / "catalog.json").write_text(json.dumps(revisions, indent=2))
-            expected_gaps = {name for name, rev in revisions.items() if documents[name].get("_rev") != rev}
-            strict_sync = Sync(store, Snapshot(snapshot, revisions, deadline), PREFIX, 4)
-            await strict_sync.synchronize()
-            pending = {row[0] for row in store.db.execute("SELECT name FROM retry")}
-            published = {name for name in documents if (strict / name / "index.json").is_file()}
-            if pending != expected_gaps or published != documents.keys() - pending:
-                raise ValueError("unexpected publication under official catalog revisions")
+            revalidated = []
+            for name, doc in documents.items():
+                directory = package_path(snapshot, name)
+                (directory / "-").mkdir(parents=True)
+                (directory / "index.json").write_text(json.dumps(doc))
+                if doc.get("_rev") != revisions[name]:
+                    client.check()
+                    fresh = await fetch_json(session, name, revalidate=True)
+                    doc = fresh if name in roots else select_versions(fresh, graph[name])
+                    (directory / "revalidated.json").write_text(json.dumps(doc))
+                    documents[name] = doc
+                    revalidated.append(name)
+                if doc.get("_rev") != revisions[name]:
+                    continue
+                for relative in sorted(archive_paths(doc)):
+                    client.check()
+                    with (snapshot / relative).open("xb") as stream:
+                        async for chunk in client.stream(REGISTRY + "/" + relative):
+                            stream.write(chunk)
 
-        # Isolate byte fidelity and client routing from the independent freshness gate.
-        fixture_revisions = {name: doc["_rev"] for name, doc in documents.items()}
-        replay = Snapshot(snapshot, fixture_revisions, deadline)
-        with Store(destination) as store:
-            sync = Sync(store, replay, PREFIX, 4)
+            sync = Sync(store, Snapshot(snapshot, revisions, deadline), PREFIX, 4)
             await sync.synchronize()
-            if sync.processed != len(documents) or not store.get("catchup_complete"):
-                raise ValueError("snapshot synchronization incomplete")
+            pending = {row[0] for row in store.db.execute("SELECT name FROM retry")}
+            published = {name for name in documents if (destination / name / "index.json").is_file()}
+            if pending or published != documents.keys() or not store.get("catchup_complete"):
+                raise ValueError(f"incomplete official catalog replay, pending: {sorted(pending)}")
+            if await registry.lookup(list(documents)) != revisions:
+                raise ValueError("catalog changed during sample")
             for doc in documents.values():
                 for relative in archive_paths(doc):
                     if (destination / relative).read_bytes() != (snapshot / relative).read_bytes():
@@ -331,9 +334,10 @@ async def build_sample(output: Path, npm: str) -> dict:
         "seed": SEED,
         "official_catalog_published": sorted(published),
         "official_catalog_deferred": sorted(pending),
-        "client_fixture": "controlled catalog using captured packument revisions",
+        "official_catalog_revalidated": sorted(revalidated),
+        "client_fixture": "official catalog with captured registry revalidation responses",
         "root_versions": versions,
-        "root_all_versions": {name: len(document["versions"]) for name, document in roots.items()},
+        "root_all_versions": {name: len(documents[name]["versions"]) for name in roots},
         "dependency_versions": {name: sorted(items) for name, items in sorted(graph.items())},
         "dependency_fixture": "locked versions only for non-root dependencies",
         "archive_count": archive_count,

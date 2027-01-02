@@ -76,7 +76,11 @@ the previous target.
 ## Synchronization and monitoring
 
 The first pass persists the initial replication sequence before listing keys.
-Catch-up uses a fixed target. Failed packages retain their previous index and
+Catch-up uses a fixed target. When a packument omits `_rev` or it differs from
+the catalog revision, the worker retries once with `GET /{package}?write=true`
+to [revalidate npm's cache](https://github.com/npm/npm-registry-fetch#caching-and-writetrue-query-strings).
+The full revision must match before publication. A 404 on the second read
+does not establish deletion. Failed packages retain their previous index and
 a durable retry. Check the worker log for HTTP failures, rate limits, rejected
 layouts, revision conflicts, storage headroom, progress and the oldest pending
 item. Limits are 64 MiB of decoded JSON per document and 1 GiB per archive.
@@ -131,21 +135,16 @@ remove the npm package entry and reload the configuration. Check that the remain
 
 ## Validation record
 
-In the bounded run with seed `20250308`, the official replication catalog and
-public packument revisions matched for `@sindresorhus/is`, `@types/is-number`,
-`balanced-match`, `is-odd` and `once`. The mirror queued `concat-map`,
-`inherits`, `is-number`, `path-is-absolute` and `wrappy` because the revisions
-differed. Another probe found packuments without a revision. Repeated HTTP
-success, an ETag or a numerically adjacent revision cannot prove freshness.
-These gaps prevent a full-coverage claim. A dependency of a published package
-can itself be deferred.
+In the bounded run with seed `20250308`, five of ten packages matched the
+official catalog on the first read. Revalidation resolved the revision
+mismatches for `concat-map`, `inherits`, `is-number`, `path-is-absolute` and
+`wrappy`. All ten packages were published with their exact catalog revisions.
+A direct registry sync also recovered the missing `_rev` for `ytu`.
 
-The separate controlled catalog replay verified all 138 selected root versions
-and 1,070,005 archive bytes. Capture and both replays took 26.58 seconds with
-55,560 KiB peak Python RSS in this environment. Node 22.24.0 and npm 10.9.9
-completed cold install and official-lockfile ci through the TLS prefix.
-The client made 34 successful mirror requests. This does not establish Yarn
-or pnpm compatibility.
+The official catalog replay verified 138 versions and 1,070,005 archive bytes.
+Node 22.24.0 and npm 10.9.9 completed a cold install and an official-lockfile
+`npm ci` through the TLS prefix. This sample does not establish full registry
+coverage or Yarn and pnpm compatibility.
 
 A separate SQLite measurement inserted two million synthetic package rows in
 batches of 1,000 in 55.66 seconds. A name-ordered scan in pages of 100 took
