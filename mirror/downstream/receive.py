@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Iterator, TextIO
 
+import mirror.config
 import mirror.socket.master
 from mirror.command.config import _resolve_master_socket
 
@@ -79,7 +80,7 @@ def _load_json_object(path: Path, description: str) -> dict:
     try:
         if path.stat().st_size > 1024 * 1024:
             raise ReceiveError(f"{description} is too large")
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = mirror.config._read_config(path)
     except FileNotFoundError as exc:
         raise ReceiveError(f"{description} does not exist: {path}") from exc
     except (OSError, json.JSONDecodeError) as exc:
@@ -249,7 +250,7 @@ def query_zfs_state(dataset: str) -> dict:
         key, separator, value = line.partition("\t")
         if separator:
             properties[key] = value
-    snapshot = _run_zfs(["zfs", "list", "-H", "-t", "snapshot", "-d", "1", "-o", "name,guid", "-s", "creation", dataset])
+    snapshot = _run_zfs(["zfs", "list", "-H", "-t", "snapshot", "-d", "1", "-o", "name,guid", "-s", "createtxg", dataset])
     snapshots = []
     if snapshot.returncode == 0:
         for line in snapshot.stdout.decode("utf-8", "replace").splitlines():
@@ -490,6 +491,15 @@ def publish_package(config_path: Path, upstream_id: str, package: UpstreamPackag
             "status": "published",
         },
     )
+    from mirror.downstream.retirement import RetirementError, retire_generations
+
+    with _locked_state(config_path) as (_, data):
+        current = data["packages"][package.package_id]
+        try:
+            retire_generations(config_path, package, upstream_id, current)
+        except (OSError, ValueError, RetirementError) as exc:
+            # Publication is already durable. A cleanup failure must not replay the receive.
+            print(f"Generation cleanup deferred ({type(exc).__name__})", file=sys.stderr)
     return {"status": "published", "snapshot_guid": target_guid}
 
 
