@@ -326,6 +326,30 @@ def test_rejects_unsafe_package_names(name):
         validate_name(name)
 
 
+def test_legacy_prerelease_preserves_official_path(destination: Path) -> None:
+    doc, archives = make_doc("express", {"3.0.0-rc4": b"release"})
+    dist = doc["versions"]["3.0.0-rc4"]["dist"]
+    url = dist["tarball"].replace("-rc4", "rc4")
+    dist["tarball"] = url
+    client = ArchiveClient({url: next(iter(archives.values()))})
+    with Store(destination) as store:
+        asyncio.run(publish(store, client, "express", doc, "https://mirror.test/npm/"))
+        asyncio.run(rewrite(store, client, "express", "https://new.test/npm/"))
+        local = read_index(store, "express")
+        assert archive_paths(local) == {"express/-/express-3.0.0rc4.tgz"}
+        assert local["versions"]["3.0.0-rc4"]["dist"]["tarball"] == "https://new.test/npm/express/-/express-3.0.0rc4.tgz"
+        assert (destination / "express/-/express-3.0.0rc4.tgz").read_bytes() == b"release"
+
+
+def test_legacy_archive_rejects_aliases_and_foreign_paths() -> None:
+    doc, _ = make_doc("pkg", {"1.0.0-rc": b"one", "1.0.0rc": b"two"})
+    dist = doc["versions"]["1.0.0-rc"]["dist"]
+    for path in ("pkg/-/pkg-1.0.0rc.tgz", "other/-/pkg-1.0.0rc.tgz", "pkg/-/pkg-1.0.0rc2.tgz"):
+        dist["tarball"] = REGISTRY + "/" + path
+        with pytest.raises(ValueError):
+            archive_paths(doc, official=True)
+
+
 def test_rejects_origin_encoding_symlink_and_unsupported_integrity(destination):
     """Trust-boundary failures happen before public metadata replacement."""
     doc, responses = make_doc("pkg", {"1.0.0": b"one"})

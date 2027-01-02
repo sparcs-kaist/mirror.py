@@ -494,11 +494,16 @@ def _validate_prefix(prefix: str) -> str:
     return prefix
 
 
-def _expected_archive_path(name: str, version: str) -> str:
+def _expected_archive_path(name: str, version: str, url: object) -> str:
     validate_name(name)
     if not isinstance(version, str) or not _VERSION.fullmatch(version):
         raise ValueError(f"Invalid npm version for {name}")
     leaf = name.rsplit("/", 1)[-1]
+    # Early npm releases sometimes omitted the prerelease separator on disk.
+    if isinstance(url, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z][A-Za-z0-9]*", version):
+        legacy = version.replace("-", "", 1)
+        if url.endswith(f"/{leaf}-{legacy}.tgz"):
+            version = legacy
     relative = f"{name}/-/{leaf}-{version}.tgz"
     _relative_parts(relative)
     return relative
@@ -560,14 +565,19 @@ def _validate_document(name: str, doc: dict[str, Any], *, official: bool) -> lis
     if not isinstance(versions, dict) or not versions:
         raise ValueError("Packument has no complete versions object")
     archives = []
+    paths = set()
     for version, metadata in versions.items():
         if not isinstance(metadata, dict) or metadata.get("name") != name or metadata.get("version") != version:
             raise ValueError("Version metadata identity mismatch")
-        expected = _expected_archive_path(name, version)
         dist = metadata.get("dist")
         if not isinstance(dist, dict):
             raise ValueError("Version metadata has no dist object")
-        _validate_archive_url(dist.get("tarball"), expected, official=official)
+        url = dist.get("tarball")
+        expected = _expected_archive_path(name, version, url)
+        _validate_archive_url(url, expected, official=official)
+        if expected in paths:
+            raise ValueError("Multiple versions share an archive path")
+        paths.add(expected)
         algorithm, _, normalized = _parse_digest(dist)
         archives.append((expected, version, dist, algorithm, normalized))
     tags = doc.get("dist-tags", {})
