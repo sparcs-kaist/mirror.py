@@ -1260,7 +1260,7 @@ def _public_index_exists(store: Any, name: str) -> bool:
         os.close(directory_fd)
 
 
-def _withdraw_package(store: Any, item: Evidence, decision: str, now: float, retention: int) -> str:
+def _withdraw_package(store: Any, item: Evidence, decision: str, now: float, retention: int) -> None:
     """Atomically remove a whole-package public index into private quarantine."""
 
     directory_fd, index_leaf = _open_public_parent(store, f"{item.name}/index.json")
@@ -1293,7 +1293,16 @@ def _withdraw_package(store: Any, item: Evidence, decision: str, now: float, ret
     finally:
         os.close(directory_fd)
         os.close(quarantine_fd)
-    return backup
+
+
+def _finish_withdrawal(store: Any, name: str, retention: float) -> None:
+    """Start the full retention window after the public index change is durable."""
+    withdrawn = time.time()
+    store.db.execute(
+        """UPDATE removal_candidates SET status = 'withdrawn', withdrawn_at = ?, cleanup_after = ?
+           WHERE name = ? AND status = 'withdrawing'""",
+        (withdrawn, withdrawn + retention, name),
+    )
 
 
 async def _withdraw(store: Any, client: Any, prefix: str, item: Evidence, decision: str, now: float, retention: int) -> None:
@@ -1301,7 +1310,7 @@ async def _withdraw(store: Any, client: Any, prefix: str, item: Evidence, decisi
 
     store.check()
     if item.kind == "package":
-        backup = _withdraw_package(store, item, decision, now, retention)
+        _withdraw_package(store, item, decision, now, retention)
     else:
         if item.document is None:
             raise ValueError(f"npm version withdrawal lacks current metadata: {item.name}")
@@ -1312,16 +1321,7 @@ async def _withdraw(store: Any, client: Any, prefix: str, item: Evidence, decisi
             (decision, json.dumps(item.paths), now, now + retention, item.name),
         )
         await publish(store, client, item.name, item.document, prefix, withdraw=True)
-        backup = None
-    store.db.execute(
-        """UPDATE removal_candidates SET status = 'withdrawn', decision_set = ?,
-                   paths = ?, kind = ?, backup = ?, withdrawn_at = ?, cleanup_after = ?
-           WHERE name = ?""",
-        (
-            decision, json.dumps(item.paths), item.kind, backup, now,
-            now + retention, item.name,
-        ),
-    )
+    _finish_withdrawal(store, item.name, retention)
 
 
 def _owned_file(store: Any, relative: str, name: str) -> tuple[int, str] | None:
@@ -1439,9 +1439,6 @@ async def _resume_withdrawing(store: Any, client: Any, prefix: str, name: str, f
             await publish(store, client, name, active.document, prefix, withdraw=True)
     else:
         raise ValueError(f"npm withdrawal has an unknown recovery kind: {name}")
-    store.db.execute(
-        "UPDATE removal_candidates SET status = 'withdrawn' WHERE name = ?", (name,)
-    )
     return True
 
 
@@ -1450,13 +1447,18 @@ async def _cleanup(store: Any, client: Any, prefix: str, now: float) -> int:
 
     cleaned = 0
     for row in _candidate_rows(store, ("withdrawing", "withdrawn")):
-        name, fingerprint, _, _, status, _, _, cleanup_after, paths_json, kind, backup = row
+        name, fingerprint, _, _, status, _, started, cleanup_after, paths_json, kind, backup = row
         if status == "withdrawing":
+            # An interrupted intent stores the approved duration, not proof
+            # that the public index was already removed at that time.
+            if started is None or cleanup_after is None or cleanup_after <= started:
+                raise ValueError(f"Missing npm retention interval for {name}")
             resumed = await _resume_withdrawing(
                 store, client, prefix, name, fingerprint, paths_json, kind, backup
             )
-            if not resumed:
-                continue
+            if resumed:
+                _finish_withdrawal(store, name, cleanup_after - started)
+            continue
         if cleanup_after is None or cleanup_after > now:
             continue
         evidence = await _collect_withdrawn_evidence(store, client, name, paths_json)

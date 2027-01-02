@@ -692,6 +692,31 @@ def test_review_requires_two_distinct_invocations_and_exact_approval(store: Stor
     assert store.db.execute("SELECT * FROM removal_candidates").fetchall() == []
 
 
+@pytest.mark.parametrize("whole_package", [False, True])
+def test_interrupted_withdrawal_renews_full_retention(store: Store, whole_package: bool) -> None:
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = None if whole_package else _document("pkg", ("2.0.0",), REGISTRY + "/", "2-current")
+    client = WithdrawalClient({"pkg": current})
+    operation = "mirror.sync.npm.os.rename" if whole_package else "mirror.sync.npm.publish"
+    with patch(operation, side_effect=OSError("crash")):
+        with pytest.raises(OSError, match="crash"):
+            _withdraw_version(store, client)
+    archive = store.dst / "pkg/-/pkg-1.0.0.tgz"
+    assert "1.0.0" in read_index(store, "pkg")["versions"]
+    store.run_id = "recovery"
+    restart = time.time() + 7200
+    policy = _policy(enabled=True, dry_run=False, retention_seconds=1)
+    with patch("time.time", return_value=restart):
+        result = _run(review_removals(store, client, "https://mirror.test/npm/", policy))
+    assert result["cleaned"] == 0 and archive.exists()
+    assert store.db.execute("SELECT withdrawn_at, cleanup_after FROM removal_candidates").fetchone() == (
+        restart, restart + 3600
+    )
+    with patch("time.time", return_value=restart + 3601):
+        assert _run(review_removals(store, client, "https://mirror.test/npm/", policy))["cleaned"] == 1
+    assert not archive.exists()
+
+
 def test_interrupted_version_withdrawal_reconciles_published_index(store: Store) -> None:
     """A crash after index publication resumes without withdrawing more content."""
     _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
