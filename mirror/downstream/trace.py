@@ -418,6 +418,39 @@ def _make_tree_read_only(path: Path) -> None:
             os.chmod(child, 0o444)
 
 
+def _validate_archive_tree(archive: Path) -> None:
+    """Reject archive entries that could escape a published snapshot."""
+    root = archive.resolve(strict=True)
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        continue
+                    if not stat.S_ISLNK(info.st_mode):
+                        raise ValueError(f"archive contains an unsafe special file: {path}")
+                    target = Path(os.readlink(path))
+                    candidate = target if target.is_absolute() else path.parent / target
+                    lexical_target = Path(os.path.abspath(candidate))
+                    if not lexical_target.is_relative_to(root):
+                        raise ValueError(f"archive symlink escapes the snapshot: {path}")
+                    try:
+                        resolved = candidate.resolve(strict=False)
+                    except (OSError, RuntimeError) as exc:
+                        raise ValueError(f"archive contains an invalid symlink: {path}") from exc
+                    if not resolved.is_relative_to(root):
+                        raise ValueError(f"archive symlink escapes the snapshot: {path}")
+        except FileNotFoundError as exc:
+            raise ValueError("archive changed during publication validation") from exc
+
+
 def _compose_publication_root(descriptor: Path, archive: Path, trace: Path | None) -> None:
     root = descriptor / "root"
     if trace is None:
@@ -449,9 +482,13 @@ def publish_generation(publication_root: Path | str, generation: str, archive_pa
     if "/" in generation_id:
         raise ValueError("invalid generation")
     root = Path(publication_root)
-    archive = Path(archive_path).resolve(strict=True)
+    archive_input = Path(archive_path)
+    if archive_input.is_symlink():
+        raise ValueError("archive path must not be a symlink")
+    archive = archive_input.resolve(strict=True)
     if not archive.is_dir():
         raise ValueError("archive path is not a directory")
+    _validate_archive_tree(archive)
     trace = Path(trace_path).resolve(strict=True) if trace_path is not None else None
     if trace is not None:
         if not trace.is_dir():
@@ -479,8 +516,12 @@ def publish_generation(publication_root: Path | str, generation: str, archive_pa
             shutil.rmtree(descriptor, ignore_errors=True)
             raise
     temporary = root / f".current.{os.getpid()}"
-    os.symlink(Path("generations") / generation_id, temporary, target_is_directory=True)
-    os.replace(temporary, root / "current")
+    try:
+        temporary.unlink(missing_ok=True)
+        os.symlink(Path("generations") / generation_id, temporary, target_is_directory=True)
+        os.replace(temporary, root / "current")
+    finally:
+        temporary.unlink(missing_ok=True)
     return descriptor
 
 

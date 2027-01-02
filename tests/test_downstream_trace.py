@@ -257,6 +257,61 @@ def test_publish_generation_is_idempotent_for_same_paths(tmp_path: Path) -> None
     assert first == second
 
 
+def test_publish_generation_preserves_internal_relative_symlinks(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    bookworm = archive / "dists" / "bookworm"
+    bookworm.mkdir(parents=True)
+    (bookworm / "Release").write_text("release")
+    (archive / "dists" / "stable").symlink_to("bookworm", target_is_directory=True)
+
+    descriptor = publish_generation(tmp_path / "published", "123", archive)
+
+    assert (descriptor / "root" / "dists" / "stable" / "Release").read_text() == "release"
+
+
+@pytest.mark.parametrize("target", ["../outside", "/etc/passwd"])
+def test_publish_generation_rejects_symlink_outside_snapshot(tmp_path: Path, target: str) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (tmp_path / "outside").write_text("outside")
+    (archive / "escape").symlink_to(target)
+
+    with pytest.raises(ValueError, match="escapes the snapshot"):
+        publish_generation(tmp_path / "published", "123", archive)
+
+    assert not (tmp_path / "published").exists()
+
+
+def test_publish_generation_rejects_symlink_chain_outside_snapshot(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (tmp_path / "outside").write_text("outside")
+    (archive / "second").symlink_to("../outside")
+    (archive / "first").symlink_to("second")
+
+    with pytest.raises(ValueError, match="escapes the snapshot"):
+        publish_generation(tmp_path / "published", "123", archive)
+
+
+def test_publish_generation_rejects_special_file(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    os.mkfifo(archive / "pipe")
+
+    with pytest.raises(ValueError, match="unsafe special file"):
+        publish_generation(tmp_path / "published", "123", archive)
+
+
+def test_publish_generation_rejects_archive_root_symlink(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    alias = tmp_path / "archive-alias"
+    alias.symlink_to(archive, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="archive path must not be a symlink"):
+        publish_generation(tmp_path / "published", "123", alias)
+
+
 def test_trace_identity_rejects_unsafe_filename() -> None:
     with pytest.raises(ValueError, match="safe trace filename"):
         TraceIdentity("../outside", "host", "upstream")
