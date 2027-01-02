@@ -216,6 +216,19 @@ def retire_generation(package: "UpstreamPackage", upstream_id: str, record: Muta
     """Retire one fully verified, unreferenced generation."""
     if record.get("retirement_blocked"):
         return False
+    if record.get("unpublished") is True:
+        snapshot = record.get("snapshot")
+        guid = record["guid"]
+        if not isinstance(snapshot, str) or not re.fullmatch(r"mirrorpy-[a-f0-9]{32}", snapshot):
+            return False
+        descriptor = package.publication_root / "generations" / guid
+        staging = package.staging_root / upstream_id / package.package_id / guid
+        if any(os.path.lexists(path) for path in (descriptor, staging)):
+            return False
+        name = f"{package.dataset}@{snapshot}"
+        if not verify_snapshot(name, guid) or snapshot_is_protected(name):
+            return False
+        return run_command(["zfs", "destroy", name]).returncode == 0
     identity = validate_generation_identity(package, upstream_id, record)
     if identity is None:
         return False

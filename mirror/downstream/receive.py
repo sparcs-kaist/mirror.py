@@ -620,6 +620,16 @@ def handle_request(upstream_id: str, config_path: Path, request: dict, stream: B
                 "target_guid": request["target_guid"],
             }
             if current.get("target_guid") != request["target_guid"]:
+                # A bootstrap catch-up can supersede a verified, never-mounted base.
+                base = current.get("received_guid")
+                if (base and base == request.get("base_guid") and current.get("status") == "received"
+                        and not current.get("archive_path") and not current.get("published_guid")):
+                    generations = current.get("generations", {})
+                    generations.setdefault(base, {
+                        "guid": base, "snapshot": current["received_snapshot"],
+                        "published_at": current["updated_at"], "unpublished": True,
+                    })
+                    receiving_state["generations"] = generations
                 receiving_state["archive_path"] = None
                 receiving_state["received_guid"] = None
                 receiving_state["received_snapshot"] = None

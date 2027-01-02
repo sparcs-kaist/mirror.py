@@ -164,3 +164,20 @@ def test_symlink_publication_root_is_never_destroyed(tmp_path: Path, monkeypatch
 
     assert retirement.retire_generations(config, spec, "origin", state_for(records, "2")) == []
     assert not any(call[:2] == ["zfs", "destroy"] for call in calls)
+
+
+def test_bootstrap_base_retires_only_after_verified_catch_up(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"settings": {"zfs_snapshot_keep": 1}}))
+    spec = package(tmp_path)
+    records = {"2": generation(spec, "2", 2)}
+    snapshot = "mirrorpy-" + "a" * 32
+    records["1"] = {"guid": "1", "snapshot": snapshot, "unpublished": True, "published_at": 1}
+    state = state_for(records, "2")
+    calls = []
+    install_commands(monkeypatch, set(), calls)
+    monkeypatch.setattr(retirement, "verify_snapshot", lambda name, guid: False)
+    assert retirement.retire_generations(config, spec, "origin", state) == []
+    monkeypatch.setattr(retirement, "verify_snapshot", lambda name, guid: guid == "1")
+    assert retirement.retire_generations(config, spec, "origin", state) == ["1"]
+    assert calls[-1] == ["zfs", "destroy", f"tank/debian@{snapshot}"]
