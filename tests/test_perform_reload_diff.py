@@ -623,3 +623,13 @@ def test_method_change_waits_for_original_completion_hook(reload_env, monkeypatc
     mirror.config._on_package_status_update()
     assert mirror.status[pkg.pkgid]["synctype"] == completed.synctype
     assert "running_synctype" not in reload_env["stat_path"].read_text()
+
+
+def test_reload_preserves_downstream_transfer_state(reload_env):
+    package = mirror.packages.get("pkg-one")
+    package.statusinfo.delivery["targets"] = {"peer": {"transfer": "pending"}}
+    _write_config(reload_env, {})
+    result = mirror.config._perform_reload()
+    assert result["status"] == "error"
+    assert "drain transfers" in result["error"]
+    assert mirror.packages.get("pkg-one") is package

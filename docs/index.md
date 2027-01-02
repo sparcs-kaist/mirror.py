@@ -19,6 +19,7 @@ getting-started/quickstart
 guide/configuration
 guide/config-editor
 guide/cli
+guide/downstream
 guide/state-files
 guide/troubleshooting
 :::

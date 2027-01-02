@@ -110,6 +110,17 @@ currently used for socket resolution.
 | `PACKAGEID` | required | Package ID from the running daemon configuration. |
 | `--config PATH` | `/etc/mirror/config.json` | Accepted for compatibility; currently unused. |
 
+### mirror receive
+
+```
+mirror receive UPSTREAMID [--config PATH]
+```
+
+Use this as a restricted SSH forced command. It reads one Mirror.py
+request from `SSH_ORIGINAL_COMMAND` and accepts stream data on stdin for
+authorized transfers. See [Downstream mirroring](downstream.md) for the
+local allowlist and publication settings.
+
 ### mirror config reload
 
 ```

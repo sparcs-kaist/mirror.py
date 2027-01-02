@@ -69,6 +69,16 @@ def push(packageid: str, config: str) -> None:
     mirror.command.push(packageid, config)
 
 
+@main.command("receive")
+@click.argument("upstreamid")
+@click.option("--config", default="/etc/mirror/config.json", help="Path to the config file.")
+def receive(upstreamid: str, config: str) -> None:
+    """Receive one restricted request from an authorized upstream."""
+    from mirror.downstream.receive import receive as receive_request
+
+    raise SystemExit(receive_request(upstreamid, config))
+
+
 @main.command("tui")
 @click.option("--socket", "socket_path", default=None,
               help="Master socket path (default: runtime metadata).")

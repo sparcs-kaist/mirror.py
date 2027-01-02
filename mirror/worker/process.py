@@ -4,7 +4,7 @@ import subprocess
 import threading
 import time
 import logging
-from typing import Optional
+from typing import BinaryIO, Optional
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 # Global registry of jobs and its lock
 _jobs: dict[str, 'Job'] = {}
 _jobs_lock = threading.Lock()
+_results: dict[str, dict] = {}
 
 # Maximum notification attempts before force-pruning a finished job.
 # The manage() loop retries once per second, so this is roughly a 40s window
@@ -20,6 +21,8 @@ _jobs_lock = threading.Lock()
 # then marks the package ERROR and it re-syncs on the next cycle.
 NOTIFY_ATTEMPT_BUDGET = 40
 HELPER_DRAIN_TIMEOUT = 5.0
+PIPELINE_STDOUT_LIMIT = 64 * 1024
+PIPELINE_RESULT_LIMIT = 1024
 
 # Seconds to wait for log helper to terminate before sending SIGKILL.
 FOREGROUND_HELPER_KILL_TIMEOUT = 5.0
@@ -151,7 +154,7 @@ class Job:
         nice: int,
         log_path: Optional[Path] = None,
         log_helper_command: Optional[list[str]] = None,
-    ):
+    ) -> None:
         self.id = job_id
         self.commandline = commandline
         self.env = env
@@ -439,6 +442,235 @@ class Job:
             ),
         }
 
+    @property
+    def returncodes(self) -> list[Optional[int]]:
+        """Return the exit status for each command in execution order."""
+        return [self.returncode]
+
+    @property
+    def retain_result(self) -> bool:
+        """Return whether completion must be collected through result polling."""
+        return False
+
+
+class PipelineJob(Job):
+    """Run a sequence of commands connected by binary pipes."""
+
+    def __init__(
+        self,
+        job_id: str,
+        commands: list[list[str]],
+        env: dict[str, str],
+        uid: Optional[int],
+        gid: Optional[int],
+        nice: int,
+        log_path: Optional[Path] = None,
+        capture_output: bool = False,
+    ) -> None:
+        valid_commands = (
+            isinstance(commands, list)
+            and commands
+            and all(
+                isinstance(command, list)
+                and command
+                and all(isinstance(argument, str) for argument in command)
+                for command in commands
+            )
+        )
+        if not valid_commands:
+            raise ValueError("commands must contain at least one non-empty command")
+        super().__init__(job_id, ["<redacted>"], env, uid, gid, nice, log_path)
+        self.commands = commands
+        self.capture_output = capture_output
+        self.processes: list[subprocess.Popen] = []
+        self._process_group_ids: list[int] = []
+        self._stdout_buffer = bytearray()
+        self._stdout_overflow = False
+        self._stdout_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        """Spawn all pipeline stages and connect adjacent standard streams."""
+        if self.uid is None or self.gid is None:
+            raise ValueError(f"Job {self.id}: explicit uid and gid are required")
+
+        run_env = os.environ.copy()
+        run_env.update(self.env)
+        self.start_time = time.time()
+        log_file_handle = self._open_log()
+        previous_stdout = None
+
+        try:
+            with self._lock:
+                for index, command in enumerate(self.commands):
+                    is_last = index == len(self.commands) - 1
+                    stdout_dest = (
+                        subprocess.PIPE if is_last and self.capture_output else
+                        log_file_handle if is_last and log_file_handle else
+                        subprocess.DEVNULL if is_last else subprocess.PIPE
+                    )
+                    stderr_dest = log_file_handle or subprocess.DEVNULL
+                    kwargs = {
+                        "env": run_env,
+                        "stdin": previous_stdout or subprocess.DEVNULL,
+                        "stdout": stdout_dest,
+                        "stderr": stderr_dest,
+                        "bufsize": 0,
+                        "start_new_session": True,
+                    }
+                    kwargs.update(_identity_popen_kwargs(self.uid, self.gid, self.nice))
+                    stage = subprocess.Popen(command, **kwargs)
+                    if previous_stdout is not None:
+                        previous_stdout.close()
+                    previous_stdout = stage.stdout
+                    self.processes.append(stage)
+                    self._process_group_ids.append(stage.pid)
+
+                self.process = self.processes[-1]
+                self._process_group_id = self.process.pid
+                if self.capture_output:
+                    self._stdout_thread = threading.Thread(
+                        target=self._drain_stdout,
+                        name=f"PipelineOutput-{self.id}",
+                    )
+                    self._stdout_thread.start()
+            logger.info("Started pipeline %s (PIDs %s)", self.id, [p.pid for p in self.processes])
+        except Exception:
+            if previous_stdout is not None:
+                previous_stdout.close()
+            self._stop_pipeline_locked(timeout=1)
+            self.end_time = time.time()
+            raise
+        finally:
+            if log_file_handle:
+                log_file_handle.close()
+
+    def _open_log(self) -> Optional[BinaryIO]:
+        if not self.log_path:
+            return None
+        missing_parents = self._missing_directories(self.log_path.parent)
+        file_existed = self.log_path.exists()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        for directory in missing_parents:
+            self._apply_job_owner(directory)
+        handle = open(self.log_path, "ab")
+        if not file_existed:
+            self._apply_job_owner(self.log_path)
+        return handle
+
+    def _drain_stdout(self) -> None:
+        stream = self.processes[-1].stdout
+        if stream is None:
+            return
+        try:
+            while chunk := stream.read(64 * 1024):
+                remaining = PIPELINE_STDOUT_LIMIT - len(self._stdout_buffer)
+                if remaining > 0:
+                    self._stdout_buffer.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    self._stdout_overflow = True
+        finally:
+            stream.close()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            active_groups = []
+            running = False
+            for stage in self.processes:
+                if stage.poll() is None:
+                    active_groups.append(stage.pid)
+                    running = True
+                    continue
+                try:
+                    os.killpg(stage.pid, 0)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    active_groups.append(stage.pid)
+                    running = True
+                    continue
+                if not _process_group_has_only_zombies(stage.pid):
+                    active_groups.append(stage.pid)
+                    running = True
+            self._process_group_ids = active_groups
+            return running
+
+    @property
+    def returncode(self) -> Optional[int]:
+        codes = self.returncodes
+        if any(code is None for code in codes):
+            return None
+        return 0 if all(code == 0 for code in codes) else next(
+            code for code in reversed(codes) if code != 0
+        )
+
+    @property
+    def returncodes(self) -> list[Optional[int]]:
+        return [stage.poll() for stage in self.processes]
+
+    @property
+    def retain_result(self) -> bool:
+        return True
+
+    def stop(self, timeout: int = 5) -> None:
+        """Terminate every pipeline stage."""
+        with self._lock:
+            self._stop_pipeline_locked(timeout)
+            self.end_time = time.time()
+
+    def _stop_pipeline_locked(self, timeout: float) -> None:
+        for pgid in self._process_group_ids:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + timeout
+        for stage in self.processes:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                stage.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(stage.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for stage in self.processes:
+            stage.wait()
+        self._process_group_ids.clear()
+
+    def reap(self) -> None:
+        with self._lock:
+            if self.processes and not self.is_running:
+                if self._stdout_thread is not None:
+                    self._stdout_thread.join()
+                if self.end_time is None:
+                    self.end_time = time.time()
+
+    def info(self) -> dict:
+        data = super().info()
+        data.update({
+            "stages": [
+                {
+                    "pid": stage.pid,
+                    "running": stage.poll() is None,
+                    "returncode": stage.returncode,
+                }
+                for stage in self.processes
+            ],
+        })
+        return data
+
+    def collect_result(self) -> dict:
+        """Return bounded final output collected by the drain thread."""
+        if not self.capture_output:
+            return {}
+        if self._stdout_overflow:
+            return {"output_error": "stdout_limit_exceeded"}
+        try:
+            return {"stdout": bytes(self._stdout_buffer).decode("utf-8")}
+        except UnicodeDecodeError:
+            return {"output_error": "stdout_not_utf8"}
+
 
 def run_foreground(
     job_id: str,
@@ -552,6 +784,39 @@ def create(
     return job
 
 
+def create_pipeline(
+    job_id: str,
+    commands: list[list[str]],
+    env: dict[str, str],
+    uid: Optional[int],
+    gid: Optional[int],
+    nice: int,
+    log_path: Optional[Path] = None,
+    capture_output: bool = False,
+) -> PipelineJob:
+    """Create and start a retained-result pipeline job."""
+    job = PipelineJob(job_id, commands, env, uid, gid, nice, log_path, capture_output)
+    with job._lock:
+        with _jobs_lock:
+            if job_id in _jobs or job_id in _results:
+                raise ValueError(f"Worker with ID '{job_id}' already exists.")
+            retained_jobs = sum(
+                bool(getattr(existing, "retain_result", False))
+                for existing in _jobs.values()
+            )
+            if len(_results) + retained_jobs >= PIPELINE_RESULT_LIMIT:
+                raise RuntimeError("Worker retained-result capacity is exhausted")
+            _jobs[job_id] = job
+        try:
+            job.start()
+        except Exception:
+            with _jobs_lock:
+                if _jobs.get(job_id) is job:
+                    _jobs.pop(job_id)
+            raise
+    return job
+
+
 def get(job_id: str) -> Optional[Job]:
     """Retrieve a worker by ID.
 
@@ -573,6 +838,19 @@ def get_all() -> list[Job]:
     """
     with _jobs_lock:
         return list(_jobs.values())
+
+
+def get_result(job_id: str) -> Optional[dict]:
+    """Return a copy of a retained result, if available."""
+    with _jobs_lock:
+        result = _results.get(job_id)
+        return dict(result) if result is not None else None
+
+
+def acknowledge_result(job_id: str) -> bool:
+    """Delete a retained result after the caller persists it."""
+    with _jobs_lock:
+        return _results.pop(job_id, None) is not None
 
 
 def prune_finished():
@@ -604,7 +882,23 @@ def prune_finished():
 
     for wid, job in claimed:
         returncode = job.returncode
-        success = returncode == 0
+        returncodes = getattr(job, "returncodes", [returncode])
+        success = returncode == 0 and all(code == 0 for code in returncodes)
+        if getattr(job, "retain_result", False):
+            extra_result = (
+                job.collect_result() if isinstance(job, PipelineJob) else {}
+            )
+            success = success and "output_error" not in extra_result
+            with _jobs_lock:
+                _results[wid] = {
+                    "job_id": wid,
+                    "success": success,
+                    "returncode": returncode,
+                    "returncodes": returncodes,
+                    "finished_at": job.end_time,
+                    **extra_result,
+                }
+            continue
         try:
             mirror.socket.worker.send_finished_notification(wid, success, returncode)
         except Exception as exc:

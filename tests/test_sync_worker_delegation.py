@@ -353,7 +353,7 @@ class TestSyncWorkerDelegation(unittest.TestCase):
             rsync_mod.execute(pkg, pkg_logger)
 
         ffts_mock.assert_called_once_with(pkg, pkg_logger)
-        on_done.assert_called_once_with(pkg.pkgid, success=True, returncode=0)
+        on_done.assert_called_once_with(pkg.pkgid, success=True, returncode=0, unchanged=True)
         exec_cmd.assert_not_called()
 
     def test_rsync_ffts_check_uses_process_timeout(self):

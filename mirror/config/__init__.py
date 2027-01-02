@@ -496,6 +496,13 @@ def _apply_reload() -> dict:
     fields = ("name", "synctype", "syncrate", "settings", "link", "href", "disabled")
     modified = []
     with _reload_state_lock:
+        for pkgid in removed:
+            if mirror.packages.get(pkgid).statusinfo.delivery.get("targets"):
+                return {
+                    "status": "error",
+                    "error": f"Remove downstream subscriptions and drain transfers before removing {pkgid}",
+                    "warnings": warnings,
+                }
         for pkgid in retained:
             old_pkg = mirror.packages.get(pkgid)
             candidate = candidates.get(pkgid)

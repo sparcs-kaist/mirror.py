@@ -14,7 +14,7 @@ from typing import Iterator, Optional
 
 import mirror
 
-from .protocol import expose
+from .protocol import HandshakeInfo, expose
 from .base import BaseServer, BaseClient
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,30 @@ class WorkerServer(BaseServer):
         if socket_path is None:
             socket_path = _default_worker_socket_path()
         super().__init__(socket_path, role="worker")
+        self._client_role = threading.local()
+
+    def _handle_connection(self, conn: socket.socket, client_info: HandshakeInfo) -> None:
+        """Track the authenticated peer role for per-command authorization."""
+        self._client_role.value = client_info.role
+        try:
+            super()._handle_connection(conn, client_info)
+        finally:
+            self._client_role.value = None
+
+    def _dispatch_command(self, command: str, kwargs: dict | None) -> dict:
+        """Restrict retained pipeline operations to the master role."""
+        pipeline_commands = {
+            "execute_pipeline",
+            "get_result",
+            "acknowledge_result",
+        }
+        if command in pipeline_commands and getattr(self._client_role, "value", None) != "master":
+            return {
+                "status": 403,
+                "message": "Pipeline operations require the master role",
+                "data": None,
+            }
+        return super()._dispatch_command(command, kwargs)
 
     def send_finished_notification(self, job_id: str, success: bool, returncode: Optional[int]) -> None:
         """Broadcast a job-finished notification to all connected clients
@@ -108,6 +132,12 @@ class WorkerServer(BaseServer):
             "role": self.role,
             "version": mirror.__version__,
             "socket": str(self.socket_path),
+            "api_version": 2,
+            "capabilities": [
+                "execute_command",
+                "execute_pipeline",
+                "pipeline_results",
+            ],
             "active_jobs": [j.id for j in jobs if j.is_running],
         }
 
@@ -150,6 +180,57 @@ class WorkerServer(BaseServer):
             "job_pid": job.pid,
             "has_fds": False,
         }
+
+    @expose("execute_pipeline")
+    def _handle_execute_pipeline(
+        self,
+        job_id: str,
+        commands: list[list[str]],
+        env: dict,
+        uid: Optional[int] = None,
+        gid: Optional[int] = None,
+        nice: int = 0,
+        log_path: Optional[str] = None,
+        capture_output: bool = False,
+    ) -> dict:
+        """Execute a retained-result command pipeline."""
+        import mirror.worker.process as process
+
+        if uid is None or gid is None:
+            raise ValueError("execute_pipeline requires explicit uid and gid")
+        process.prune_finished()
+        job = process.create_pipeline(
+            job_id=job_id,
+            commands=commands,
+            env=env,
+            uid=uid,
+            gid=gid,
+            nice=nice,
+            log_path=Path(log_path) if log_path else None,
+            capture_output=capture_output,
+        )
+        return {
+            "job_id": job_id,
+            "status": "started",
+            "job_pid": job.pid,
+            "stage_pids": [stage.pid for stage in job.processes],
+            "has_fds": False,
+        }
+
+    @expose("get_result")
+    def _handle_get_result(self, job_id: str) -> Optional[dict]:
+        """Return a completed retained result."""
+        import mirror.worker.process as process
+
+        process.prune_finished()
+        return process.get_result(job_id)
+
+    @expose("acknowledge_result")
+    def _handle_acknowledge_result(self, job_id: str) -> dict:
+        """Remove a retained result after the master persists it."""
+        import mirror.worker.process as process
+
+        return {"job_id": job_id, "acknowledged": process.acknowledge_result(job_id)}
 
     @expose("stop_command")
     def _handle_stop_command(self, job_id: Optional[str] = None) -> dict:
@@ -253,6 +334,40 @@ class WorkerClient(BaseClient):
             log_path=log_path,
             log_helper_command=log_helper_command,
         )
+
+    def execute_pipeline(
+        self,
+        job_id: str,
+        commands: list[list[str]],
+        env: dict,
+        uid: Optional[int] = None,
+        gid: Optional[int] = None,
+        nice: int = 0,
+        log_path: Optional[str] = None,
+        capture_output: bool = False,
+    ) -> dict:
+        """Execute a retained-result command pipeline on the worker."""
+        if uid is None or gid is None:
+            raise ValueError("execute_pipeline requires explicit uid and gid")
+        return self.send_command(
+            "execute_pipeline",
+            job_id=job_id,
+            commands=commands,
+            env=env,
+            uid=uid,
+            gid=gid,
+            nice=nice,
+            log_path=log_path,
+            capture_output=capture_output,
+        )
+
+    def get_result(self, job_id: str) -> Optional[dict]:
+        """Return a completed retained pipeline result."""
+        return self.send_command("get_result", job_id=job_id)
+
+    def acknowledge_result(self, job_id: str) -> dict:
+        """Acknowledge a completed retained pipeline result."""
+        return self.send_command("acknowledge_result", job_id=job_id)
 
     def stop_command(self, job_id: Optional[str] = None) -> dict:
         """Stop a job on the worker"""
@@ -463,6 +578,18 @@ def get_progress(job_id: Optional[str] = None, socket_path: Optional[Path | str]
         return c.get_progress(job_id)
 
 
+def get_result(job_id: str, socket_path: Optional[Path | str] = None) -> Optional[dict]:
+    """Return a completed retained pipeline result."""
+    with _worker_client(socket_path) as c:
+        return c.get_result(job_id)
+
+
+def acknowledge_result(job_id: str, socket_path: Optional[Path | str] = None) -> dict:
+    """Acknowledge a completed retained pipeline result."""
+    with _worker_client(socket_path) as c:
+        return c.acknowledge_result(job_id)
+
+
 def execute_command(
     job_id: str,
     commandline: list[str],
@@ -508,6 +635,33 @@ def execute_command(
         )
 
 
+def execute_pipeline(
+    job_id: str,
+    commands: list[list[str]],
+    env: dict,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+    nice: int = 0,
+    log_path: Optional[Path | str] = None,
+    capture_output: bool = False,
+    socket_path: Optional[Path | str] = None,
+) -> dict:
+    """Execute a retained-result pipeline through the worker."""
+    if uid is None or gid is None:
+        raise ValueError("execute_pipeline requires explicit uid and gid")
+    with _worker_client(socket_path) as c:
+        return c.execute_pipeline(
+            job_id,
+            commands,
+            env,
+            uid=uid,
+            gid=gid,
+            nice=nice,
+            log_path=str(log_path) if log_path else None,
+            capture_output=capture_output,
+        )
+
+
 def is_worker_running(job_id: Optional[str] = None) -> bool:
     """Check if the worker server is alive, optionally checking a specific job
 
@@ -540,5 +694,8 @@ __all__ = [
     "is_worker_running",
     "stop_command",
     "get_progress",
+    "get_result",
+    "acknowledge_result",
     "execute_command",
+    "execute_pipeline",
 ]
