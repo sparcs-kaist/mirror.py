@@ -1187,6 +1187,7 @@ name = "mirror-py"
 version = "1.4.1"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "bandersnatch", version = "6.5.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "bandersnatch", version = "6.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "bandersnatch", version = "8.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -1213,6 +1214,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp" },
     { name = "apt-mirror", marker = "extra == 'apt-mirror2'", specifier = "==16" },
     { name = "bandersnatch", marker = "python_full_version < '3.11'", specifier = "==6.5.0" },
     { name = "bandersnatch", marker = "python_full_version == '3.11.*'", specifier = "==6.6.0" },

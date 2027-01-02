@@ -22,6 +22,7 @@ classifiers = [
     "Topic :: System :: Software Distribution",
 ]
 dependencies = [
+    "aiohttp",
     "bandersnatch==6.5.0; python_version < '3.11'",
     "bandersnatch==6.6.0; python_version == '3.11'",
     "bandersnatch==8.0.0; python_version >= '3.12'",
@@ -64,6 +65,7 @@ ubuntu = "mirror.sync.ubuntu:plugin"
 jigdo = "mirror.sync.jigdo:plugin"
 debmirror = "mirror.sync.debmirror:plugin"
 apt-mirror2 = "mirror.sync.apt_mirror2:plugin"
+npm = "mirror.sync.npm:plugin"
 
 [build-system]
 requires = ["setuptools>=84"]
