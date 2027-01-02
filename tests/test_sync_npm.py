@@ -1006,6 +1006,55 @@ def event(seq: int, name: str) -> dict:
     return {"id": name, "seq": seq, "changes": [{"rev": "1-test"}]}
 
 
+@pytest.mark.parametrize("feed", [False, True])
+def test_deadline_queues_unfinished_packages_before_checkpoint(destination: Path, feed: bool) -> None:
+    page = {"results": [event(2, "slow"), event(3, "z")], "last_seq": 3}
+
+    class BudgetClient(Fixture):
+        async def metadata(self, name: str) -> dict:
+            if name == "slow":
+                raise npm.DeadlineReached("budget exhausted")
+            await asyncio.sleep(0)
+            doc, _ = make_doc(name, {"1.0.0": b"ok"})
+            return dict(doc, _rev="1-test")
+
+        async def stream(self, url: str):
+            yield b"ok"
+
+    with Store(destination) as store:
+        client = BudgetClient([page] if feed else [catalog("slow", "z"), Pause()])
+        sync = Sync(store, client, "https://host/", 2)
+        if feed:
+            store.set("cursor", 1)
+            store.set("target", 3)
+            asyncio.run(sync._feed())
+        else:
+            with pytest.raises(Pause):
+                asyncio.run(sync.enumerate(1))
+    with Store(destination) as store:
+        assert (store.get("cursor") == 3 if feed else store.get("key") == "z")
+        assert store.db.execute("SELECT name FROM retry").fetchall() == [("slow",)]
+        assert read_index(store, "z")["_rev"] == "1-test"
+        assert read_index(store, "slow") is None
+
+
+def test_rate_limit_replays_unfinished_batch(destination: Path) -> None:
+    class Limited(Fixture):
+        async def metadata(self, name: str) -> dict:
+            raise Pause("HTTP 429")
+
+    with Store(destination) as store:
+        with pytest.raises(Pause):
+            asyncio.run(Sync(store, Limited([catalog("pkg")]), "https://host/", 1).enumerate(1))
+        assert not store.get("key")
+        assert not store.db.execute("SELECT name FROM retry").fetchall()
+    with Store(destination) as store:
+        client = Fixture([catalog("pkg"), catalog("pkg")])
+        asyncio.run(Sync(store, client, "https://host/", 1).enumerate(1))
+        assert store.get("key") == "pkg"
+        assert store.db.execute("SELECT name FROM retry").fetchall() == [("pkg",)]
+
+
 def test_partial_feed_duplicate_and_crossing(destination):
     page = {"results": [event(2, "a"), event(4, "a"), event(7, "b")], "last_seq": 7}
     client = Fixture([page])

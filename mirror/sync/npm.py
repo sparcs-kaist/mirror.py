@@ -220,6 +220,10 @@ class Pause(Exception):
     """Stop the session without committing unfinished work."""
 
 
+class DeadlineReached(Pause):
+    """The current worker time slice has ended."""
+
+
 class InvalidCursor(ValueError):
     """The replication service rejected a cursor."""
 
@@ -261,8 +265,10 @@ class Client:
 
     def check(self) -> None:
         """Check the current work slice and durable rate limit."""
-        if time.monotonic() >= self.deadline or self.resume > time.time():
-            raise Pause("Session deadline or Retry-After reached")
+        if self.resume > time.time():
+            raise Pause("Retry-After reached")
+        if time.monotonic() >= self.deadline:
+            raise DeadlineReached("npm time budget exhausted")
 
     async def _read(self, url: str, payload: dict | None = None, metadata: bool = True) -> AsyncIterator[bytes]:
         self.check()
@@ -1747,6 +1753,10 @@ class Sync:
             if revision != actual:
                 raise ValueError("Catalog and metadata revisions differ")
             await publish(store, self.client, name, doc, self.prefix)
+        except DeadlineReached as exc:
+            # Only this package is unfinished. Let siblings finish or record
+            # their own retries before the caller checkpoints the batch.
+            _queue(store, name, str(exc))
         except Withdrawal as exc:
             mark_candidate(store, name)
             _queue(store, name, str(exc))
