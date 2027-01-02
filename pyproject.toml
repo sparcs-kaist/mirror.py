@@ -22,6 +22,7 @@ classifiers = [
     "Topic :: System :: Software Distribution",
 ]
 dependencies = [
+    "aiohttp",
     "bandersnatch==6.5.0; python_version < '3.11'",
     "bandersnatch==6.6.0; python_version == '3.11'",
     "bandersnatch==8.0.0; python_version >= '3.12'",
