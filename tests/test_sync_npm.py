@@ -1219,6 +1219,46 @@ def test_inventory_restarts_changed_directory(destination: Path) -> None:
         assert store.db.execute("SELECT name FROM packages WHERE name='replacement'").fetchone()
 
 
+def test_old_bootstrap_uses_previous_catchup_for_first_scan(destination: Path) -> None:
+    with Store(destination) as store:
+        for key, value in {"enumerated": True, "generation": 1, "cursor": 1,
+                           "catalog_complete": True, "last_feed": 123, "last_scan": 0}.items():
+            store.set(key, value)
+        _run(Sync(store, Fixture([]), "https://host/", 1).bootstrap())
+        assert store.get("last_scan") == 123
+
+
+def test_first_rolling_scan_waits_for_interval_after_initial_catchup(destination: Path) -> None:
+    info = {"doc_count": 1, "update_seq": 3}
+
+    class Registry(Fixture):
+        async def metadata(self, name: str) -> dict:
+            doc, _ = make_doc(name, {"1.0.0": b"ok"})
+            return dict(doc, _rev="1-test")
+
+        async def stream(self, url: str):
+            yield b"ok"
+
+    client = Registry([dict(info, update_seq=2), catalog("pkg"), catalog("pkg"), info, Pause()])
+    client.deadline = time.monotonic() + 120
+    with Store(destination) as store:
+        with pytest.raises(Pause):
+            _run(Sync(store, client, "https://host/", 1).synchronize(60))
+        assert not store.get("last_scan") and not store.get("catalog_complete")
+    client = Registry([{"results": [], "last_seq": 3}, info, info, info, catalog("pkg"), catalog("pkg"), info])
+    client.deadline = time.monotonic() + 120
+    with Store(destination) as store, patch("time.time", return_value=1000):
+        _run(Sync(store, client, "https://host/", 1).synchronize(60))
+        assert store.get("last_scan") == 1000
+    with Store(destination) as store:
+        with patch("time.time", return_value=1059):
+            _run(Sync(store, client, "https://host/", 1).synchronize(60))
+        assert not store.get("scanning")
+        with patch("time.time", return_value=1060):
+            _run(Sync(store, client, "https://host/", 1).synchronize(60))
+        assert store.get("scanning") == 2 and store.get("scan_end")
+
+
 def test_scan_reconciles_local_only_after_catchup(destination):
     with Store(destination) as store:
         store.set("generation", 1)

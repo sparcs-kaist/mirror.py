@@ -11,8 +11,10 @@ as a reference. Set a
 dedicated non-root UID and GID, a DNS hostname, a slash-terminated URL prefix
 and a package destination. Use the same absolute paths and Python environment
 for both services. Only the official HTTPS registry is accepted. The default
-concurrency of 16 applies across a job. The seven-day scan interval is a
-target. Budget up to 50 minutes per invocation, shortened for the watchdog.
+concurrency of 16 applies across a job. The default seven-day scan interval
+starts after the initial catalog and change feed catch-up finish. Incremental
+updates continue between scans. Budget up to 50 minutes per invocation,
+shortened for the watchdog.
 An hourly schedule gives at most 168 sessions per week before other delays.
 
 Mount a case-sensitive filesystem at the parent of the public destination.

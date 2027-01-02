@@ -1842,7 +1842,10 @@ class Sync:
                 self.store.set("enumerated", True)
         if not self.store.get("generation"):
             self.store.set("generation", 1)
-            self.store.set("last_scan", 0)
+        elif self.store.get("catalog_complete") and self.store.get("last_scan") == 0:
+            # Older workers left zero after bootstrap. Use the prior catch-up,
+            # not the feed timestamp about to be updated in this invocation.
+            self.store.set("last_scan", self.store.get("last_feed", 0))
 
     async def _retry(self) -> None:
         cutoff = time.time()
@@ -1945,7 +1948,10 @@ class Sync:
         finally:
             self.client.deadline = deadline
         if not self.store.get("catalog_complete"):
-            self.store.set("catalog_complete", True)
+            with self.store.db:
+                self.store.db.execute("BEGIN")
+                self.store.set("last_scan", self.store.get("last_feed"))
+                self.store.set("catalog_complete", True)
             return
         if not self.store.get("scanning") and self.store.get("catchup_complete"):
             await self._review(deletion)
