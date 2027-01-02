@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import mirror
+import mirror.config
 
 
 @dataclass(frozen=True)
@@ -51,11 +51,9 @@ def _identifier(value: str) -> None:
 def load_routes(config: Path, packages: set[str]) -> dict[str, dict[str, Route]]:
     """Validate the complete file before exposing any routes to the scheduler."""
     try:
-        data = json.loads(config.with_name("downstreams.json").read_text())
+        data = mirror.config._read_config(config.with_name("downstreams.json"))
     except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
-        raise ValueError("Expected a downstream host map")
     routes: dict[str, dict[str, Route]] = {}
     for host, spec in data.items():
         _identifier(host)
@@ -76,6 +74,10 @@ def load_routes(config: Path, packages: set[str]) -> dict[str, dict[str, Route]]
             _identifier(package)
             if not isinstance(options, dict):
                 raise ValueError(f"Invalid subscription for {host}")
+            if set(options) - {"method"}:
+                raise ValueError(f"Unknown subscription setting for {host}")
+            if protocol == "mirrorpy" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", package):
+                raise ValueError("Invalid Mirror.py package identifier")
             method = options.get("method", "push")
             if method not in ("push", "zfs", "zfs-ftpsync") or (protocol == "standard" and method != "push"):
                 raise ValueError(f"Unsupported delivery method for {host}")

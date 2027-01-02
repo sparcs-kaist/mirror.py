@@ -291,6 +291,8 @@ def ensure_bookmark(snapshot: Snapshot, route_id: str, state: MutableMapping[str
     else:
         verify_managed_record(record, name, snapshot.dataset, snapshot.guid, "bookmark")
         bookmark = get_bookmark(name)
+    if bookmark.guid != snapshot.guid:
+        raise ZfsConflictError("on-disk bookmark changed")
     references = record.setdefault("references", [])
     if not isinstance(references, list):
         raise ZfsConflictError(f"bookmark references are invalid: {name}")
@@ -433,7 +435,7 @@ def get_bookmark(name: str) -> Bookmark:
 
 def list_managed_snapshots(dataset: str, state: MutableMapping[str, Any]) -> list[Snapshot]:
     """List current managed snapshots in creation order."""
-    output = run_zfs(["list", "-H", "-p", "-o", "name,guid,creation", "-t", "snapshot", "-d", "1", "-s", "creation", dataset])
+    output = run_zfs(["list", "-H", "-p", "-o", "name,guid,creation", "-t", "snapshot", "-d", "1", "-s", "createtxg", dataset])
     recorded = get_state_section(state, "snapshots")
     snapshots: list[Snapshot] = []
     for line in output.splitlines():
@@ -476,17 +478,17 @@ def get_clones(snapshot_name: str) -> set[str]:
 
 def find_incremental_source(dataset: str, guid: str, state: MutableMapping[str, Any]) -> str | None:
     """Find a managed snapshot or bookmark with a matching GUID."""
-    snapshot_record = get_state_section(state, "snapshots").get(guid)
-    if isinstance(snapshot_record, dict) and snapshot_record.get("dataset") == dataset:
-        name = snapshot_record.get("name")
-        verify_managed_record(snapshot_record, name, dataset, guid, "snapshot")
-        if get_snapshot(str(name)).guid == guid:
-            return str(name)
     bookmark_record = get_state_section(state, "bookmarks").get(guid)
     if isinstance(bookmark_record, dict) and bookmark_record.get("dataset") == dataset:
         name = bookmark_record.get("name")
         verify_managed_record(bookmark_record, name, dataset, guid, "bookmark")
         if get_bookmark(str(name)).guid == guid:
+            return str(name)
+    snapshot_record = get_state_section(state, "snapshots").get(guid)
+    if isinstance(snapshot_record, dict) and snapshot_record.get("dataset") == dataset:
+        name = snapshot_record.get("name")
+        verify_managed_record(snapshot_record, name, dataset, guid, "snapshot")
+        if get_snapshot(str(name)).guid == guid:
             return str(name)
     return None
 

@@ -8,6 +8,7 @@ from types import FrameType
 import mirror
 import mirror.config
 import mirror.event
+from mirror.downstream.scheduler import Scheduler
 import mirror.logger
 import mirror.socket
 import mirror.socket.worker
@@ -208,6 +209,7 @@ def daemon(config: str) -> None:
 
     from mirror.config.reload_controller import reload_controller
 
+    downstream = Scheduler(Path(config))
     mirror.event.post_event("MASTER.INIT.POST")
 
     try:
@@ -226,9 +228,14 @@ def daemon(config: str) -> None:
                     result = {"status": "error", "error": str(e)}
                 result["duration_seconds"] = round(time.monotonic() - t0, 3)
                 if result.get("status") == "ok":
+                    downstream.reload()
                     mirror.log.info(f"Reload done: {result}")
                 reload_controller.signal_done(responses, result)
 
+            try:
+                downstream.tick()
+            except Exception:
+                mirror.log.exception("Downstream scheduling failed")
             for package in mirror.packages.values():
                 try:
                     if package.is_syncing():

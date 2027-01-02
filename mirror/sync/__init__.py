@@ -242,6 +242,10 @@ def start(package: "mirror.structure.Package", trigger: str = "auto", extra_args
             log_path = mirror.logger.get_log_path(pkg_logger)
             if log_path is not None:
                 package.statusinfo.runninglog = str(log_path)
+            if trigger == "push":
+                package.statusinfo.delivery["incoming"] = True
+            else:
+                package.statusinfo.delivery.pop("incoming", None)
             package.set_status("SYNC")
         except Exception:
             lg = mirror.logger.get(pkgid)
@@ -447,10 +451,14 @@ def on_sync_done(pkgid: str, success: bool, returncode: int | None, *, unchanged
         logpath = mirror.logger.close_logger(pkglogger)
         package.lastsync = time.time()
         package.statusinfo.runninglog = None
+        delivery = package.statusinfo.delivery
+        incoming = delivery.pop("incoming", False)
         if success and not unchanged:
-            package.statusinfo.delivery["revision"] = package.lastsync
+            delivery["revision"] = package.lastsync
+            delivery["terminal"] = incoming
+            delivery.pop("unverified", None)
         elif not success:
-            package.statusinfo.delivery.pop("revision", None)
+            delivery["unverified"] = True
         package.set_status("ACTIVE" if success else "ERROR", logfile=logpath)
 
         with _start_lock:
