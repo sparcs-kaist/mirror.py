@@ -33,6 +33,7 @@ master-worker service.
 | [ftpsync](https://mirror-py.sparcs.org/sync-methods/ftpsync.html) | Debian archive mirroring | Debian archvsync |
 | [lftp](https://mirror-py.sparcs.org/sync-methods/lftp.html) | FTP mirroring with include/exclude filters | `lftp` |
 | [bandersnatch](https://mirror-py.sparcs.org/sync-methods/bandersnatch.html) | PyPI package mirroring | `bandersnatch` |
+| [npm](https://mirror-py.sparcs.org/sync-methods/npm.html) | Publish verified public npm package metadata and tarballs | Built-in Python worker |
 | [local](https://mirror-py.sparcs.org/sync-methods/local.html) | Register an existing directory without copying files | No external tool |
 | [ubuntu](https://mirror-py.sparcs.org/sync-methods/ubuntu.html) | Two-stage Ubuntu archive mirroring | `rsync` |
 | [jigdo](https://mirror-py.sparcs.org/sync-methods/jigdo.html) | Reconstruct Debian CD/DVD images from jigdo metadata and a package mirror | `jigdo-mirror`, `jigdo-file`, and supporting tools |

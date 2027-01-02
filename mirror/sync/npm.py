@@ -12,15 +12,18 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import shutil
+import signal
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
 import uuid
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -28,6 +31,13 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
+
+import mirror
+import mirror.plugin
+import mirror.socket.worker
+import mirror.structure
+import mirror.sync
+from mirror.toolbox import parse_iso_duration
 
 REGISTRY = "https://registry.npmjs.org"
 
@@ -1626,3 +1636,531 @@ async def review_removals(store: Any, client: Any, prefix: str, policy: Any) -> 
     )
     summary["status"] = "withdrawn"
     return summary
+
+
+PAGE = 100
+
+
+def _integer(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("Unsupported npm count or sequence")
+    return value
+
+
+def _field(row: dict, key: str) -> str:
+    value = row.get(key) if isinstance(row, dict) else None
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise ValueError(f"Invalid replication field: {key}")
+    return value
+
+
+def _catalog_rows(page: dict, boundary: str) -> list[tuple[str, str]]:
+    rows = page.get("rows")
+    if not isinstance(rows, list) or len(rows) > PAGE:
+        raise ValueError("Invalid catalog page")
+    result = []
+    last = boundary
+    for i, row in enumerate(rows):
+        name = _field(row, "key")
+        revision = _field(row.get("value"), "rev")
+        if _field(row, "id") != name:
+            raise ValueError("Catalog key mismatch")
+        if not i and name == boundary:
+            continue
+        if name <= last:
+            raise ValueError("Non-advancing npm catalog")
+        result.append((name, revision))
+        last = name
+    if not result and not boundary:
+        raise ValueError("Empty initial npm catalog")
+    return result
+
+
+def _queue(store: Store, name: str, reason: str) -> None:
+    previous = store.db.execute("SELECT attempts FROM retry WHERE name=?", (name,)).fetchone()
+    attempts = previous[0] + 1 if previous else 1
+    now = time.time()
+    delay = min(86400, 60 * 2 ** min(11, attempts - 1)) * random.uniform(0.75, 1)
+    store.db.execute(
+        """INSERT INTO retry VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+           reason=excluded.reason, attempts=excluded.attempts, due=excluded.due""",
+        (name, reason[:256], attempts, now + delay, now),
+    )
+    logging.warning("Pending npm package %r: %s", name, reason[:256])
+
+
+class Sync:
+    """Checkpoint whole packages after durable publication or retry."""
+
+    def __init__(self, store: Store, client: Client, prefix: str, concurrency: int) -> None:
+        self.store = store
+        self.client = client
+        self.prefix = prefix
+        self.limit = concurrency
+        self.processed = 0
+        self.decision = {"status": "deferred"}
+        setup_removals(store)
+
+    async def _package(self, name: str, revision: str | None) -> None:
+        store = self.store
+        try:
+            validate_name(name)
+            try:
+                doc = await self.client.metadata(name)
+            except NotFound:
+                if read_index(store, name) is not None:
+                    mark_candidate(store, name)
+                elif revision is None:
+                    store.db.execute("DELETE FROM retry WHERE name=?", (name,))
+                    return
+                raise
+            actual = _field(doc, "_rev")
+            if revision != actual:
+                raise ValueError("Catalog and metadata revisions differ")
+            await publish(store, self.client, name, doc, self.prefix)
+        except Withdrawal as exc:
+            mark_candidate(store, name)
+            _queue(store, name, str(exc))
+        except ValueError as exc:
+            _queue(store, name, str(exc))
+        else:
+            cancel_candidate(store, name)
+            store.db.execute("UPDATE packages SET revision=? WHERE name=?", (actual, name))
+            store.db.execute("DELETE FROM retry WHERE name=?", (name,))
+            self.processed += 1
+
+    async def _batch(self, rows: list[tuple[str, str | None]], generation: int) -> None:
+        self.client.check()
+        with self.store.db as db:
+            db.execute("BEGIN")
+            db.executemany(
+                """INSERT INTO packages(name,observed,generation) VALUES(?,?,?)
+                   ON CONFLICT(name) DO UPDATE SET observed=excluded.observed,
+                   generation=MAX(generation,excluded.generation)""",
+                ((name, rev, generation) for name, rev in rows),
+            )
+        tasks = [asyncio.create_task(self._package(name, rev)) for name, rev in rows]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _info(self) -> int:
+        info = await self.client.catalog()
+        count = _integer(info.get("doc_count"))
+        if not count:
+            raise ValueError("Empty registry")
+        self.store.set("doc_count", count)
+        return _integer(info.get("update_seq"))
+
+    async def enumerate(self, generation: int) -> None:
+        """Process a resumable catalog generation.
+
+        Args:
+            generation: Number of the active catalog pass.
+        """
+        key = self.store.get("key", "")
+        while True:
+            query = f"_all_docs?limit={PAGE}"
+            if key:
+                query += "&startkey=" + quote(json.dumps(key), safe="")
+            page = await self.client.catalog(query)
+            rows = _catalog_rows(page, key)
+            if not rows:
+                return
+            for start in range(0, len(rows), self.limit):
+                batch = rows[start:start + self.limit]
+                await self._batch(batch, generation)
+                key = batch[-1][0]
+                with self.store.db:
+                    self.store.db.execute("BEGIN")
+                    self.store.set("key", key)
+                    self.store.set("listed", self.store.get("listed", 0) + len(batch))
+
+    async def bootstrap(self) -> None:
+        """Capture the initial cursor before any catalog reads."""
+        if self.store.get("cursor") is None:
+            self.store.set("listed", 0)
+            self.store.set("scan_started", time.time())
+            self.store.set("cursor", await self._info())
+        if not self.store.get("enumerated"):
+            await self.enumerate(1)
+            target = await self._info()
+            with self.store.db:
+                self.store.db.execute("BEGIN")
+                self.store.set("target", target)
+                self.store.set("enumerated", True)
+        if not self.store.get("generation"):
+            self.store.set("generation", 1)
+            self.store.set("last_scan", 0)
+
+    async def _retry(self) -> None:
+        cutoff = time.time()
+        while True:
+            self.client.check()
+            rows = self.store.db.execute(
+                "SELECT name FROM retry WHERE due<=? ORDER BY due,name LIMIT ?", (cutoff, PAGE)
+            ).fetchall()
+            if not rows:
+                return
+            names = [row[0] for row in rows]
+            observed = await self.client.lookup(names)
+            for start in range(0, len(names), self.limit):
+                await self._batch([(name, observed.get(name)) for name in names[start:start + self.limit]], 0)
+
+    async def _feed(self) -> None:
+        store = self.store
+        cursor = _integer(store.get("cursor"))
+        target = store.get("target")
+        if target is None:
+            target = await self._info()
+            if target < cursor:
+                raise InvalidCursor("Registry sequence regressed")
+            store.set("target", target)
+        target = _integer(target)
+        if target < cursor and await self._info() < cursor:
+            raise InvalidCursor("Initial registry sequence regressed")
+        while cursor < target:
+            page = await self.client.catalog(f"_changes?since={cursor}&limit={PAGE}")
+            results = page.get("results")
+            last = _integer(page.get("last_seq"))
+            if not isinstance(results, list) or len(results) > PAGE:
+                raise ValueError("Malformed changes page")
+            if not results:
+                if last < target or last > await self._info():
+                    raise ValueError("Unproven empty feed boundary")
+                store.set("cursor", last)
+                break
+            events = []
+            for event in results:
+                name = _field(event, "id")
+                seq = _integer(event.get("seq"))
+                changes = event.get("changes")
+                if seq <= cursor or not isinstance(changes, list) or len(changes) != 1:
+                    raise ValueError("Invalid change event")
+                revision = _field(changes[0], "rev")
+                if type(event.get("deleted", False)) is not bool:
+                    raise ValueError("Invalid deletion event")
+                events.append((seq, name, None if event.get("deleted") else revision))
+                cursor = seq
+            if last != cursor:
+                raise ValueError("Inconsistent feed watermark")
+            for start in range(0, len(events), self.limit):
+                batch = events[start:start + self.limit]
+                revisions = {name: rev for _, name, rev in batch}
+                await self._batch(list(revisions.items()), 0)
+                store.set("cursor", batch[-1][0])
+        with store.db:
+            store.db.execute("BEGIN")
+            store.set("target", None)
+            store.set("catchup_complete", True)
+            store.set("last_feed", time.time())
+
+    async def synchronize(self, interval: int = 604800, deletion: dict | None = None) -> None:
+        """Reserve time for retries, changes and rolling reconciliation.
+
+        Args:
+            interval: Target time between completed catalog scans.
+            deletion: Optional operator-reviewed withdrawal policy.
+        """
+        if self.store.get("inventory"):
+            self._inventory()
+        if await self._rewrite():
+            return
+        deadline = self.client.deadline
+        self.client.deadline = time.monotonic() + 0.15 * (deadline - time.monotonic())
+        try:
+            await self._retry()
+        except (Pause, ValueError) as exc:
+            logging.warning("Retry slice interrupted: %s", exc)
+        finally:
+            self.client.deadline = deadline
+        if self.store.get("enumerated"):
+            self.client.deadline = time.monotonic() + 0.55 * (deadline - time.monotonic())
+        await self.bootstrap()
+        self.store.set("catchup_complete", False)
+        try:
+            await self._feed()
+        except Pause:
+            if not self.store.get("catalog_complete"):
+                raise
+        except InvalidCursor:
+            with self.store.db:
+                self.store.db.execute("BEGIN")
+                for key, value in (("freeze", True), ("cursor", None), ("key", ""),
+                                   ("target", None), ("enumerated", False), ("scanning", None),
+                                   ("catalog_complete", False)):
+                    self.store.set(key, value)
+            raise
+        finally:
+            self.client.deadline = deadline
+        if not self.store.get("catalog_complete"):
+            self.store.set("catalog_complete", True)
+            return
+        if not self.store.get("scanning") and self.store.get("catchup_complete"):
+            await self._review(deletion)
+        await self._scan(interval)
+        if self.decision["status"] == "deferred" and not self.store.get("scanning"):
+            await self._review(deletion)
+
+    async def _review(self, policy: dict | None) -> None:
+        if not policy:
+            self.decision = {"status": "disabled"}
+            return
+        unknown = self.store.db.execute(
+            """SELECT 1 FROM retry LEFT JOIN removal_candidates USING(name)
+               WHERE removal_candidates.name IS NULL LIMIT 1"""
+        ).fetchone()
+        if unknown:
+            self.decision = {"status": "incomplete"}
+            return
+        try:
+            self.decision = await review_removals(self.store, self.client, self.prefix, policy)
+        except ValueError as exc:
+            self.decision = {"status": "blocked", "reason": str(exc)}
+
+    def _local_names(self) -> Iterator[str]:
+        with os.scandir(self.store.dst) as entries:
+            for entry in entries:
+                self.client.check()
+                if not entry.is_dir(follow_symlinks=False):
+                    raise OSError("Unexpected npm destination entry")
+                if entry.name.startswith("@"):
+                    with os.scandir(entry.path) as packages:
+                        for package in packages:
+                            self.client.check()
+                            if not package.is_dir(follow_symlinks=False):
+                                raise OSError("Unexpected scoped npm entry")
+                            yield entry.name + "/" + package.name
+                else:
+                    yield entry.name
+
+    def _inventory(self) -> None:
+        db = self.store.db
+        names = self._local_names()
+        while True:
+            batch = []
+            for name in names:
+                validate_name(name)
+                batch.append((name,))
+                if len(batch) >= PAGE:
+                    break
+            if not batch:
+                break
+            with db:
+                db.execute("BEGIN")
+                db.executemany("INSERT OR IGNORE INTO packages(name) VALUES(?)", batch)
+        self.store.set("inventory", False)
+
+    async def _rewrite(self) -> bool:
+        store = self.store
+        if store.get("prefix") != self.prefix:
+            with store.db:
+                store.db.execute("BEGIN")
+                if store.get("prefix") or store.get("freeze"):
+                    store.set("rewrite", "")
+                store.set("prefix", self.prefix)
+        key = store.get("rewrite")
+        if key is None:
+            return False
+        while True:
+            rows = store.db.execute("SELECT name FROM packages WHERE name>? ORDER BY name LIMIT ?", (key, PAGE)).fetchall()
+            if not rows:
+                store.set("rewrite", None)
+                return True
+            for (name,) in rows:
+                self.client.check()
+                try:
+                    if read_index(store, name) is not None:
+                        await rewrite(store, self.client, name, self.prefix)
+                except ValueError as exc:
+                    _queue(store, name, str(exc))
+                key = name
+            store.set("rewrite", key)
+
+    async def _scan(self, interval: int) -> None:
+        store = self.store
+        generation = store.get("scanning")
+        if not generation:
+            if time.time() < store.get("last_scan", 0) + interval:
+                return
+            generation = store.get("generation") + 1
+            with store.db:
+                store.db.execute("BEGIN")
+                store.set("scanning", generation)
+                store.set("scan_started", time.time())
+                store.set("listed", 0)
+                store.set("key", "")
+                store.set("local_key", "")
+                store.set("scan_end", False)
+        if not store.get("scan_end"):
+            await self.enumerate(generation)
+            target = await self._info()
+            with store.db:
+                store.db.execute("BEGIN")
+                store.set("scan_end", True)
+                store.set("catchup_complete", False)
+                store.set("scan_target", target)
+            return
+        if not store.get("catchup_complete"):
+            return
+        if store.get("cursor") < store.get("scan_target"):
+            return
+        if not store.get("local_key"):
+            self._inventory()
+        key = store.get("local_key")
+        while True:
+            rows = store.db.execute(
+                "SELECT name FROM packages WHERE name>? AND generation<? ORDER BY name LIMIT ?",
+                (key, generation, PAGE),
+            ).fetchall()
+            if not rows:
+                break
+            names = [row[0] for row in rows]
+            found = await self.client.lookup(names)
+            for start in range(0, len(names), self.limit):
+                batch = [(name, found.get(name)) for name in names[start:start + self.limit]]
+                await self._batch(batch, generation)
+                key = batch[-1][0]
+                store.set("local_key", key)
+        with store.db:
+            store.db.execute("BEGIN")
+            store.set("generation", generation)
+            store.set("scanning", None)
+            store.set("scan_end", False)
+            store.set("last_scan", store.get("scan_started"))
+
+
+def build_command(package: mirror.structure.Package, hostname: str, runtime: int) -> list[str]:
+    """Build the worker command without accessing the destination.
+
+    Args:
+        package: Configured npm job.
+        hostname: Public DNS name.
+        runtime: Watchdog limit in seconds, zero if disabled.
+
+    Returns:
+        Worker argument vector.
+    """
+    settings = package.settings
+    if settings.src not in (REGISTRY, REGISTRY + "/"):
+        raise ValueError("Expected the official npm registry")
+    dst = Path(settings.dst)
+    if not dst.is_absolute() or dst.anchor != "/" or len(dst.parts) < 3 or ".." in dst.parts:
+        raise ValueError("Unsafe npm destination")
+    if not hostname or len(hostname) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in hostname.split(".")
+    ):
+        raise ValueError("Invalid public hostname")
+    if not re.fullmatch(r"/(?:[a-zA-Z0-9_-][a-zA-Z0-9._~-]*/)*", package.href):
+        raise ValueError("Expected an absolute URL prefix with trailing slash")
+    options = settings.options
+    if not isinstance(options, dict) or options.keys() - {"concurrency", "scan_interval", "deletion"}:
+        raise ValueError("Invalid npm options")
+    limit = options.get("concurrency", 16)
+    interval = parse_iso_duration(options.get("scan_interval", "P7D"))
+    if type(limit) is not int or not 1 <= limit <= 64 or interval <= 0:
+        raise ValueError("Invalid concurrency or scan interval")
+    budget = min(3000, runtime - 30) if runtime else 3000
+    if budget <= 0:
+        raise ValueError("Watchdog too short for npm")
+    job = dict(dst=str(dst), prefix=f"https://{hostname}{package.href}", concurrency=limit,
+               interval=interval, budget=budget, deletion=options.get("deletion"))
+    return [sys.executable, "-I", "-m", "mirror.sync.npm", json.dumps(job)]
+
+
+def execute(package: mirror.structure.Package, logger: logging.Logger, trigger: str = "auto") -> None:
+    """Delegate an npm job through the existing worker.
+
+    Args:
+        package: Scheduled repository.
+        logger: Per-job logger.
+        trigger: Source of the invocation.
+    """
+    try:
+        command = build_command(package, mirror.conf.hostname, mirror.conf.max_runtime_seconds)
+        log_path = next((h.baseFilename for h in logger.handlers if isinstance(h, logging.FileHandler)), None)
+        mirror.socket.worker.execute_command(
+            job_id=package.pkgid, sync_method="npm", commandline=command, env={},
+            uid=mirror.conf.uid, gid=mirror.conf.gid, log_path=log_path,
+        )
+    except Exception as exc:
+        logger.error("npm delegation failed: %s", exc)
+        mirror.sync.on_sync_done(package.pkgid, success=False, returncode=None)
+
+
+def plugin() -> mirror.plugin.PluginRecord:
+    """Return the built-in npm sync descriptor."""
+    return mirror.plugin.sync_plugin("npm", execute)
+
+
+async def run(job: dict) -> int:
+    """Run one bounded synchronization with exclusive destination ownership.
+
+    Args:
+        job: Validated worker parameters.
+
+    Returns:
+        Zero for safe progress, nonzero for unresolved failures.
+    """
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, task.cancel)
+    deadline = time.monotonic() + job["budget"]
+    limit = job["concurrency"]
+    with Store(Path(job["dst"])) as store:
+        connector = aiohttp.TCPConnector(limit=limit)
+        async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
+            client = Client(store, session, deadline)
+            sync = Sync(store, client, job["prefix"], limit)
+            try:
+                await sync.synchronize(job["interval"], job.get("deletion"))
+            except Pause as exc:
+                logging.info("Checkpointed: %s", exc)
+            finally:
+                backlog = store.db.execute("SELECT count(*) FROM retry").fetchone()[0]
+                oldest = store.db.execute("SELECT min(first) FROM retry").fetchone()[0]
+                degraded = bool(backlog or client.resume > time.time() or
+                                sync.decision["status"] in {"blocked", "frozen", "incomplete"})
+                cursor = store.get("cursor")
+                target = store.get("target")
+                lag = max(0, target - cursor) if target is not None and cursor is not None else None
+                listed = store.get("listed", 0)
+                remaining = store.get("doc_count", 0) - listed
+                eta = None
+                if listed and remaining > 0 and (store.get("scanning") or not store.get("enumerated")):
+                    eta = round((time.time() - store.get("scan_started")) * remaining / listed)
+                logging.info(
+                    "last_feed=%s last_success=%s sequence_lag=%s listed=%s listing_eta_seconds=%s "
+                    "generation=%s deletion=%s", store.get("last_feed"), store.get("last_success"),
+                    lag, listed, eta, store.get("generation"), sync.decision,
+                )
+                phase = "CATCHING_UP" if store.get("enumerated") else "INITIALIZING"
+                if store.get("catchup_complete"):
+                    phase = "CAUGHT_UP"
+                logging.info(
+                    "%s cursor=%s target=%s processed=%d pending=%d oldest=%s requests=%d errors=%d "
+                    "429=%d bytes=%d free=%d",
+                    "DEGRADED" if degraded else phase, store.get("cursor"), store.get("target"),
+                    sync.processed, backlog, oldest, client.requests, client.errors, client.limited,
+                    client.bytes, shutil.disk_usage(store.dst).free,
+                )
+            if not degraded and store.get("catchup_complete") and store.get("rewrite") is None:
+                store.set("last_success", time.time())
+            return int(degraded)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        sys.exit(asyncio.run(run(json.loads(sys.argv[1]))))
+    except asyncio.CancelledError:
+        logging.warning("Cancelled, retaining last durable checkpoint")
+        sys.exit(1)
+    except Exception:
+        logging.exception("FAILED npm sync")
+        sys.exit(1)

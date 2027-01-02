@@ -18,6 +18,7 @@ narrative, including global configuration keys such as `settings.ftpsync`, lives
 | [ubuntu](ubuntu.md) | Two-stage Ubuntu archive mirror | `rsync` | Yes |
 | [jigdo](jigdo.md) | Debian CD/DVD image assembly | `rsync` + `jigdo-mirror` | Yes |
 | [bandersnatch](bandersnatch.md) | PyPI mirror | `bandersnatch` | No (uses bandersnatch's own config) |
+| [npm](npm.md) | Static mirror of the public npm registry | None | Yes |
 | [local](local.md) | No remote fetch; serve an existing local directory | none | No |
 
 ## How to choose

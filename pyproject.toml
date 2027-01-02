@@ -65,6 +65,7 @@ ubuntu = "mirror.sync.ubuntu:plugin"
 jigdo = "mirror.sync.jigdo:plugin"
 debmirror = "mirror.sync.debmirror:plugin"
 apt-mirror2 = "mirror.sync.apt_mirror2:plugin"
+npm = "mirror.sync.npm:plugin"
 
 [build-system]
 requires = ["setuptools>=84"]

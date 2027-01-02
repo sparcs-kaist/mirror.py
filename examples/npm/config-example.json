@@ -1,0 +1,52 @@
+{
+  "mirrorname": "KAIST FTP",
+  "hostname": "ftp.kaist.ac.kr",
+  "settings": {
+    "logfolder": "/mirror/logs",
+    "webroot": "/var/www/mirror",
+    "statusfile": "/var/www/mirror/status.json",
+    "statfile": "/var/lib/mirror/stat.json",
+    "uid": 1000,
+    "gid": 1000,
+    "localtimezone": "Asia/Seoul",
+    "errorcontinuetime": 3600,
+    "max_runtime": "PT12H",
+    "logger": {
+      "level": "INFO",
+      "packagelevel": "INFO",
+      "format": "[%(asctime)s] %(levelname)s # %(message)s",
+      "packageformat": "[%(asctime)s][{package}] %(levelname)s # %(message)s",
+      "fileformat": {
+        "base": "/var/log/mirror",
+        "folder": "{year}/{month}",
+        "filename": "{year}-{month}-{day}.log",
+        "gzip": true
+      },
+      "packagefileformat": {
+        "base": "/var/log/mirror/packages",
+        "folder": "{year}/{month}/{day}",
+        "filename": "{hour}:{minute}:{second}.{microsecond}.{packageid}.log",
+        "gzip": true
+      }
+    }
+  },
+  "packages": {
+    "npm": {
+      "name": "npm",
+      "id": "npm",
+      "href": "/npm/",
+      "synctype": "npm",
+      "syncrate": "PT1H",
+      "link": [],
+      "settings": {
+        "hidden": false,
+        "src": "https://registry.npmjs.org",
+        "dst": "/srv/ftp/npm",
+        "options": {
+          "scan_interval": "P7D",
+          "concurrency": 16
+        }
+      }
+    }
+  }
+}

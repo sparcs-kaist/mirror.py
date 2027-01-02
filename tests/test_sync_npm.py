@@ -6,23 +6,35 @@ import errno
 import gzip
 import hashlib
 import json
+import logging
 import os
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+import mirror.plugin
+import mirror.structure
 from mirror.sync import npm
 from mirror.sync.npm import (
+    InvalidCursor,
     NotFound,
+    Pause,
+    REGISTRY,
     Store,
+    Sync,
     Withdrawal,
+    _catalog_rows,
+    _queue,
     archive_paths,
+    build_command,
     mark_candidate,
     publish,
     read_index,
@@ -891,3 +903,236 @@ def test_restoration_rechecks_final_packument_revision(store: Store) -> None:
                     _policy(enabled=True, dry_run=False)))
     assert json.loads((store.dst / "pkg/index.json").read_text())["_rev"] == "2-current"
     assert (store.dst / "pkg/-/pkg-1.0.0.tgz").exists()
+
+
+# Catalog and change feeds
+
+
+def catalog(*names: str) -> dict:
+    return {"rows": [{"id": n, "key": n, "value": {"rev": "1-test"}} for n in names]}
+
+
+class Fixture:
+    def __init__(self, pages: list) -> None:
+        self.pages = iter(pages)
+        self.names = []
+
+    def check(self) -> None:
+        pass
+
+    async def catalog(self, path: str = "") -> dict:
+        page = next(self.pages)
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    async def metadata(self, name: str) -> dict:
+        self.names.append(name)
+        return {"_rev": "0-stale"}
+
+
+def test_disappearing_boundary_and_restart(destination):
+    info = {"doc_count": 3, "update_seq": 23}
+    client = Fixture([info, catalog("a"), Pause()])
+    with Store(destination) as store:
+        with pytest.raises(Pause):
+            asyncio.run(Sync(store, client, "https://host/", 2).bootstrap())
+        assert store.get("key") == "a"
+    client = Fixture([catalog("b", "c"), catalog("c"), dict(info, update_seq=29)])
+    with Store(destination) as store:
+        asyncio.run(Sync(store, client, "https://host/", 2).bootstrap())
+        assert client.names == ["b", "c"]
+        assert store.get("cursor") == 23 and store.get("target") == 29
+        assert store.db.execute("SELECT count(*) FROM retry").fetchone()[0] == 3
+        assert not store.db.execute("SELECT 1 FROM packages WHERE revision IS NOT NULL").fetchone()
+
+
+@pytest.mark.parametrize("page", [catalog("a"), catalog("b", "b"), catalog("d", "c"), {"rows": [{}]}])
+def test_bad_page(page):
+    with pytest.raises(ValueError):
+        _catalog_rows(page, "b")
+
+
+def event(seq: int, name: str) -> dict:
+    return {"id": name, "seq": seq, "changes": [{"rev": "1-test"}]}
+
+
+def test_partial_feed_duplicate_and_crossing(destination):
+    page = {"results": [event(2, "a"), event(4, "a"), event(7, "b")], "last_seq": 7}
+    client = Fixture([page])
+
+    async def interrupted(name: str) -> dict:
+        if name == "b":
+            raise Pause()
+        client.names.append(name)
+        return {"_rev": "stale"}
+
+    client.metadata = interrupted
+    with Store(destination) as store:
+        store.set("cursor", 1)
+        store.set("target", 5)
+        with pytest.raises(Pause):
+            asyncio.run(Sync(store, client, "https://host/", 2)._feed())
+        assert client.names == ["a"]
+        assert store.get("cursor") == 4 and store.get("target") == 5
+    with Store(destination) as store:
+        client = Fixture([{"results": [event(7, "b")], "last_seq": 7}])
+        asyncio.run(Sync(store, client, "https://host/", 2)._feed())
+        assert store.get("cursor") == 7 and store.get("target") is None
+        assert store.db.execute("SELECT count(*) FROM retry").fetchone()[0] == 2
+
+
+def test_empty_feed_requires_proof(destination):
+    with Store(destination) as store:
+        store.set("cursor", 1)
+        store.set("target", 5)
+        for last in (1, 10, "5"):
+            client = Fixture([{"results": [], "last_seq": last}, {"update_seq": 6, "doc_count": 2}])
+            with pytest.raises(ValueError):
+                asyncio.run(Sync(store, client, "https://host/", 2)._feed())
+            assert store.get("cursor") == 1
+        client = Fixture([{"results": [], "last_seq": 5}, {"update_seq": 6, "doc_count": 2}])
+        asyncio.run(Sync(store, client, "https://host/", 2)._feed())
+        assert store.get("cursor") == 5
+
+
+def test_large_backlog_and_invalid_cursor(destination):
+    with Store(destination) as store:
+        with store.db:
+            store.db.execute("BEGIN")
+            for i in range(1030):
+                _queue(store, f"pkg-{i}", "temporary failure")
+        store.set("cursor", 50)
+        store.set("enumerated", True)
+    with Store(destination) as store:
+        assert store.db.execute("SELECT count(*) FROM retry").fetchone()[0] == 1030
+        client = Fixture([{"doc_count": 3, "update_seq": 3}])
+        client.deadline = time.monotonic() + 120
+        with pytest.raises(InvalidCursor):
+            asyncio.run(Sync(store, client, "https://host/", 2).synchronize())
+        assert store.get("freeze") and store.get("cursor") is None
+
+
+def test_rewrite_supersedes_previous_prefix_without_network(destination):
+    with Store(destination) as store:
+        old = "https://old.test/npm/"
+        store.set("prefix", old)
+        store.set("cursor", 123)
+        for name in ("a", "b"):
+            doc, archives = make_doc(name, {"1.0.0": b"example"})
+            asyncio.run(publish(store, ArchiveClient(archives), name, doc, old))
+            store.db.execute("INSERT INTO packages(name) VALUES(?)", (name,))
+        store.set("prefix", "https://intermediate.test/")
+        store.set("rewrite", "a")
+        new = "https://new.test/node/"
+        asyncio.run(Sync(store, Fixture([]), new, 2).synchronize())
+        for name in ("a", "b"):
+            doc = read_index(store, name)
+            assert doc["versions"]["1.0.0"]["dist"]["tarball"].startswith(new)
+        assert store.get("cursor") == 123 and store.get("rewrite") is None
+
+
+def test_scan_reconciles_local_only_after_catchup(destination):
+    with Store(destination) as store:
+        store.set("generation", 1)
+        store.set("cursor", 5)
+        (destination / "@scope/lost").mkdir(parents=True)
+        client = Fixture([catalog("a"), catalog("a"), {"doc_count": 1, "update_seq": 6}])
+        lookups = []
+
+        async def lookup(names: list[str]) -> dict:
+            lookups.append(names)
+            return {}
+
+        client.lookup = lookup
+        sync = Sync(store, client, "https://host/", 1)
+        asyncio.run(sync._scan(60))
+        assert store.get("scan_end") and store.get("scan_target") == 6 and not lookups
+        store.set("catchup_complete", True)
+        asyncio.run(sync._scan(60))
+        assert not lookups
+        store.set("cursor", 6)
+        asyncio.run(sync._scan(60))
+        assert lookups == [["@scope/lost"]]
+        assert store.get("generation") == 2
+
+
+def test_archive_404_is_not_a_withdrawal(destination):
+    class MissingArchive(Fixture):
+        async def metadata(self, name: str) -> dict:
+            doc, _ = make_doc(name, {"1.0.0": b"bytes"})
+            return dict(doc, _rev="1-test")
+
+        async def stream(self, url: str):
+            raise NotFound("HTTP 404")
+            yield
+
+    with Store(destination) as store:
+        sync = Sync(store, MissingArchive([]), "https://host/", 1)
+        asyncio.run(sync._batch([("a", "1-test")], 1))
+        assert store.db.execute("SELECT name FROM retry").fetchall() == [("a",)]
+        assert not store.db.execute("SELECT name FROM removal_candidates").fetchall()
+
+
+@pytest.mark.parametrize("rev", [None, "1-older"])
+def test_unproven_metadata_never_replaces_published_package(destination, rev):
+    original, responses = make_doc("pkg", {"1.0.0": b"original"})
+    original["_rev"] = "1-original"
+
+    class Unproven(Fixture):
+        async def metadata(self, name: str) -> dict:
+            doc, _ = make_doc(name, {"1.0.0": b"original", "2.0.0": b"new"})
+            if rev is not None:
+                doc["_rev"] = rev
+            return doc
+
+    with Store(destination) as store:
+        asyncio.run(publish(store, ArchiveClient(responses), "pkg", original, "https://host/"))
+        store.db.execute("INSERT INTO packages(name, revision) VALUES ('pkg', '1-original')")
+        sync = Sync(store, Unproven([]), "https://host/", 1)
+        asyncio.run(sync._batch([("pkg", "2-current")], 1))
+        assert read_index(store, "pkg")["_rev"] == "1-original"
+        assert store.db.execute("SELECT observed,revision FROM packages").fetchone() == ("2-current", "1-original")
+        assert store.db.execute("SELECT name FROM retry").fetchone() == ("pkg",)
+        assert not store.db.execute("SELECT name FROM removal_candidates").fetchall()
+
+
+# Worker delegation
+
+
+def package() -> mirror.structure.Package:
+    return mirror.structure.Package(
+        pkgid="npm", name="npm", href="/npm/", synctype="npm", syncrate=3600, status="ACTIVE", link=[],
+        settings=mirror.structure.PackageSettings(False, REGISTRY, "/srv/ftp/npm"),
+    )
+
+
+def test_builtin_invocation(clean_plugin_registry, monkeypatch, tmp_path):
+    assert "npm" in mirror.sync.methods
+    config = SimpleNamespace(hostname="mirror.test", uid=42, gid=43, max_runtime_seconds=600)
+    monkeypatch.setattr(mirror, "conf", config, raising=False)
+    logger = logging.Logger("npm")
+    with closing(logging.FileHandler(tmp_path / "run.log")) as handler:
+        logger.addHandler(handler)
+        with patch("mirror.socket.worker.execute_command") as worker, patch("mirror.sync.on_sync_done") as done:
+            job = package()
+            execute = mirror.plugin.get_record("npm").execute
+            execute(job, logger, "auto")
+            args = worker.call_args.kwargs
+            assert args["uid"] == 42 and args["gid"] == 43
+            assert args["job_id"] == "npm" and args["log_path"] == handler.baseFilename
+            assert args["commandline"][1:4] == ["-I", "-m", "mirror.sync.npm"]
+            assert json.loads(args["commandline"][-1])["budget"] == 570
+            done.assert_not_called()
+            job.settings.src += ".attacker"
+            execute(job, logger, "manual")
+            done.assert_called_once_with("npm", success=False, returncode=None)
+            worker.assert_called_once()
+
+
+@pytest.mark.parametrize("host,href", [("a@evil", "/"), ("host", "/../"), ("host", "//"), ("host", "/%2f/")])
+def test_invalid_public_prefix(host, href):
+    job = package()
+    job.href = href
+    with pytest.raises(ValueError):
+        build_command(job, host, 0)
