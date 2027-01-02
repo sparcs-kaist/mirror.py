@@ -45,12 +45,13 @@ SCHEMA = """
 CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE packages(name TEXT PRIMARY KEY, observed TEXT, revision TEXT, generation INTEGER DEFAULT 0);
 CREATE INDEX generation ON packages(generation,name);
-CREATE TABLE retry(name TEXT PRIMARY KEY, reason TEXT, attempts INTEGER, due REAL, first REAL);
+CREATE TABLE retry(name TEXT PRIMARY KEY, reason TEXT, attempts INTEGER, due REAL, first REAL,
+                   kind TEXT NOT NULL DEFAULT 'unknown');
 CREATE INDEX due ON retry(due,name);
 CREATE INDEX oldest ON retry(first);
 CREATE TABLE archives(path TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT, size INTEGER);
 CREATE INDEX owner ON archives(name);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -149,9 +150,9 @@ class Store:
             self.db = sqlite3.connect(path, isolation_level=None)
             try:
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1):
+                if version not in (0, 1, 2):
                     raise OSError("Unsupported npm database schema")
-                if version == 1:
+                if version in (1, 2):
                     required = {"state", "packages", "retry", "archives", "generation", "due", "oldest", "owner"}
                     objects = {row[0] for row in self.db.execute(
                         "SELECT name FROM sqlite_master WHERE type IN ('table','index')"
@@ -159,6 +160,11 @@ class Store:
                     if required <= objects and self.db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",):
                         if not initialized.exists():
                             raise OSError("Missing npm initialization marker")
+                        if version == 1:
+                            with self.db:
+                                self.db.execute("BEGIN")
+                                self.db.execute("ALTER TABLE retry ADD COLUMN kind TEXT NOT NULL DEFAULT 'unknown'")
+                                self.db.execute("PRAGMA user_version=2")
                         return
                     logging.error("Quarantining incomplete or inconsistent npm database")
             except sqlite3.DatabaseError as exc:
@@ -1709,15 +1715,16 @@ def _catalog_rows(page: dict, boundary: str) -> list[tuple[str, str]]:
     return result
 
 
-def _queue(store: Store, name: str, reason: str) -> None:
+def _queue(store: Store, name: str, reason: str, *, kind: str = "unknown") -> None:
     previous = store.db.execute("SELECT attempts FROM retry WHERE name=?", (name,)).fetchone()
     attempts = previous[0] + 1 if previous else 1
     now = time.time()
     delay = min(86400, 60 * 2 ** min(11, attempts - 1)) * random.uniform(0.75, 1)
     store.db.execute(
-        """INSERT INTO retry VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-           reason=excluded.reason, attempts=excluded.attempts, due=excluded.due""",
-        (name, reason[:256], attempts, now + delay, now),
+        """INSERT INTO retry(name,reason,attempts,due,first,kind) VALUES (?,?,?,?,?,?)
+           ON CONFLICT(name) DO UPDATE SET reason=excluded.reason, attempts=excluded.attempts,
+           due=excluded.due, kind=excluded.kind""",
+        (name, reason[:256], attempts, now + delay, now, kind),
     )
     logging.warning("Pending npm package %r: %s", name, reason[:256])
 
@@ -1736,14 +1743,15 @@ class Sync:
 
     async def _package(self, name: str, revision: str | None) -> None:
         store = self.store
+        failure_kind = "unknown"
         try:
             validate_name(name)
             try:
                 doc = await self.client.metadata(name)
-            except NotFound:
+            except NotFound as exc:
                 if read_index(store, name) is not None:
-                    mark_candidate(store, name)
-                elif revision is None:
+                    raise Withdrawal(str(exc)) from exc
+                if revision is None:
                     store.db.execute("DELETE FROM retry WHERE name=?", (name,))
                     return
                 raise
@@ -1752,6 +1760,7 @@ class Sync:
             actual = _field(doc, "_rev")
             if revision != actual:
                 raise ValueError("Catalog and metadata revisions differ")
+            failure_kind = "publication"
             await publish(store, self.client, name, doc, self.prefix)
         except DeadlineReached as exc:
             # Only this package is unfinished. Let siblings finish or record
@@ -1759,9 +1768,9 @@ class Sync:
             _queue(store, name, str(exc))
         except Withdrawal as exc:
             mark_candidate(store, name)
-            _queue(store, name, str(exc))
+            _queue(store, name, str(exc), kind="withdrawal")
         except ValueError as exc:
-            _queue(store, name, str(exc))
+            _queue(store, name, str(exc), kind=failure_kind)
         else:
             cancel_candidate(store, name)
             store.db.execute("UPDATE packages SET revision=? WHERE name=?", (actual, name))
@@ -1948,9 +1957,13 @@ class Sync:
         if not policy:
             self.decision = {"status": "disabled"}
             return
+        # Only a verified revision failing publication outside the decision
+        # set is independent. Candidates still require fresh evidence below.
         unknown = self.store.db.execute(
-            """SELECT 1 FROM retry LEFT JOIN removal_candidates USING(name)
-               WHERE removal_candidates.name IS NULL LIMIT 1"""
+            """SELECT 1 FROM retry AS r LEFT JOIN removal_candidates AS c USING(name)
+               WHERE NOT ((r.kind = 'publication' AND c.name IS NULL)
+                       OR (r.kind = 'withdrawal' AND c.name IS NOT NULL))
+               LIMIT 1"""
         ).fetchone()
         if unknown:
             self.decision = {"status": "incomplete"}

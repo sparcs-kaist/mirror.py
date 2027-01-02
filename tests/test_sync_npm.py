@@ -619,6 +619,52 @@ def _withdraw_version(store: Store, client: WithdrawalClient, name: str = "pkg")
     return dry_run["decision_set"]
 
 
+def test_unrelated_publication_retry_allows_only_verified_removal_review(store: Store) -> None:
+    _publish_fixture(store, "gone", ("1.0.0",))
+    invalid = {"name": "broken", "_rev": "1-current", "versions": {}}
+    client = WithdrawalClient({"broken": invalid, "gone": None})
+    sync = Sync(store, client, "https://mirror.test/npm/", 2)
+    _run(sync._batch([("broken", "1-current"), ("gone", None)], 0))
+    _run(sync._review(_policy()))
+    assert sync.decision["status"] == "confirming"
+    store.run_id = "second"
+    _run(sync._review(_policy()))
+    assert sync.decision["status"] == "dry-run" and sync.decision["packages"] == 1
+    assert store.db.execute("SELECT count(*) FROM retry").fetchone() == (2,)
+    store.set("freeze", True)
+    _run(sync._review(_policy()))
+    assert sync.decision["status"] == "frozen"
+    store.set("freeze", False)
+    store.set("catchup_complete", False)
+    _run(sync._review(_policy()))
+    assert sync.decision["status"] == "incomplete"
+    store.set("catchup_complete", True)
+    mark_candidate(store, "broken")
+    _run(sync._review(_policy()))
+    assert sync.decision["status"] == "incomplete"
+    assert (store.dst / "gone/index.json").is_file()
+
+
+def test_old_retry_rows_block_review_until_reclassified(destination: Path) -> None:
+    with Store(destination) as store:
+        store.db.execute("DROP TABLE retry")
+        store.db.executescript("""
+            PRAGMA user_version=1;
+            CREATE TABLE retry(name TEXT PRIMARY KEY, reason TEXT, attempts INTEGER, due REAL, first REAL);
+            CREATE INDEX due ON retry(due,name);
+            CREATE INDEX oldest ON retry(first);
+            INSERT INTO retry VALUES ('old', 'failure', 1, 0, 0);
+        """)
+    with Store(destination) as store:
+        sync = Sync(store, Fixture([]), "https://host/", 1)
+        assert store.db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert store.db.execute("SELECT kind FROM retry").fetchone() == ("unknown",)
+        _run(sync._review(_policy()))
+        assert sync.decision["status"] == "incomplete"
+        _run(sync._package("old", "1-current"))
+        assert store.db.execute("SELECT kind FROM retry").fetchone() == ("unknown",)
+
+
 def test_review_requires_two_distinct_invocations_and_exact_approval(store: Store) -> None:
     """A fixed set is reviewed twice and only its exact identity authorizes withdrawal."""
     _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))

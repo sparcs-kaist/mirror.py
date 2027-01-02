@@ -110,6 +110,13 @@ never establishes absence. Two distinct invocations must confirm current
 absence. Retention must cover cache expiry and route migration. Unpublished
 archives cannot be promised indefinitely to clients with old lockfiles.
 
+The worker upgrades the private SQLite database to schema 2 on first use.
+Back up both state and data before upgrading. A downgrade requires restoring
+a consistent backup. Existing retry entries block withdrawal review until
+reclassified. A publication failure after a matching revision does not block
+review of unrelated candidates. Unknown failures, candidate conflicts and
+incomplete catalog or feed checks still block review.
+
 For a controlled dry run set `enabled` to false and `dry_run` to true inside
 that object. Supply all of the following positive integer values based on
 measured traffic and capacity.
