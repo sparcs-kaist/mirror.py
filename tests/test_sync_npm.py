@@ -1056,6 +1056,49 @@ def test_rewrite_supersedes_previous_prefix_without_network(destination):
         assert store.get("cursor") == 123 and store.get("rewrite") is None
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_inventory_resumes_across_buffers_and_reopens(destination: Path, scoped: bool) -> None:
+    prefix = "@team/" if scoped else ""
+    expected = {f"{prefix}pkg-{i}" for i in range(1301)}
+    with Store(destination) as store:
+        store.set("inventory", True)
+        for name in expected:
+            (destination / name).mkdir(parents=True)
+
+    class Limited(Fixture):
+        remaining = 149
+
+        def check(self) -> None:
+            self.remaining -= 1
+            if self.remaining < 0:
+                raise Pause()
+
+    for _ in range(12):
+        with Store(destination) as store:
+            try:
+                Sync(store, Limited([]), "https://host/", 1)._inventory()
+            except Pause:
+                assert store.get("inventory_cursor")
+                continue
+            assert not store.get("inventory_cursor")
+            assert {row[0] for row in store.db.execute("SELECT name FROM packages")} == expected
+            return
+    pytest.fail("inventory failed to advance")
+
+
+def test_inventory_restarts_changed_directory(destination: Path) -> None:
+    with Store(destination) as store:
+        for name in ("one", "two", "three"):
+            (destination / name).mkdir()
+        sync = Sync(store, Fixture([]), "https://host/", 1)
+        with patch.object(sync.client, "check", side_effect=[None, Pause()]), pytest.raises(Pause):
+            sync._inventory()
+        anchor = store.get("inventory_cursor")[0][2]
+        (destination / anchor).rename(destination / "replacement")
+        sync._inventory()
+        assert store.db.execute("SELECT name FROM packages WHERE name='replacement'").fetchone()
+
+
 def test_scan_reconciles_local_only_after_catchup(destination):
     with Store(destination) as store:
         store.set("generation", 1)

@@ -1892,7 +1892,7 @@ class Sync:
             interval: Target time between completed catalog scans.
             deletion: Optional operator-reviewed withdrawal policy.
         """
-        if self.store.get("inventory"):
+        if self.store.get("inventory") or self.store.get("inventory_cursor"):
             self._inventory()
         if await self._rewrite():
             return
@@ -1948,38 +1948,80 @@ class Sync:
         except ValueError as exc:
             self.decision = {"status": "blocked", "reason": str(exc)}
 
-    def _local_names(self) -> Iterator[str]:
-        with os.scandir(self.store.dst) as entries:
+    def _inventory_entries(self, fd: int, cursor: list | None) -> Iterator[tuple[str, list, bool]]:
+        """Resume at a verified entry in a Linux directory read buffer."""
+        info = os.fstat(fd)
+        identity = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+        if cursor and cursor[0] == identity:
+            _, start, anchor = cursor
+        else:
+            start, anchor = 0, None
+        end = os.lseek(fd, start, os.SEEK_SET)
+        with os.scandir(fd) as entries:
             for entry in entries:
-                self.client.check()
+                # scandir reads ahead. Seek to the start of the buffer, then
+                # locate the last committed name instead of skipping unread entries.
+                offset = os.lseek(fd, 0, os.SEEK_CUR)
+                if offset != end:
+                    start, end = end, offset
+                if anchor and entry.name != anchor:
+                    continue
                 if not entry.is_dir(follow_symlinks=False):
                     raise OSError("Unexpected npm destination entry")
-                if entry.name.startswith("@"):
-                    with os.scandir(entry.path) as packages:
-                        for package in packages:
-                            self.client.check()
-                            if not package.is_dir(follow_symlinks=False):
-                                raise OSError("Unexpected scoped npm entry")
-                            yield entry.name + "/" + package.name
-                else:
-                    yield entry.name
+                yield entry.name, [identity, start, entry.name], bool(anchor)
+                anchor = None
+        if anchor:
+            self.store.set("inventory_cursor", None)
+            raise OSError("Lost npm inventory checkpoint")
+
+    def _local_names(self) -> Iterator[tuple[str | None, list]]:
+        root, child = self.store.get("inventory_cursor") or (None, None)
+        for name, position, resumed in self._inventory_entries(self.store.fd, root):
+            if resumed and not child:
+                continue
+            if not resumed:
+                self.client.check()
+            if not name.startswith("@"):
+                yield name, [position, None]
+                continue
+            scope = _open_directory(self.store.fd, (name,))
+            try:
+                for package, subposition, seen in self._inventory_entries(scope, child if resumed else None):
+                    if not seen:
+                        self.client.check()
+                        yield name + "/" + package, [position, subposition]
+            finally:
+                os.close(scope)
+            yield None, [position, None]
 
     def _inventory(self) -> None:
         db = self.store.db
         names = self._local_names()
         while True:
             batch = []
-            for name in names:
-                validate_name(name)
-                batch.append((name,))
-                if len(batch) >= PAGE:
-                    break
-            if not batch:
+            cursor = None
+            try:
+                for name, position in names:
+                    if name is not None:
+                        validate_name(name)
+                        batch.append((name,))
+                    cursor = position
+                    if len(batch) >= PAGE:
+                        break
+            finally:
+                if cursor:
+                    with db:
+                        db.execute("BEGIN")
+                        db.executemany("INSERT OR IGNORE INTO packages(name) VALUES(?)", batch)
+                        self.store.set("inventory_cursor", cursor)
+            if len(batch) < PAGE:
                 break
-            with db:
-                db.execute("BEGIN")
-                db.executemany("INSERT OR IGNORE INTO packages(name) VALUES(?)", batch)
-        self.store.set("inventory", False)
+        with db:
+            db.execute("BEGIN")
+            self.store.set("inventory_cursor", None)
+            self.store.set("inventory", False)
+            if self.store.get("scan_end"):
+                self.store.set("inventory_done", True)
 
     async def _rewrite(self) -> bool:
         store = self.store
@@ -2020,6 +2062,7 @@ class Sync:
                 store.set("scan_started", time.time())
                 store.set("listed", 0)
                 store.set("key", "")
+                store.set("inventory_done", False)
                 store.set("local_key", "")
                 store.set("scan_end", False)
         if not store.get("scan_end"):
@@ -2035,7 +2078,7 @@ class Sync:
             return
         if store.get("cursor") < store.get("scan_target"):
             return
-        if not store.get("local_key"):
+        if not store.get("inventory_done"):
             self._inventory()
         key = store.get("local_key")
         while True:
