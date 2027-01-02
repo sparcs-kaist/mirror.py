@@ -9,20 +9,26 @@ import json
 import os
 import stat
 import time
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from mirror.sync import npm
 from mirror.sync.npm import (
+    NotFound,
     Store,
     Withdrawal,
     archive_paths,
+    mark_candidate,
     publish,
     read_index,
+    review_removals,
     rewrite,
+    setup_removals,
     validate_name,
 )
 
@@ -444,3 +450,444 @@ def test_lengthless_archive_limit(destination, monkeypatch):
             asyncio.run(publish(store, ArchiveClient(responses), "pkg", doc, "https://mirror.test/"))
         assert read_index(store, "pkg") is None
         assert not list((store.private / "stage").iterdir())
+
+
+# Withdrawal and retention
+
+
+@pytest.fixture
+def store(destination: Path) -> Iterator[Store]:
+    """Use a provisioned, exclusively locked store for every withdrawal test."""
+    with Store(destination) as state:
+        state.run_id = "run-1"
+        state.set("doc_count", 2000)
+        state.set("catalog_complete", True)
+        state.set("catchup_complete", True)
+        setup_removals(state)
+        yield state
+
+
+class WithdrawalClient:
+    """Controlled current metadata and catalog responses."""
+
+    def __init__(self, documents: dict[str, dict[str, Any] | None]) -> None:
+        self.documents = documents
+        self.checked = 0
+
+    def check(self) -> None:
+        """Record deadline checks."""
+        self.checked += 1
+
+    async def metadata(self, name: str) -> dict[str, Any]:
+        """Return current metadata or a conclusive 404."""
+        document = self.documents[name]
+        if document is None:
+            raise NotFound("fixture absence")
+        return document
+
+    async def lookup(self, names: list[str]) -> dict[str, str]:
+        """Return catalog entries for present packages."""
+        return {
+            name: self.documents[name]["_rev"]
+            for name in names
+            if self.documents[name] is not None
+        }
+
+    async def stream(self, url: str):
+        """Fail if an already verified fixture is downloaded."""
+        raise AssertionError(f"unexpected download: {url}")
+        yield b""
+
+
+def _digest(content: bytes) -> str:
+    """Build an SRI fixture digest."""
+    return "sha512-" + base64.b64encode(hashlib.sha512(content).digest()).decode()
+
+
+def _document(name: str, versions: tuple[str, ...], prefix: str, revision: str) -> dict[str, Any]:
+    """Build a complete valid packument fixture."""
+    leaf = name.rsplit("/", 1)[-1]
+    entries = {}
+    for version in versions:
+        entries[version] = {
+            "name": name,
+            "version": version,
+            "dist": {
+                "tarball": f"{prefix}{name}/-/{leaf}-{version}.tgz",
+                "integrity": _digest(version.encode()),
+            },
+        }
+    return {
+        "_id": name,
+        "_rev": revision,
+        "name": name,
+        "versions": entries,
+        "dist-tags": {"latest": versions[-1]},
+    }
+
+
+def _publish_fixture(store: Store, name: str, versions: tuple[str, ...]) -> None:
+    """Write a local index, archives, and ownership records."""
+    document = _document(name, versions, "https://mirror.test/npm/", "local")
+    package = store.dst.joinpath(*name.split("/"))
+    archive_dir = package / "-"
+    archive_dir.mkdir(parents=True)
+    (package / "index.json").write_text(json.dumps(document), encoding="utf-8")
+    leaf = name.rsplit("/", 1)[-1]
+    for version in versions:
+        relative = f"{name}/-/{leaf}-{version}.tgz"
+        content = version.encode()
+        (store.dst / relative).write_bytes(content)
+        store.db.execute(
+            "INSERT INTO archives VALUES (?, ?, ?, ?)",
+            (relative, name, _digest(content), len(content)),
+        )
+
+
+def _policy(**overrides: Any) -> dict[str, Any]:
+    """Return conservative measured fixture limits."""
+    policy = {
+        "enabled": False,
+        "dry_run": True,
+        "retention_seconds": 3600,
+        "max_packages_per_set": 2,
+        "max_packages_per_day": 10,
+        "max_archives_per_set": 10,
+        "max_archives_per_day": 20,
+        "max_bytes_per_set": 1000,
+        "max_bytes_per_day": 2000,
+    }
+    policy.update(overrides)
+    return policy
+
+
+def _run(coroutine: Any) -> Any:
+    """Run one async removal operation without an extra test dependency."""
+    return asyncio.run(coroutine)
+
+
+def _withdraw_version(store: Store, client: WithdrawalClient, name: str = "pkg") -> str:
+    """Confirm, dry-run, approve, and withdraw one fixture version."""
+    mark_candidate(store, name)
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-2"
+    dry_run = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-3"
+    result = _run(review_removals(
+        store,
+        client,
+        "https://mirror.test/npm/",
+        _policy(enabled=True, dry_run=False, approval=dry_run["decision_set"]),
+    ))
+    assert result["status"] == "withdrawn"
+    return dry_run["decision_set"]
+
+
+def test_review_requires_two_distinct_invocations_and_exact_approval(store: Store) -> None:
+    """A fixed set is reviewed twice and only its exact identity authorizes withdrawal."""
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = _document("pkg", ("2.0.0",), "https://registry.npmjs.org/", "2-current")
+    client = WithdrawalClient({"pkg": current})
+    mark_candidate(store, "pkg")
+
+    first = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    same_run = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    assert first["status"] == same_run["status"] == "confirming"
+    assert (store.dst / "pkg/index.json").exists()
+
+    store.run_id = "run-2"
+    dry_run = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    assert dry_run == {
+        "status": "dry-run",
+        "decision_set": dry_run["decision_set"],
+        "packages": 1,
+        "archives": 1,
+        "bytes": len(b"1.0.0"),
+        "cleaned": 0,
+    }
+    store.run_id = "run-3"
+    pending = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert pending["status"] == "approval-required"
+    assert json.loads((store.dst / "pkg/index.json").read_text())["versions"].keys() == {
+        "1.0.0", "2.0.0"
+    }
+
+    changed_policy = _run(review_removals(
+        store,
+        client,
+        "https://mirror.test/npm/",
+        _policy(
+            enabled=True,
+            dry_run=False,
+            approval=dry_run["decision_set"],
+            retention_seconds=7200,
+        ),
+    ))
+    assert changed_policy["status"] == "approval-required"
+
+    store.run_id = "run-4"
+    approved = _run(review_removals(
+        store,
+        client,
+        "https://mirror.test/npm/",
+        _policy(enabled=True, dry_run=False, approval=dry_run["decision_set"]),
+    ))
+    assert approved["status"] == "withdrawn"
+    assert store.db.execute(
+        "SELECT status FROM removal_sets WHERE record_id = ?",
+        (f"dry:{dry_run['decision_set']}",),
+    ).fetchone()[0] == "consumed"
+    assert set(json.loads((store.dst / "pkg/index.json").read_text())["versions"]) == {"2.0.0"}
+    assert (store.dst / "pkg/-/pkg-1.0.0.tgz").exists()
+
+    store.db.execute("UPDATE removal_candidates SET cleanup_after = 0")
+    store.run_id = "run-5"
+    dry_cleanup = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    assert dry_cleanup["cleaned"] == 0
+    assert (store.dst / "pkg/-/pkg-1.0.0.tgz").exists()
+    store.run_id = "run-6"
+    cleaned = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert cleaned["cleaned"] == 1
+    assert not (store.dst / "pkg/-/pkg-1.0.0.tgz").exists()
+    assert store.db.execute("SELECT * FROM removal_candidates").fetchall() == []
+
+
+def test_interrupted_version_withdrawal_reconciles_published_index(store: Store) -> None:
+    """A crash after index publication resumes without withdrawing more content."""
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = _document("pkg", ("2.0.0",), "https://registry.npmjs.org/", "2-current")
+    client = WithdrawalClient({"pkg": current})
+    _withdraw_version(store, client)
+    store.db.execute("UPDATE removal_candidates SET status = 'withdrawing'")
+    store.run_id = "run-4"
+    result = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert result["status"] == "empty"
+    assert store.db.execute(
+        "SELECT status FROM removal_candidates WHERE name = 'pkg'"
+    ).fetchone()[0] == "withdrawn"
+    assert set(json.loads((store.dst / "pkg/index.json").read_text())["versions"]) == {"2.0.0"}
+
+
+def test_reappearing_version_is_restored_without_unrelated_withdrawal(store: Store) -> None:
+    """Reappearance republishes current upstream metadata with normal withdrawal guards."""
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = _document("pkg", ("2.0.0",), "https://registry.npmjs.org/", "2-current")
+    client = WithdrawalClient({"pkg": current})
+    _withdraw_version(store, client)
+    store.db.execute("UPDATE removal_candidates SET cleanup_after = 0")
+    client.documents["pkg"] = _document(
+        "pkg", ("1.0.0", "2.0.0"), "https://registry.npmjs.org/", "3-restored"
+    )
+    store.run_id = "run-4"
+    result = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert result["status"] == "empty"
+    assert set(json.loads((store.dst / "pkg/index.json").read_text())["versions"]) == {
+        "1.0.0", "2.0.0"
+    }
+    assert (store.dst / "pkg/-/pkg-1.0.0.tgz").is_file()
+    assert store.db.execute("SELECT * FROM removal_candidates").fetchall() == []
+
+
+def test_cleanup_rehashes_archive_before_unlink(store: Store) -> None:
+    """A retained archive with changed bytes blocks physical cleanup."""
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = _document("pkg", ("2.0.0",), "https://registry.npmjs.org/", "2-current")
+    client = WithdrawalClient({"pkg": current})
+    _withdraw_version(store, client)
+    archive = store.dst / "pkg/-/pkg-1.0.0.tgz"
+    archive.write_bytes(b"x.0.0")
+    store.db.execute("UPDATE removal_candidates SET cleanup_after = 0")
+    store.run_id = "run-4"
+    with pytest.raises(ValueError, match="archive digest changed"):
+        _run(review_removals(
+            store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+        ))
+    assert archive.is_file()
+    assert store.db.execute(
+        "SELECT status FROM removal_candidates WHERE name = 'pkg'"
+    ).fetchone()[0] == "withdrawn"
+
+
+def test_missing_package_moves_index_before_retained_archive_cleanup(store: Store) -> None:
+    """Whole-package removal atomically withdraws its index before its bytes."""
+    _publish_fixture(store, "gone", ("1.0.0",))
+    client = WithdrawalClient({"gone": None})
+    mark_candidate(store, "gone")
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-2"
+    dry_run = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-3"
+    result = _run(review_removals(
+        store,
+        client,
+        "https://mirror.test/npm/",
+        _policy(enabled=True, dry_run=False, approval=dry_run["decision_set"]),
+    ))
+    assert result["status"] == "withdrawn"
+    assert not (store.dst / "gone/index.json").exists()
+    assert (store.dst / "gone/-/gone-1.0.0.tgz").exists()
+    backup = store.db.execute(
+        "SELECT backup FROM removal_candidates WHERE name = 'gone'"
+    ).fetchone()[0]
+    backup_path = store.private / "withdrawn" / backup
+    assert backup_path.is_file()
+
+    # Replay the durable intent for a crash between its database record and rename.
+    os.replace(backup_path, store.dst / "gone/index.json")
+    store.db.execute(
+        "UPDATE removal_candidates SET status = 'withdrawing' WHERE name = 'gone'"
+    )
+    store.run_id = "run-4"
+    resumed = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert resumed["status"] == "empty"
+    assert not (store.dst / "gone/index.json").exists()
+    assert backup_path.is_file()
+
+
+def test_interrupted_package_withdrawal_cancels_after_reappearance(store: Store) -> None:
+    """Recovery preserves a public index if a whole package reappears."""
+    _publish_fixture(store, "gone", ("1.0.0",))
+    client = WithdrawalClient({"gone": None})
+    mark_candidate(store, "gone")
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-2"
+    dry_run = _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-3"
+    _run(review_removals(
+        store,
+        client,
+        "https://mirror.test/npm/",
+        _policy(enabled=True, dry_run=False, approval=dry_run["decision_set"]),
+    ))
+    backup = store.db.execute(
+        "SELECT backup FROM removal_candidates WHERE name = 'gone'"
+    ).fetchone()[0]
+    os.replace(store.private / "withdrawn" / backup, store.dst / "gone/index.json")
+    store.db.execute(
+        "UPDATE removal_candidates SET status = 'withdrawing' WHERE name = 'gone'"
+    )
+    client.documents["gone"] = _document(
+        "gone", ("1.0.0",), "https://registry.npmjs.org/", "2-restored"
+    )
+    store.run_id = "run-4"
+    result = _run(review_removals(
+        store, client, "https://mirror.test/npm/", _policy(enabled=True, dry_run=False)
+    ))
+    assert result["status"] == "empty"
+    assert (store.dst / "gone/index.json").is_file()
+    assert store.db.execute("SELECT * FROM removal_candidates").fetchall() == []
+
+
+def test_rejected_complete_set_makes_no_public_change(store: Store) -> None:
+    """Limit evaluation rejects the whole set before the first withdrawal."""
+    _publish_fixture(store, "large", ("1.0.0", "2.0.0"))
+    client = WithdrawalClient({"large": None})
+    mark_candidate(store, "large")
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "run-2"
+    with pytest.raises(ValueError, match="archive set limit"):
+        _run(review_removals(
+            store, client, "https://mirror.test/npm/", _policy(max_archives_per_set=1)
+        ))
+    assert (store.dst / "large/index.json").is_file()
+    assert store.db.execute(
+        "SELECT status FROM removal_candidates WHERE name = 'large'"
+    ).fetchone()[0] == "confirmed"
+
+
+def test_default_disabled_and_recovery_freeze_do_not_check_candidates(store: Store) -> None:
+    """Default-off policy and recovery freeze preserve all public content."""
+    _publish_fixture(store, "pkg", ("1.0.0",))
+    client = WithdrawalClient({"pkg": None})
+    mark_candidate(store, "pkg")
+    assert _run(review_removals(store, client, "https://mirror.test/npm/", None)) == {
+        "status": "disabled"
+    }
+    store.set("freeze", True)
+    assert _run(review_removals(store, client, "https://mirror.test/npm/", _policy())) == {
+        "status": "frozen",
+        "reason": "state recovery or invalid cursor",
+    }
+    assert client.checked == 0
+    assert (store.dst / "pkg/index.json").is_file()
+
+
+def test_policy_requires_measured_archive_and_byte_limits(store: Store) -> None:
+    """Enabling deletion without measured destructive ceilings is rejected."""
+    setup_removals(store)
+    incomplete = {
+        "enabled": True,
+        "retention_seconds": 3600,
+        "max_packages_per_set": 2,
+        "max_packages_per_day": 10,
+    }
+    client = WithdrawalClient({})
+    with pytest.raises(ValueError, match="max_archives_per_set"):
+        _run(review_removals(store, client, "https://mirror.test/npm/", incomplete))
+
+
+@pytest.mark.parametrize("limit", [
+    "max_packages_per_set", "max_packages_per_day", "max_archives_per_day",
+    "max_bytes_per_set", "max_bytes_per_day",
+])
+def test_late_candidate_rejects_entire_set(store: Store, limit: str) -> None:
+    client = WithdrawalClient({"a": None, "b": None})
+    for name in client.documents:
+        _publish_fixture(store, name, ("1.0.0",))
+        mark_candidate(store, name)
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.run_id = "second"
+    cap = 5 if "bytes" in limit else 1
+    with pytest.raises(ValueError, match="limit exceeded"):
+        _run(review_removals(store, client, "https://mirror.test/npm/", _policy(**{limit: cap})))
+    for name in client.documents:
+        assert (store.dst / name / "index.json").is_file()
+    assert not store.db.execute("SELECT 1 FROM removal_sets").fetchone()
+
+
+def test_interrupted_reservation_counts_toward_daily_limit(store: Store) -> None:
+    _publish_fixture(store, "a", ("1.0.0",))
+    mark_candidate(store, "a")
+    client = WithdrawalClient({"a": None})
+    _run(review_removals(store, client, "https://mirror.test/npm/", _policy()))
+    store.db.execute(
+        "INSERT INTO removal_sets VALUES('previous', 'previous', ?, 1, 1, 5, 'run-1', 'interrupted')",
+        (time.time(),),
+    )
+    store.run_id = "second"
+    with pytest.raises(ValueError, match="daily byte limit"):
+        _run(review_removals(store, client, "https://mirror.test/npm/", _policy(max_bytes_per_day=9)))
+    assert (store.dst / "a/index.json").exists()
+
+
+def test_restoration_rechecks_final_packument_revision(store: Store) -> None:
+    _publish_fixture(store, "pkg", ("1.0.0", "2.0.0"))
+    current = _document("pkg", ("2.0.0",), "https://registry.npmjs.org/", "2-current")
+    _withdraw_version(store, WithdrawalClient({"pkg": current}))
+    store.db.execute("UPDATE removal_candidates SET cleanup_after = 0")
+    store.run_id = "run-4"
+
+    class ChangedDuringRestore(WithdrawalClient):
+        calls = 0
+
+        async def metadata(self, name: str) -> dict:
+            self.calls += 1
+            document = await super().metadata(name)
+            return document if self.calls == 1 else dict(document, _rev="2-stale")
+
+    restored = _document("pkg", ("1.0.0", "2.0.0"), "https://registry.npmjs.org/", "3-restored")
+    with pytest.raises(ValueError, match="revisions disagree"):
+        _run(review_removals(store, ChangedDuringRestore({"pkg": restored}), "https://mirror.test/npm/",
+                    _policy(enabled=True, dry_run=False)))
+    assert json.loads((store.dst / "pkg/index.json").read_text())["_rev"] == "2-current"
+    assert (store.dst / "pkg/-/pkg-1.0.0.tgz").exists()

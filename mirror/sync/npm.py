@@ -21,6 +21,7 @@ import time
 import uuid
 import zlib
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -896,3 +897,732 @@ async def rewrite(store: Any, client: Any, name: str, prefix: str) -> None:
     for relative, _, dist, _, _ in archives:
         dist["tarball"] = prefix + relative
     _atomic_index(store, name, doc)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Current upstream evidence for one candidate."""
+
+    name: str
+    fingerprint: str
+    paths: tuple[str, ...]
+    kind: str
+    document: dict[str, Any] | None
+
+
+def setup_removals(store: Any) -> None:
+    """Create npm removal tables in the private state database.
+
+    Args:
+        store: Validated npm private-state store.
+    """
+    store.db.execute(
+        """CREATE TABLE IF NOT EXISTS removal_candidates (
+               name TEXT PRIMARY KEY,
+               fingerprint TEXT,
+               checks INTEGER NOT NULL DEFAULT 0,
+               last_check_run TEXT,
+               status TEXT NOT NULL DEFAULT 'candidate',
+               decision_set TEXT,
+               withdrawn_at REAL,
+               cleanup_after REAL,
+               paths TEXT,
+               kind TEXT,
+               backup TEXT
+           )"""
+    )
+    store.db.execute(
+        """CREATE TABLE IF NOT EXISTS removal_sets (
+               record_id TEXT PRIMARY KEY,
+               identity TEXT NOT NULL,
+               created REAL NOT NULL,
+               packages INTEGER NOT NULL,
+               archives INTEGER NOT NULL,
+               bytes INTEGER NOT NULL,
+               run_id TEXT NOT NULL,
+               status TEXT NOT NULL
+           )"""
+    )
+
+
+def mark_candidate(store: Any, name: str) -> None:
+    """Record a possible upstream withdrawal without removing content.
+
+    Args:
+        store: Npm private-state store.
+        name: Canonical npm package name.
+    """
+
+    validate_name(name)
+    store.db.execute(
+        """INSERT INTO removal_candidates(name) VALUES (?)
+           ON CONFLICT(name) DO NOTHING""",
+        (name,),
+    )
+
+
+def cancel_candidate(store: Any, name: str) -> None:
+    """Cancel an uncommitted candidate after it reappears upstream.
+
+    Args:
+        store: Npm private-state store.
+        name: Canonical npm package name.
+    """
+
+    validate_name(name)
+    store.db.execute(
+        "DELETE FROM removal_candidates WHERE name = ? AND status IN ('candidate', 'confirmed')",
+        (name,),
+    )
+
+
+def _validate_policy(policy: Any, doc_count: int) -> dict[str, Any]:
+    """Return a complete, bounded policy or raise for an unsafe policy."""
+    if policy is None:
+        return {"enabled": False, "dry_run": False}
+    if not isinstance(policy, dict):
+        raise ValueError("npm deletion policy must be an object")
+    allowed = {
+        "enabled", "dry_run", "approval", "retention_seconds",
+        "max_packages_per_set", "max_packages_per_day",
+        "max_archives_per_set", "max_archives_per_day",
+        "max_bytes_per_set", "max_bytes_per_day",
+    }
+    if policy.keys() - allowed:
+        raise ValueError("npm deletion policy contains unknown settings")
+    enabled = policy.get("enabled", False)
+    dry_run = policy.get("dry_run", False)
+    if type(enabled) is not bool or type(dry_run) is not bool:
+        raise ValueError("npm deletion enable and dry-run flags must be boolean")
+    if not enabled and not dry_run:
+        return {"enabled": False, "dry_run": False}
+    if doc_count <= 0:
+        raise ValueError("npm deletion requires a complete positive catalog size")
+    required = (
+        "retention_seconds", "max_packages_per_set", "max_packages_per_day",
+        "max_archives_per_set", "max_archives_per_day",
+        "max_bytes_per_set", "max_bytes_per_day",
+    )
+    for key in required:
+        value = policy.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"npm deletion {key} must be a positive integer")
+    if policy["max_packages_per_set"] > 1000:
+        raise ValueError("npm deletion package set limit exceeds the trial ceiling")
+    if policy["max_packages_per_day"] > 5000:
+        raise ValueError("npm deletion daily package limit exceeds the trial ceiling")
+    catalog_limit = doc_count // 1000
+    if policy["max_packages_per_set"] > catalog_limit:
+        raise ValueError("npm deletion package set limit exceeds 0.1% of the catalog")
+    approval = policy.get("approval")
+    if approval is not None and (not isinstance(approval, str) or len(approval) != 64):
+        raise ValueError("npm deletion approval must be a decision-set identity")
+    result = dict(policy)
+    result["enabled"] = enabled
+    result["dry_run"] = dry_run
+    return result
+
+
+def _candidate_rows(store: Any, statuses: tuple[str, ...]) -> list[tuple[Any, ...]]:
+    """Load candidates in deterministic order."""
+    placeholders = ",".join("?" for _ in statuses)
+    return store.db.execute(
+        f"""SELECT name, fingerprint, checks, last_check_run, status,
+                   decision_set, withdrawn_at, cleanup_after, paths, kind, backup
+            FROM removal_candidates WHERE status IN ({placeholders}) ORDER BY name""",
+        statuses,
+    ).fetchall()
+
+
+async def _current_metadata(client: Any, name: str) -> dict:
+    """Reject unproven metadata, including on the final restoration read."""
+    document = await client.metadata(name)
+    if not isinstance(document, dict) or document.get("name") != name:
+        raise ValueError(f"invalid current npm metadata for {name}")
+    revision = document.get("_rev")
+    if not isinstance(revision, str) or not revision or (await client.lookup([name])).get(name) != revision:
+        raise ValueError(f"catalog and metadata revisions disagree for {name}")
+    return document
+
+
+async def _collect_evidence(store: Any, client: Any, name: str, *, retain_document: bool = False) -> Evidence | None:
+    """Confirm a candidate with a metadata request and catalog lookup."""
+
+    local = read_index(store, name)
+    if local is None:
+        return None
+    try:
+        document = await _current_metadata(client, name)
+    except NotFound:
+        found = await client.lookup([name])
+        if name in found:
+            raise ValueError(f"catalog and metadata disagree for {name}")
+        paths = tuple(sorted(archive_paths(local)))
+        kind = "package"
+        document = None
+    else:
+        local_paths = archive_paths(local)
+        current_paths = archive_paths(document, official=True)
+        paths = tuple(sorted(local_paths - current_paths))
+        if not paths:
+            return None
+        kind = "versions"
+    body = json.dumps(
+        {"kind": kind, "name": name, "paths": paths, "revision": document.get("_rev") if document else None},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return Evidence(
+        name,
+        hashlib.sha256(body).hexdigest(),
+        paths,
+        kind,
+        document if retain_document else None,
+    )
+
+
+def _save_check(store: Any, evidence: Evidence) -> int:
+    """Persist one confirmation per distinct invocation."""
+    row = store.db.execute(
+        "SELECT fingerprint, checks, last_check_run FROM removal_candidates WHERE name = ?",
+        (evidence.name,),
+    ).fetchone()
+    if row is None:
+        return 0
+    old_fingerprint, checks, last_run = row
+    if old_fingerprint != evidence.fingerprint:
+        checks = 0
+    if last_run != store.run_id:
+        checks += 1
+    status = "confirmed" if checks >= 2 else "candidate"
+    store.db.execute(
+        """UPDATE removal_candidates
+           SET fingerprint = ?, checks = ?, last_check_run = ?, status = ?,
+               decision_set = NULL
+           WHERE name = ?""",
+        (evidence.fingerprint, checks, store.run_id, status, evidence.name),
+    )
+    return checks
+
+
+def _measure(store: Any, evidence: list[Evidence]) -> tuple[int, int]:
+    """Return unique owned archive count and bytes, rejecting unknown ownership."""
+    paths = {path: item.name for item in evidence for path in item.paths}
+    total = 0
+    for path in paths:
+        row = store.db.execute(
+            "SELECT name, size FROM archives WHERE path = ?", (path,)
+        ).fetchone()
+        if row is None or row[0] != paths[path]:
+            raise ValueError(f"npm deletion ownership is unknown for {path}")
+        if type(row[1]) is not int or row[1] < 0:
+            raise ValueError(f"npm deletion size is unknown for {path}")
+        total += row[1]
+    return len(paths), total
+
+
+def _decision_identity(store: Any, policy: dict[str, Any], evidence: list[Evidence], archives: int, size: int) -> str:
+    """Build a stable identity for the fully evaluated decision set."""
+    target = os.fstat(store.fd)
+    normalized_policy = {
+        key: policy[key]
+        for key in sorted(policy)
+        if key not in {"enabled", "dry_run", "approval"}
+    }
+    body = json.dumps(
+        {
+            "candidates": [(item.name, item.fingerprint, item.paths) for item in evidence],
+            "impact": {"packages": len(evidence), "archives": archives, "bytes": size},
+            "policy": normalized_policy,
+            "destination": {"dev": target.st_dev, "ino": target.st_ino},
+            "generation": store.get("scan_generation", store.get("generation", 0)),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(body).hexdigest()
+
+
+def _check_limits(store: Any, policy: dict[str, Any], packages: int, archives: int, size: int, now: float) -> None:
+    """Reject a complete set before reserving or withdrawing any item."""
+    if packages > policy["max_packages_per_set"]:
+        raise ValueError("npm deletion package set limit exceeded")
+    if archives > policy["max_archives_per_set"]:
+        raise ValueError("npm deletion archive set limit exceeded")
+    if size > policy["max_bytes_per_set"]:
+        raise ValueError("npm deletion byte set limit exceeded")
+    recent = store.db.execute(
+        """SELECT COALESCE(SUM(packages), 0), COALESCE(SUM(archives), 0),
+                  COALESCE(SUM(bytes), 0)
+           FROM removal_sets
+           WHERE created >= ? AND status IN ('reserved', 'withdrawn', 'interrupted')""",
+        (now - 86400,),
+    ).fetchone()
+    if recent[0] + packages > policy["max_packages_per_day"]:
+        raise ValueError("npm deletion daily package limit exceeded")
+    if recent[1] + archives > policy["max_archives_per_day"]:
+        raise ValueError("npm deletion daily archive limit exceeded")
+    if recent[2] + size > policy["max_bytes_per_day"]:
+        raise ValueError("npm deletion daily byte limit exceeded")
+
+
+def _open_quarantine(store: Any) -> int:
+    """Open the private quarantine through owner-only directory descriptors."""
+    private_fd = os.open(
+        store.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+    try:
+        private = os.fstat(private_fd)
+        if (
+            private.st_dev != os.fstat(store.fd).st_dev
+            or private.st_uid != os.geteuid()
+            or stat.S_IMODE(private.st_mode) != 0o700
+        ):
+            raise OSError("Unsafe npm private directory")
+        try:
+            quarantine_fd = os.open(
+                "withdrawn",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=private_fd,
+            )
+        except FileNotFoundError:
+            os.mkdir("withdrawn", mode=0o700, dir_fd=private_fd)
+            os.fsync(private_fd)
+            quarantine_fd = os.open(
+                "withdrawn",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=private_fd,
+            )
+    finally:
+        os.close(private_fd)
+    info = os.fstat(quarantine_fd)
+    if (
+        info.st_dev != os.fstat(store.fd).st_dev
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        os.close(quarantine_fd)
+        raise OSError("Unsafe npm withdrawal quarantine")
+    return quarantine_fd
+
+
+def _public_index_exists(store: Any, name: str) -> bool:
+    """Check an index through its destination-anchored parent descriptor."""
+
+    try:
+        directory_fd, leaf = _open_public_parent(store, f"{name}/index.json")
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            info = os.stat(leaf, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Unsafe npm public index")
+        return True
+    finally:
+        os.close(directory_fd)
+
+
+def _withdraw_package(store: Any, item: Evidence, decision: str, now: float, retention: int) -> str:
+    """Atomically remove a whole-package public index into private quarantine."""
+
+    directory_fd, index_leaf = _open_public_parent(store, f"{item.name}/index.json")
+    quarantine_fd = _open_quarantine(store)
+    backup = f"{decision}-{hashlib.sha256(item.name.encode()).hexdigest()}.json"
+    try:
+        try:
+            os.stat(backup, dir_fd=quarantine_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("npm withdrawal backup already exists")
+        index_info = os.stat(index_leaf, dir_fd=directory_fd, follow_symlinks=False)
+        if not stat.S_ISREG(index_info.st_mode) or index_info.st_nlink != 1:
+            raise OSError("Unsafe npm public index")
+    except BaseException:
+        os.close(directory_fd)
+        os.close(quarantine_fd)
+        raise
+    store.db.execute(
+        """UPDATE removal_candidates SET status = 'withdrawing', decision_set = ?,
+                   paths = ?, kind = 'package', backup = ?, withdrawn_at = ?, cleanup_after = ?
+           WHERE name = ?""",
+        (decision, json.dumps(item.paths), backup, now, now + retention, item.name),
+    )
+    try:
+        os.rename(index_leaf, backup, src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
+        os.fsync(directory_fd)
+        os.fsync(quarantine_fd)
+    finally:
+        os.close(directory_fd)
+        os.close(quarantine_fd)
+    return backup
+
+
+async def _withdraw(store: Any, client: Any, prefix: str, item: Evidence, decision: str, now: float, retention: int) -> None:
+    """Withdraw public references before scheduling archive cleanup."""
+
+    store.check()
+    if item.kind == "package":
+        backup = _withdraw_package(store, item, decision, now, retention)
+    else:
+        if item.document is None:
+            raise ValueError(f"npm version withdrawal lacks current metadata: {item.name}")
+        store.db.execute(
+            """UPDATE removal_candidates SET status = 'withdrawing', decision_set = ?,
+                       paths = ?, kind = 'versions', backup = NULL,
+                       withdrawn_at = ?, cleanup_after = ? WHERE name = ?""",
+            (decision, json.dumps(item.paths), now, now + retention, item.name),
+        )
+        await publish(store, client, item.name, item.document, prefix, withdraw=True)
+        backup = None
+    store.db.execute(
+        """UPDATE removal_candidates SET status = 'withdrawn', decision_set = ?,
+                   paths = ?, kind = ?, backup = ?, withdrawn_at = ?, cleanup_after = ?
+           WHERE name = ?""",
+        (
+            decision, json.dumps(item.paths), item.kind, backup, now,
+            now + retention, item.name,
+        ),
+    )
+
+
+def _owned_file(store: Any, relative: str, name: str) -> tuple[int, str] | None:
+    """Resolve a regular module-owned archive without following symlinks."""
+
+    row = store.db.execute(
+        "SELECT name, digest, size FROM archives WHERE path = ?", (relative,)
+    ).fetchone()
+    if row is None or row[0] != name:
+        raise ValueError(f"npm archive ownership changed: {relative}")
+    try:
+        directory_fd, leaf = _open_public_parent(store, relative)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            info = os.stat(leaf, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            os.close(directory_fd)
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or row[2] != info.st_size:
+            raise ValueError(f"npm archive ownership changed: {relative}")
+        if not isinstance(row[1], str) or not _matches_at(directory_fd, leaf, row[1])[0]:
+            raise ValueError(f"npm archive digest changed: {relative}")
+        return directory_fd, leaf
+    except BaseException:
+        os.close(directory_fd)
+        raise
+
+
+def _remove_backup(store: Any, value: str | None) -> None:
+    """Remove an index quarantine file only from the owned private directory."""
+    if not value:
+        return
+    if Path(value).name != value:
+        raise ValueError("unsafe npm withdrawal backup")
+    quarantine_fd = _open_quarantine(store)
+    try:
+        try:
+            info = os.stat(value, dir_fd=quarantine_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unsafe npm withdrawal backup")
+        os.unlink(value, dir_fd=quarantine_fd)
+        os.fsync(quarantine_fd)
+    finally:
+        os.close(quarantine_fd)
+
+
+async def _resume_withdrawing(store: Any, client: Any, prefix: str, name: str, fingerprint: str, paths_json: str | None, kind: str | None, backup_value: str | None) -> bool:
+    """Resolve a crash around an authorized index replacement or rename."""
+
+    paths = set(json.loads(paths_json or "[]"))
+    index_exists = _public_index_exists(store, name)
+    active = await _collect_evidence(store, client, name, retain_document=True) if index_exists else None
+    evidence = active
+    if evidence is None:
+        evidence = await _collect_withdrawn_evidence(store, client, name, paths_json)
+    if evidence is None or evidence.fingerprint != fingerprint:
+        try:
+            current = await _current_metadata(client, name)
+        except NotFound as exc:
+            raise ValueError(f"npm withdrawal evidence changed for {name}") from exc
+        await publish(store, client, name, current, prefix, withdraw=False)
+        _remove_backup(store, backup_value)
+        store.db.execute("DELETE FROM removal_candidates WHERE name = ?", (name,))
+        return False
+
+    if kind == "package":
+        if not backup_value:
+            raise ValueError(f"npm withdrawal has no recovery backup: {name}")
+        if Path(backup_value).name != backup_value:
+            raise ValueError("unsafe npm withdrawal recovery path")
+        quarantine_fd = _open_quarantine(store)
+        try:
+            try:
+                backup_info = os.stat(
+                    backup_value, dir_fd=quarantine_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                backup_exists = False
+            else:
+                if not stat.S_ISREG(backup_info.st_mode) or backup_info.st_nlink != 1:
+                    raise OSError("Unsafe npm withdrawal backup")
+                backup_exists = True
+        finally:
+            os.close(quarantine_fd)
+        if index_exists and backup_exists:
+            raise ValueError(f"ambiguous interrupted npm withdrawal: {name}")
+        if index_exists:
+            store.check()
+
+            directory_fd, index_leaf = _open_public_parent(store, f"{name}/index.json")
+            quarantine_fd = _open_quarantine(store)
+            try:
+                os.rename(
+                    index_leaf, backup_value,
+                    src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd,
+                )
+                os.fsync(directory_fd)
+                os.fsync(quarantine_fd)
+            finally:
+                os.close(directory_fd)
+                os.close(quarantine_fd)
+        elif not backup_exists:
+            raise ValueError(f"lost npm index during withdrawal: {name}")
+    elif kind == "versions":
+        local = read_index(store, name)
+        if local is None:
+            raise ValueError(f"lost npm index during version withdrawal: {name}")
+        if paths & archive_paths(local):
+            if active is None or active.document is None:
+                raise ValueError(f"npm version withdrawal lacks recovery metadata: {name}")
+            await publish(store, client, name, active.document, prefix, withdraw=True)
+    else:
+        raise ValueError(f"npm withdrawal has an unknown recovery kind: {name}")
+    store.db.execute(
+        "UPDATE removal_candidates SET status = 'withdrawn' WHERE name = ?", (name,)
+    )
+    return True
+
+
+async def _cleanup(store: Any, client: Any, prefix: str, now: float) -> int:
+    """Reconfirm withdrawn content and unlink it after retention."""
+
+    cleaned = 0
+    for row in _candidate_rows(store, ("withdrawing", "withdrawn")):
+        name, fingerprint, _, _, status, _, _, cleanup_after, paths_json, kind, backup = row
+        if status == "withdrawing":
+            resumed = await _resume_withdrawing(
+                store, client, prefix, name, fingerprint, paths_json, kind, backup
+            )
+            if not resumed:
+                continue
+        if cleanup_after is None or cleanup_after > now:
+            continue
+        evidence = await _collect_withdrawn_evidence(store, client, name, paths_json)
+        if evidence is None or evidence.fingerprint != fingerprint:
+            current = await _current_metadata(client, name)
+            await publish(store, client, name, current, prefix, withdraw=False)
+            _remove_backup(store, backup)
+            store.db.execute("DELETE FROM removal_candidates WHERE name = ?", (name,))
+            continue
+        current = read_index(store, name)
+        references = archive_paths(current) if current else set()
+        paths = json.loads(paths_json or "[]")
+        if any(path in references for path in paths):
+            raise ValueError(f"withdrawn npm archives remain referenced: {name}")
+        store.check()
+        for path in paths:
+            client.check()
+            opened = _owned_file(store, path, name)
+            if opened:
+                os.close(opened[0])
+        for path in paths:
+            client.check()
+            opened = _owned_file(store, path, name)
+            try:
+                if opened is not None:
+                    directory_fd, leaf = opened
+                    os.unlink(leaf, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+            finally:
+                if opened is not None:
+                    os.close(opened[0])
+        _remove_backup(store, backup)
+        store.db.execute("BEGIN IMMEDIATE")
+        try:
+            for relative in paths:
+                store.db.execute("DELETE FROM archives WHERE path = ?", (relative,))
+            store.db.execute("DELETE FROM removal_candidates WHERE name = ?", (name,))
+            store.db.commit()
+        except BaseException:
+            store.db.rollback()
+            raise
+        cleaned += 1
+    return cleaned
+
+
+async def _collect_withdrawn_evidence(store: Any, client: Any, name: str, paths_json: str | None) -> Evidence | None:
+    """Collect evidence after an index has already been withdrawn."""
+
+    paths = tuple(json.loads(paths_json or "[]"))
+    try:
+        document = await _current_metadata(client, name)
+    except NotFound:
+        found = await client.lookup([name])
+        if name in found:
+            raise ValueError(f"catalog and metadata disagree for {name}")
+        kind = "package"
+        document = None
+    else:
+        current = read_index(store, name)
+        if current is not None and set(paths) & archive_paths(current):
+            return None
+        if set(paths) & archive_paths(document, official=True):
+            return None
+        kind = "versions"
+    body = json.dumps(
+        {"kind": kind, "name": name, "paths": paths, "revision": document.get("_rev") if document else None},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return Evidence(name, hashlib.sha256(body).hexdigest(), paths, kind, document)
+
+
+async def review_removals(store: Any, client: Any, prefix: str, policy: Any) -> dict[str, Any]:
+    """Review, reserve, withdraw, and clean a complete npm decision set.
+
+    Args:
+        store: Validated npm private-state store.
+        client: Bounded official-registry client.
+        prefix: Public mirror URL prefix.
+        policy: Explicit npm deletion safety policy.
+
+    Returns:
+        A decision summary suitable for an operator dry-run review.
+    """
+    setup_removals(store)
+    doc_count = store.get("doc_count", 0)
+    if type(doc_count) is not int or doc_count <= 0:
+        doc_count = 0
+    clean_policy = _validate_policy(policy, doc_count)
+    if store.get("freeze", False):
+        return {"status": "frozen", "reason": "state recovery or invalid cursor"}
+    if not clean_policy["enabled"] and not clean_policy["dry_run"]:
+        return {"status": "disabled"}
+    if not store.get("catalog_complete", False) or not store.get("catchup_complete", False):
+        return {"status": "incomplete"}
+
+    candidate_count = store.db.execute(
+        "SELECT COUNT(*) FROM removal_candidates WHERE status IN ('candidate', 'confirmed')"
+    ).fetchone()[0]
+    if candidate_count > clean_policy["max_packages_per_set"]:
+        raise ValueError("npm deletion package set limit exceeded")
+
+    client.check()
+    evidence: list[Evidence] = []
+    incomplete: list[str] = []
+    for row in _candidate_rows(store, ("candidate", "confirmed")):
+        item = await _collect_evidence(store, client, row[0])
+        if item is None:
+            cancel_candidate(store, row[0])
+            continue
+        evidence.append(item)
+        if _save_check(store, item) < 2:
+            incomplete.append(item.name)
+    now = time.time()
+    cleaned = await _cleanup(store, client, prefix, now) if (
+        clean_policy["enabled"] and not clean_policy["dry_run"]
+    ) else 0
+    if incomplete:
+        return {"status": "confirming", "packages": sorted(incomplete), "cleaned": cleaned}
+    if not evidence:
+        return {"status": "empty", "cleaned": cleaned}
+
+    archives, size = _measure(store, evidence)
+    decision = _decision_identity(store, clean_policy, evidence, archives, size)
+    summary = {
+        "status": "dry-run" if clean_policy["dry_run"] or not clean_policy["enabled"] else "pending",
+        "decision_set": decision,
+        "packages": len(evidence),
+        "archives": archives,
+        "bytes": size,
+        "cleaned": cleaned,
+    }
+    _check_limits(store, clean_policy, len(evidence), archives, size, now)
+    if clean_policy["dry_run"] or not clean_policy["enabled"]:
+        store.db.execute(
+            """INSERT INTO removal_sets(record_id, identity, created, packages, archives, bytes, run_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'dry-run')
+               ON CONFLICT(record_id) DO UPDATE SET created=excluded.created,
+                   packages=excluded.packages, archives=excluded.archives,
+                   bytes=excluded.bytes, run_id=excluded.run_id, status='dry-run'""",
+            (f"dry:{decision}", decision, now, len(evidence), archives, size, store.run_id),
+        )
+        return summary
+    if clean_policy.get("approval") != decision:
+        summary["status"] = "approval-required"
+        return summary
+
+    # Recheck the complete fixed set before the first public mutation.
+    for item in evidence:
+        current = await _collect_evidence(store, client, item.name)
+        if current is None or current.fingerprint != item.fingerprint:
+            raise ValueError("npm deletion decision set changed before withdrawal")
+    reservation = f"reserve:{decision}:{store.run_id}"
+    store.db.execute("BEGIN IMMEDIATE")
+    try:
+        prior = store.db.execute(
+            "SELECT status, run_id, packages, archives, bytes FROM removal_sets WHERE record_id = ?",
+            (f"dry:{decision}",),
+        ).fetchone()
+        if (prior is None or prior[0] != "dry-run" or prior[1] == store.run_id or
+                prior[2:] != (len(evidence), archives, size)):
+            store.db.rollback()
+            summary["status"] = "dry-run-required"
+            return summary
+        store.db.execute(
+            """INSERT INTO removal_sets
+                   (record_id, identity, created, packages, archives, bytes, run_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved')""",
+            (reservation, decision, now, len(evidence), archives, size, store.run_id),
+        )
+        updated = store.db.execute(
+            """UPDATE removal_sets SET status = 'consumed'
+               WHERE record_id = ? AND status = 'dry-run' AND run_id = ?""",
+            (f"dry:{decision}", prior[1]),
+        ).rowcount
+        if updated != 1:
+            raise ValueError("npm deletion dry-run approval was already consumed")
+        store.db.commit()
+    except BaseException:
+        if store.db.in_transaction:
+            store.db.rollback()
+        raise
+    try:
+        for item in evidence:
+            current = await _collect_evidence(
+                store, client, item.name, retain_document=True
+            )
+            if current is None or current.fingerprint != item.fingerprint:
+                raise ValueError("npm deletion decision set changed during withdrawal")
+            await _withdraw(
+                store, client, prefix, current, decision, now,
+                clean_policy["retention_seconds"],
+            )
+    except BaseException:
+        store.db.execute(
+            "UPDATE removal_sets SET status = 'interrupted' WHERE record_id = ?",
+            (reservation,),
+        )
+        raise
+    store.db.execute(
+        "UPDATE removal_sets SET status = 'withdrawn' WHERE record_id = ?", (reservation,)
+    )
+    summary["status"] = "withdrawn"
+    return summary
