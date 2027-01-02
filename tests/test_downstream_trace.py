@@ -182,6 +182,7 @@ def test_build_ftpsync_trace_preserves_upstream_and_adds_local_identity(tmp_path
     )
 
     content = local.read_text()
+    assert content.splitlines()[0] == "Fri Jan  2 03:04:05 UTC 2026"
     assert "Archive serial: 2026010101" in content
     assert "Creator: mirror.py zfs-ftpsync" in content
     assert "Used ftpsync version" not in content

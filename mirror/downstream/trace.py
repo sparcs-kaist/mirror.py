@@ -341,7 +341,10 @@ def _build_ftpsync_trace(upstream_trace_dir: Path | str, target_dir: Path | str,
     if current_time.tzinfo is None:
         raise ValueError("trace time must include a timezone")
     current_time = current_time.astimezone(timezone.utc)
+    # Match the leading POSIX date line consumed by ftpsync readers.
+    stamp, year = current_time.ctime().rsplit(" ", 1)
     fields = [
+        f"{stamp} UTC {year}",
         f"Date: {format_datetime(current_time)}",
         f"Date-Started: {format_datetime(current_time)}",
     ]
