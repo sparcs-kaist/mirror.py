@@ -59,7 +59,7 @@ def _require_identifier(value: object, field: str) -> str:
 
 def _validate_dataset(value: object, field: str) -> str:
     """Validate a locally configured ZFS dataset name."""
-    if not isinstance(value, str) or not value or value.startswith("/"):
+    if not isinstance(value, str) or "/" not in value or value.startswith(("/", "-")):
         raise ReceiveError(f"invalid {field}")
     if any(part in {"", ".", ".."} for part in value.split("/")):
         raise ReceiveError(f"invalid {field}")

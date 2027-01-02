@@ -282,3 +282,13 @@ def test_sender_receiver_wire_compatibility() -> None:
             "package": "debian", "method": "zfs", "transfer_id": "t1", "target_guid": "23",
             "base_guid": base, "op": "zfs_receive",
         }
+
+
+@pytest.mark.parametrize("dataset", ["-tank/incoming", "tank", "tank/../archive"])
+def test_reject_unsafe_dataset(tmp_path: Path, dataset: str) -> None:
+    config = write_configs(tmp_path, {
+        "method": "zfs", "dataset": dataset,
+        "staging_root": str(tmp_path / "stage"), "publication_root": str(tmp_path / "views"),
+    })
+    with pytest.raises(ReceiveError, match="invalid dataset"):
+        load_upstream_package(config, "origin", "debian")

@@ -114,10 +114,10 @@ def resolve_dataset(path: Path | str) -> str:
         raise ValueError("ZFS package path must be absolute")
     normalized = Path(os.path.normpath(str(requested)))
     matches: list[str] = []
-    output = run_zfs(["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])
+    output = run_zfs(["list", "-H", "-o", "name,mountpoint,mounted", "-t", "filesystem"])
     for line in output.splitlines():
         fields = line.split("\t")
-        if len(fields) != 2 or fields[1] in {"legacy", "none", "-"}:
+        if len(fields) != 3 or fields[2] != "yes" or fields[1] in {"legacy", "none", "-"}:
             continue
         if Path(os.path.normpath(fields[1])) == normalized:
             matches.append(fields[0])

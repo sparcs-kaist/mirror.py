@@ -26,12 +26,14 @@ def test_resolve_dataset_requires_exact_mountpoint(monkeypatch):
     monkeypatch.setattr(
         zfs,
         "run_zfs",
-        lambda args: "pool/mirror\t/srv/mirror\npool/debian\t/srv/mirror/debian\n",
+        lambda args: "pool/mirror\t/srv/mirror\tno\npool/debian\t/srv/mirror/debian\tyes\n",
     )
 
     assert zfs.resolve_dataset("/srv/mirror/debian/") == "pool/debian"
     with pytest.raises(zfs.ZfsConflictError):
         zfs.resolve_dataset("/srv/mirror/debian/dists")
+    with pytest.raises(zfs.ZfsConflictError):
+        zfs.resolve_dataset("/srv/mirror")
 
 
 def test_create_snapshot_records_verified_guid(monkeypatch):
